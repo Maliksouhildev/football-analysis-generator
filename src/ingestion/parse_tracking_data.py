@@ -15,7 +15,121 @@ import os
 import sys
 import json
 import argparse
-from typing import Dict, List, Any, Optional, Tuple
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Any, Optional, Tuple, Union
+
+
+@dataclass
+class MatchEvent:
+    """Standardized football event representation across all data feeds."""
+    timestamp_sec: float
+    minute: int
+    second: int
+    player_name: str
+    jersey_number: int
+    team_name: str
+    role: str = "MF"
+    event_type: str = "pass"
+    next_player: Optional[str] = None
+    next_number: Optional[int] = None
+    pitch_x: Optional[float] = None
+    pitch_y: Optional[float] = None
+    telemetry: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "timestamp_sec": self.timestamp_sec,
+            "minute": self.minute,
+            "second": self.second,
+            "player_name": self.player_name,
+            "jersey_number": self.jersey_number,
+            "team_name": self.team_name,
+            "role": self.role,
+            "event_type": self.event_type,
+            "next_player": self.next_player,
+            "next_number": self.next_number,
+            "pitch_x": self.pitch_x,
+            "pitch_y": self.pitch_y,
+            "telemetry": self.telemetry,
+        }
+
+
+class MatchEventTimeline:
+    """Chronologically sorted timeline of authoritative match events."""
+
+    def __init__(self, events: Optional[List[MatchEvent]] = None):
+        self.events: List[MatchEvent] = sorted(events or [], key=lambda e: e.timestamp_sec)
+
+    @classmethod
+    def load_from_file_or_data(cls, source: Union[str, Path, List[Dict[str, Any]], Dict[str, Any]]) -> MatchEventTimeline:
+        """Loads and normalizes events from JSON file path or raw dictionary/list."""
+        raw_list = []
+        if isinstance(source, (str, Path)):
+            p = Path(source)
+            if p.is_file():
+                with open(p, "r", encoding="utf-8") as f:
+                    content = json.load(f)
+                    if isinstance(content, list):
+                        raw_list = content
+                    elif isinstance(content, dict):
+                        raw_list = content.get("events") or content.get("timeline") or [content]
+        elif isinstance(source, list):
+            raw_list = source
+        elif isinstance(source, dict):
+            raw_list = source.get("events") or source.get("timeline") or [source]
+
+        parsed: List[MatchEvent] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            m = int(item.get("minute", 0))
+            s = int(item.get("second", 0))
+            ts = float(item.get("timestamp_sec", m * 60 + s))
+            p_name = item.get("player") or item.get("player_name") or "Unknown"
+            if isinstance(p_name, dict):
+                p_name = p_name.get("name", "Unknown")
+            num = int(item.get("number") or item.get("jersey_number") or 0)
+            t_name = item.get("team") or item.get("team_name") or "unknown"
+            if isinstance(t_name, dict):
+                t_name = t_name.get("name", "unknown")
+            role = item.get("role", "MF")
+            ev_type = item.get("event") or item.get("event_type") or "pass"
+
+            parsed.append(MatchEvent(
+                timestamp_sec=ts,
+                minute=m,
+                second=s,
+                player_name=str(p_name),
+                jersey_number=num,
+                team_name=str(t_name),
+                role=str(role),
+                event_type=str(ev_type),
+                next_player=item.get("next_player"),
+                next_number=item.get("next_number"),
+                pitch_x=item.get("pitch_x"),
+                pitch_y=item.get("pitch_y"),
+                telemetry=item.get("telemetry", {}),
+            ))
+
+        return cls(parsed)
+
+    def get_event_at_timestamp(self, current_sec: float, window_sec: float = 3.5) -> Optional[MatchEvent]:
+        """Finds closest event within tolerance window_sec."""
+        best = None
+        min_dt = float("inf")
+        for ev in self.events:
+            dt = abs(ev.timestamp_sec - current_sec)
+            if dt <= window_sec and dt < min_dt:
+                min_dt = dt
+                best = ev
+        return best
+
+    def get_events_in_range(self, start_sec: float, end_sec: float) -> List[MatchEvent]:
+        """Returns all events within [start_sec, end_sec]."""
+        return [ev for ev in self.events if start_sec <= ev.timestamp_sec <= end_sec]
+
+
 
 
 def normalize_statsbomb_coords(x: float, y: float) -> Tuple[float, float]:

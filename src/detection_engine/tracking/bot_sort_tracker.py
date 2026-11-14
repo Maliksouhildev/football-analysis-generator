@@ -419,6 +419,25 @@ class BoTSORTTracker:
         self._last_strided_tracks.clear()
         self._last_strided_frame_idx = None
 
+    def update(
+        self,
+        raw_boxes_xyxy: np.ndarray,
+        confidences: np.ndarray,
+        classes: Optional[np.ndarray] = None,
+        frame: Optional[np.ndarray] = None,
+        frame_idx: int = 0,
+    ) -> List[TrackedObject]:
+        """Convenience alias for single-stride or strided updates."""
+        if classes is None:
+            classes = np.zeros(len(raw_boxes_xyxy), dtype=np.float32)
+        return self.update_strided(
+            frame=frame,
+            raw_boxes_xyxy=raw_boxes_xyxy,
+            confidences=confidences,
+            classes=classes,
+            frame_idx=frame_idx,
+        )
+
     def update_strided(
         self,
         frame: np.ndarray,

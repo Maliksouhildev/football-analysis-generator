@@ -121,13 +121,16 @@ class EventAnchorResolver:
 
     @staticmethod
     def _extract_event_info(event: Any) -> Dict[str, Any]:
-        """Extracts standardized attributes from CanonicalMatchEvent or dict."""
+        """Extracts standardized attributes from MatchEvent, CanonicalMatchEvent, or dict."""
+        if hasattr(event, "to_dict") and callable(event.to_dict):
+            event = event.to_dict()
+
         if isinstance(event, dict):
-            p_dict = event.get("primary_player") or event.get("player") or {}
+            p_dict = event.get("primary_player") or event.get("player") or event.get("player_name") or {}
             p_name = p_dict.get("name") if isinstance(p_dict, dict) else str(p_dict)
-            t_dict = event.get("team") or {}
+            t_dict = event.get("team") or event.get("team_name") or {}
             t_name = t_dict.get("name") if isinstance(t_dict, dict) else str(t_dict)
-            ev_type = str(event.get("event_type") or event.get("type") or "pass").lower()
+            ev_type = str(event.get("event_type") or event.get("type") or event.get("event") or "pass").lower()
             ev_id = str(event.get("id") or event.get("event_id") or "")
             ts = float(event.get("video_timestamp_sec") or event.get("timestamp_sec") or 0.0)
 
@@ -251,8 +254,13 @@ class EventAnchorResolver:
             List of evaluated candidates with detailed possession scoring metrics.
         """
         ev_info = self._extract_event_info(event)
-        is_offensive = ev_info["event_type"] in (
-            "pass", "shot", "goal", "carry", "progressive_carry", "dribble"
+        ev_t = ev_info["event_type"].lower()
+        is_offensive = any(
+            k in ev_t
+            for k in (
+                "pass", "shot", "goal", "carry", "dribble", "possession",
+                "buildup", "clearance", "distribution", "circulation", "kickoff"
+            )
         )
 
         # Extract ball coordinates
@@ -267,6 +275,8 @@ class EventAnchorResolver:
             ball_vel = ball.get("velocity")
             if "center" in ball:
                 ball_img_pos = ball["center"]
+            elif "pos" in ball:
+                ball_img_pos = ball["pos"]
             elif "box" in ball:
                 bb = ball["box"]
                 ball_img_pos = ((bb[0] + bb[2]) / 2.0, (bb[1] + bb[3]) / 2.0)
