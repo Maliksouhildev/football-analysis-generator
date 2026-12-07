@@ -1,0 +1,17 @@
+# Custom BoT-SORT configuration tuned for broadcast football player tracking
+tracker_type: botsort
+track_high_thresh: 0.35
+track_low_thresh: 0.10
+new_track_thresh: 0.45
+track_buffer: 90
+match_thresh: 0.85
+fuse_score: True
+
+# Global Motion Compensation for moving broadcast camera
+gmc_method: sparseOptFlow
+
+# ReID thresholds (disabled for CPU efficiency)
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto
