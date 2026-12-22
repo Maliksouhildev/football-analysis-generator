@@ -41,6 +41,13 @@ logger = logging.getLogger("vision_pipeline.full_clip_tracker_sync")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BOTSORT_CFG = REPO_ROOT / "configs" / "botsort_football.yaml"
+DEFAULT_PLAYER_OV_MODEL = REPO_ROOT / "models" / "yolov8n_openvino_model"
+
+
+def resolve_default_player_model() -> str:
+    if DEFAULT_PLAYER_OV_MODEL.is_dir():
+        return str(DEFAULT_PLAYER_OV_MODEL)
+    return "yolov8n.pt"
 
 
 def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_sec: float) -> Dict[str, Any]:
@@ -633,8 +640,12 @@ def run_full_pipeline(
     # =========================================================================
     # PASS 1: Stride=2 BoT-SORT (botsort_football.yaml, conf=0.15) + Pan + Hungarian Stitching
     # =========================================================================
-    logger.info(f"Pass 1: Running BoT-SORT ({botsort_cfg_path.name}, stride={stride}, conf=0.15) + camera-pan estimation...")
-    body_model = YOLO("yolov8n.pt")
+    player_model_path = resolve_default_player_model()
+    logger.info(
+        f"Pass 1: Running BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, stride={stride}, conf=0.15) "
+        "+ camera-pan estimation..."
+    )
+    body_model = YOLO(player_model_path, task="detect")
     raw_track_history: Dict[int, List[Tuple[int, List[float], str]]] = defaultdict(list)
     cum_pan: Dict[int, Tuple[float, float]] = {}
     prev_small_gray = None
@@ -724,16 +735,29 @@ def run_full_pipeline(
             })
 
     # =========================================================================
-    # PASS 2A: Stateful Ball Continuity Tracking across WhoScored Touch Windows
+    # PASS 2A: Continuous OpenVINO 320x320 ROI + Pan-Compensated Kalman + Bidirectional Ball Tracker
     # =========================================================================
-    logger.info("Pass 2A: Running stateful ball continuity tracker inside [-1.8s, +1.6s] WhoScored windows...")
-    ball_fast = TiledBallCarrierDetector(model_path="yolov8n.pt", ball_conf=0.04)
-    ball_hq = TiledBallCarrierDetector(model_path="yolo11x.pt", ball_conf=0.04)
-    ball_tracker = StatefulBallTracker(stride=stride, max_jump_per_step=110.0, max_interp_steps=3)
+    sorted_f_keys = sorted(frame_bodies.keys())
+    ball_det = TiledBallCarrierDetector(ball_conf=0.12)
+    logger.info(
+        f"Pass 2A: Tracking ball continuously across {len(sorted_f_keys)} strided frames "
+        f"using {Path(ball_det.model_path).name} (320x320 ROI + pan-compensated Kalman + backward smoother)..."
+    )
+    ball_cache, ball_stats = ball_det.track_ball_clip_roi(
+        video_path=video_path,
+        frame_order=sorted_f_keys,
+        player_data_by_frame=frame_bodies,
+        cum_pan=cum_pan,
+        stride=stride,
+        mask_top=45,
+        mask_bottom=880,
+        reacquire_miss_frames=5,
+    )
 
-    # Pre-compute window frame ranges for all touches in range
-    touch_windows: List[Tuple[Dict[str, Any], List[int]]] = []
-    unique_ball_frames: set[int] = set()
+    # Slice continuous ball trajectory into [-1.8s, +1.6s] WhoScored touch windows
+    window_tracked_balls: List[Tuple[Dict[str, Any], List[int], Dict[int, Optional[Dict[str, Any]]]]] = []
+    total_win_frames = 0
+    total_win_covered = 0
     for w in touches:
         rel_sec = w["t_sec"] - clip_start_sec
         center_f = int(rel_sec * fps)
@@ -741,63 +765,27 @@ def run_full_pipeline(
         win_end = min(cut_frame - 1, center_f + int(1.6 * fps))
         if win_start >= cut_frame:
             continue
-        win_frames = [
-            f_idx for f_idx in range((win_start // stride) * stride, win_end + 1, stride)
-            if f_idx >= win_start and f_idx in frame_bodies
-        ]
+        win_frames = [f for f in sorted_f_keys if win_start <= f <= win_end]
         if win_frames:
-            touch_windows.append((w, win_frames))
-            unique_ball_frames.update(win_frames)
+            win_map = {f: ball_cache.get(f) for f in win_frames}
+            window_tracked_balls.append((w, win_frames, win_map))
+            total_win_frames += len(win_frames)
+            total_win_covered += sum(1 for f in win_frames if win_map[f] is not None)
 
-    # Extract ALL turf-validated ball candidates once per unique window frame
-    raw_cands_cache: Dict[int, List[Dict[str, Any]]] = {}
-    cap = cv2.VideoCapture(video_path)
-    for f_idx in sorted(unique_ball_frames):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        det_res = ball_fast.detect(frame, detect_players=False)
-        cands = det_res["ball_candidates"]
-        if not cands:
-            det_res = ball_hq.detect(frame, detect_players=False)
-            cands = det_res["ball_candidates"]
-        raw_cands_cache[f_idx] = cands
-    cap.release()
-
-    # Run StatefulBallTracker per touch window (with Pass 1 player boxes for sock filtering)
-    window_tracked_balls: List[Tuple[Dict[str, Any], List[int], Dict[int, Optional[Dict[str, Any]]]]] = []
-    ball_cache: Dict[int, Optional[Dict[str, Any]]] = {}
-    total_win_frames = 0
-    total_covered_frames = 0
-    total_interpolated = 0
-    total_rejected_teleports = 0
-    total_sock_rejects = 0
-
-    for w, win_frames in touch_windows:
-        pboxes_map = {f: [b["bbox"] for b in frame_bodies.get(f, [])] for f in win_frames}
-        tracked_balls, bstats = ball_tracker.track_sequence(win_frames, raw_cands_cache, pboxes_map)
-        window_tracked_balls.append((w, win_frames, tracked_balls))
-
-        total_win_frames += bstats["total_frames"]
-        total_covered_frames += bstats["detected_frames"] + bstats["interpolated_frames"]
-        total_interpolated += bstats["interpolated_frames"]
-        total_rejected_teleports += bstats["rejected_teleports"]
-        total_sock_rejects += bstats["sock_rejects"]
-
-        for f_idx, b in tracked_balls.items():
-            if b is not None and (f_idx not in ball_cache or ball_cache[f_idx] is None or not b.get("interpolated")):
-                ball_cache[f_idx] = b
-
-    ball_coverage_pct = round(100.0 * total_covered_frames / max(1, total_win_frames), 1)
+    ball_coverage_pct = round(100.0 * total_win_covered / max(1, total_win_frames), 1)
+    total_interpolated = int(ball_stats["interpolated_frames"])
+    total_rejected_teleports = int(ball_stats["rejected_teleports"])
+    total_sock_rejects = int(ball_stats["sock_rejects"])
+    total_ref_rejects = int(ball_stats.get("ref_rejects", 0))
     logger.info(
-        f"[Pass 2A Summary] Ball window coverage: {ball_coverage_pct:.1f}% "
-        f"| Interpolated frames: {total_interpolated} | Rejected teleports: {total_rejected_teleports} "
-        f"| Sock rejects: {total_sock_rejects}"
+        f"[Pass 2A Summary] Ball coverage (clip={ball_stats['coverage_pct']:.1f}%, windows={ball_coverage_pct:.1f}%) "
+        f"| ROI320 hits: {ball_stats.get('roi320_hits', 0)} | Full searches: {ball_stats.get('full_searches', 0)} "
+        f"| Interpolated: {total_interpolated} | Rejected teleports: {total_rejected_teleports} "
+        f"| Cleat rejects: {total_sock_rejects} | Ref upper-body rejects: {total_ref_rejects}"
     )
 
     # =========================================================================
-    # PASS 2B: Two-Pass Kit Lock -> Feet-Only Kick-Impulse Anchoring -> Conflict Splitting
+    # PASS 2B: Two-Pass Kit Lock -> Feet-Only Hysteresis + Kick-Impulse Anchoring -> Conflict Splitting
     # =========================================================================
     # Pre-Pass (Kit Lock): unambiguous contacts where EXACTLY ONE non-REF tracklet has feet within 0.45 * bbox_height
     unambiguous_votes: List[Tuple[str, str]] = []
@@ -812,7 +800,7 @@ def run_full_pipeline(
                 if b["kit_bucket"] == "REF":
                     continue
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
-                if d_foot <= 0.45 * b["height"]:
+                if d_foot <= max(35.0, 0.45 * b["height"]):
                     near_players.append(b)
             if len(near_players) == 1:
                 unambiguous_votes.append((w["team_short"], near_players[0]["kit_bucket"]))
@@ -822,7 +810,7 @@ def run_full_pipeline(
         stid: kit_to_team.get(kb, kb) for stid, kb in stitched_kit.items()
     }
 
-    # Main Anchor Pass: strict same-team feet-only matching + kick-impulse inflection detection
+    # Main Anchor Pass: strict same-team feet-only + possession hysteresis (>=2 strided frames) OR kick-impulse
     anchors_by_tid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     anchor_events_log: List[str] = []
     last_anchor_frame = -18
@@ -830,13 +818,14 @@ def run_full_pipeline(
     last_pos: Optional[Tuple[float, float]] = None
 
     for w, win_frames, tracked_balls in window_tracked_balls:
-        # Compute per-step ball velocity v(t) and acceleration impulse ||v(t+1) - v(t)||
         step_vels: Dict[int, Tuple[float, float]] = {}
         for i in range(len(win_frames) - 1):
             fa, fb = win_frames[i], win_frames[i + 1]
             ba, bb = tracked_balls.get(fa), tracked_balls.get(fb)
             if ba is not None and bb is not None:
-                step_vels[fa] = (bb["center"][0] - ba["center"][0], bb["center"][1] - ba["center"][1])
+                pxa, pya = cum_pan.get(fa, (0.0, 0.0))
+                pxb, pyb = cum_pan.get(fb, (0.0, 0.0))
+                step_vels[fa] = ((bb["center"][0] + pxb) - (ba["center"][0] + pxa), (bb["center"][1] + pyb) - (ba["center"][1] + pya))
 
         step_impulse: Dict[int, float] = {}
         for i in range(1, len(win_frames) - 1):
@@ -846,13 +835,16 @@ def run_full_pipeline(
                 dvy = step_vels[f_curr][1] - step_vels[f_prev][1]
                 step_impulse[f_curr] = math.hypot(dvx, dvy)
 
-        # Collect feet-only contact candidates strictly matching w["team_short"]
         contact_candidates: List[Dict[str, Any]] = []
+        consec_by_tid: Dict[int, int] = defaultdict(int)
+        prev_contact_tid: Optional[int] = None
+
         for f_idx in win_frames:
-            if f_idx < last_anchor_frame + 12:
+            if f_idx < last_anchor_frame + 10:
                 continue
             ball = tracked_balls.get(f_idx)
             if ball is None:
+                prev_contact_tid = None
                 continue
             bx, by = ball["center"]
 
@@ -861,8 +853,12 @@ def run_full_pipeline(
                 tid = b["tid"]
                 if tid_team_short.get(tid) != w["team_short"]:
                     continue
-                contact_radius = max(25.0, 0.45 * b["height"])
+                contact_radius = max(45.0, 0.50 * b["height"])
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
+                # For throw-ins at top touchline (y1 < 230), also allow hand/head contact distance
+                if b["bbox"][1] < 230 and d_foot > contact_radius:
+                    d_hand = math.hypot((b["bbox"][0] + b["bbox"][2]) / 2.0 - bx, b["bbox"][1] - by)
+                    d_foot = min(d_foot, d_hand)
                 if d_foot > contact_radius:
                     continue
 
@@ -872,7 +868,7 @@ def run_full_pipeline(
                     last_player_name
                     and w["player"] != last_player_name
                     and last_pos is not None
-                    and (f_idx - last_anchor_frame) < int(1.4 * fps)
+                    and (f_idx - last_anchor_frame) < int(1.2 * fps)
                     and math.hypot(cx - last_pos[0], cy - last_pos[1]) < 75.0
                 ):
                     continue
@@ -889,26 +885,30 @@ def run_full_pipeline(
                     }
 
             if frame_best is not None:
+                tid = frame_best["tid"]
+                consec_by_tid[tid] = (consec_by_tid[tid] + 1) if tid == prev_contact_tid else 1
+                prev_contact_tid = tid
+                frame_best["consec"] = consec_by_tid[tid]
                 contact_candidates.append(frame_best)
+            else:
+                prev_contact_tid = None
 
         if not contact_candidates:
             continue
 
-        # Select kick/touch inflection frame:
-        # 1) Earliest contact frame with sharp ball speed/direction impulse (>= 22 px/step), OR
-        # 2) Earliest local minimum of foot_dist right before ball accelerates away.
-        chosen = None
-        impulse_hits = [c for c in contact_candidates if c["impulse"] >= 22.0]
+        # Possession hysteresis: prefer candidates with >=2 consecutive strided frames (4+ frames) OR sharp kick impulse (>=22)
+        hysteresis_hits = [c for c in contact_candidates if c["consec"] >= 2 or c["impulse"] >= 22.0]
+        pool = hysteresis_hits if hysteresis_hits else contact_candidates
+
+        impulse_hits = [c for c in pool if c["impulse"] >= 22.0]
         if impulse_hits:
-            # Prefer earliest inflection cluster (within 0.45s of first impulse hit, pick tightest foot contact)
             first_imp_f = impulse_hits[0]["frame"]
             cluster = [c for c in impulse_hits if c["frame"] - first_imp_f <= int(0.45 * fps)]
             chosen = min(cluster, key=lambda c: c["dist"] - 0.15 * c["impulse"])
         else:
-            # Find local minimum of foot_dist in the first contact cluster before ball departs
-            first_f = contact_candidates[0]["frame"]
-            cluster = [contact_candidates[0]]
-            for c in contact_candidates[1:]:
+            first_f = pool[0]["frame"]
+            cluster = [pool[0]]
+            for c in pool[1:]:
                 if c["frame"] - cluster[-1]["frame"] <= stride * 3 and c["frame"] - first_f <= int(0.7 * fps):
                     cluster.append(c)
                 else:
@@ -923,7 +923,7 @@ def run_full_pipeline(
             anchors_by_tid[chosen["tid"]].append(chosen)
             anchor_events_log.append(
                 f"{w['clock']} (f={chosen['frame']}) -> ST{chosen['tid']}: {w['player']} "
-                f"({w['team_short']}, foot_dist={chosen['dist']:.1f}px, impulse={chosen['impulse']:.1f})"
+                f"({w['team_short']}, foot_dist={chosen['dist']:.1f}px, consec={chosen['consec']}, impulse={chosen['impulse']:.1f})"
             )
 
     shirt_lookup = {}
@@ -1082,9 +1082,13 @@ def run_full_pipeline(
         "stitched_tracks": len(stitched_history),
         "avg_track_duration_sec": round(avg_track_duration_sec, 2),
         "ball_coverage_pct": ball_coverage_pct,
+        "ball_clip_coverage_pct": ball_stats.get("coverage_pct", 0.0),
+        "roi320_hits": ball_stats.get("roi320_hits", 0),
+        "full_searches": ball_stats.get("full_searches", 0),
         "interpolated_ball_frames": total_interpolated,
         "rejected_teleports": total_rejected_teleports,
         "sock_rejects": total_sock_rejects,
+        "ref_rejects": total_ref_rejects,
         "kit_mapping": kit_to_team,
         "kit_mapping_confidence": round(kit_confidence, 3),
         "conflict_splits": conflict_splits,

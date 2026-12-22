@@ -7,6 +7,8 @@ __pycache__/
 *.pyc
 
 *.pt
+*_openvino_model/
+models/
 *.part
 checkpoints/
 assets/

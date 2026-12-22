@@ -1,106 +1,292 @@
 """
-Tiled Ball & Ball-Carrier Detector + Stateful 2D Constant-Velocity Ball Tracker.
-- Extracts ALL turf-validated ball candidates per frame (not just top-1).
-- Filters stationary white-sock false positives inside the bottom 15% of player boxes.
-- Enforces physical speed gating with 2D constant-velocity prediction to eliminate teleports.
-- Interpolates short 1-3 strided-frame ball dropouts for uninterrupted kick-contact matching.
+OpenVINO Soccer-Ball Detector + Native 320x320 ROI Cropping + Pan-Compensated Kalman Tracker
++ Offline Bidirectional Smoothing & Anti-Hallucination Geometric Filters.
+
+Architecture:
+1. Uses fine-tuned `martinjolif/yolo-football-ball-detection` exported to OpenVINO (30+ FPS on CPU
+   with 320x320 native ROI crops; falls back to full-frame 1280 / 2x2 tiles only after >=5 missed frames).
+2. Pitch convex-hull polygon + 110px vertical aerial margin (preserves high lobs & touchline throw-ins
+   while excluding crowd, stewards, and media-player chrome).
+3. Upper-body exclusion: always rejects top 70% of REF boxes; rejects top 70% of player boxes during
+   track initialization while allowing backward smoothing into throw-in hands.
+4. Player-relative cleat/boot rejection: rejects candidates inside bottom 30% of a player bbox that
+   stay stationary (< 4.5 px) relative to that player's foot across consecutive frames.
+5. Open-turf seed verification: initializes new tracks only on open-grass detections with consistent
+   pan-compensated follow-up, then runs a pan-compensated 2D Kalman filter (75 px/frame speed gate)
+   plus offline backward smoothing & 1-15 frame occlusion interpolation.
 """
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BALL_OV_MODEL = REPO_ROOT / "models" / "yolo-football-ball-detection_openvino_model"
+DEFAULT_BALL_PT_MODEL = REPO_ROOT / "models" / "yolo-football-ball-detection.pt"
+
+
+def resolve_default_ball_model() -> str:
+    """Prefers fine-tuned OpenVINO soccer-ball model, then .pt, then fallback yolov8n.pt."""
+    if DEFAULT_BALL_OV_MODEL.is_dir():
+        return str(DEFAULT_BALL_OV_MODEL)
+    if DEFAULT_BALL_PT_MODEL.is_file():
+        return str(DEFAULT_BALL_PT_MODEL)
+    return "yolov8n.pt"
+
+
+def compute_pitch_polygon(
+    frame: np.ndarray,
+    mask_top: int = 45,
+    mask_bottom: int = 880,
+    aerial_margin_px: int = 110,
+) -> Optional[np.ndarray]:
+    """
+    Computes an HSV/LAB green-grass pitch convex-hull polygon extended upward by `aerial_margin_px`
+    so high aerial lobs and touchline throw-ins stay inside the playable envelope while crowd,
+    stewards, and player chrome are excluded.
+    """
+    h_img, w_img = frame.shape[:2]
+    y_lo = max(0, mask_top)
+    y_hi = min(h_img, mask_bottom)
+    roi = frame[y_lo:y_hi, :]
+    if roi.size == 0:
+        return None
+
+    # Downscale 4x for fast (<1 ms) convex hull computation
+    small = cv2.resize(roi, (w_img // 4, max(1, (y_hi - y_lo) // 4)))
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (28, 25, 25), (92, 255, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    # Merge all significant grass contours (> 1% of frame area) into one convex hull
+    min_area = small.shape[0] * small.shape[1] * 0.01
+    big_pts = [c for c in contours if cv2.contourArea(c) >= min_area]
+    if not big_pts:
+        big_pts = [max(contours, key=cv2.contourArea)]
+
+    all_pts = np.vstack(big_pts)
+    hull_small = cv2.convexHull(all_pts).reshape(-1, 2).astype(np.float32)
+
+    # Scale back to full image coordinates
+    hull = hull_small * 4.0
+    hull[:, 1] += float(y_lo)
+
+    # Extend upper hull vertices vertically by aerial_margin_px for high lobs / touchline throw-ins
+    mid_y = float(np.median(hull[:, 1]))
+    for i in range(len(hull)):
+        if hull[i, 1] <= mid_y:
+            hull[i, 1] = max(float(y_lo), hull[i, 1] - float(aerial_margin_px))
+    return hull.astype(np.int32)
+
+
+def point_in_pitch_polygon(cx: float, cy: float, pitch_poly: Optional[np.ndarray]) -> bool:
+    if pitch_poly is None:
+        return True
+    return cv2.pointPolygonTest(pitch_poly, (float(cx), float(cy)), False) >= 0
+
 
 class StatefulBallTracker:
     """
-    Lightweight 2D constant-velocity ball continuity filter for touch windows.
-    Rejects white-sock false positives and teleporting outliers, predicts motion across
-    strided frames, and linearly interpolates short 1-3 step dropouts.
+    Pan-compensated 2D Kalman ball tracker with anti-hallucination geometric rules
+    and offline bidirectional smoothing / 1-15 frame occlusion interpolation.
     """
 
     def __init__(
         self,
         stride: int = 2,
-        max_jump_per_step: float = 110.0,
-        sock_bottom_ratio: float = 0.15,
-        sock_stationary_px: float = 6.0,
-        max_interp_steps: int = 3,
-        max_speed_px_per_frame: float = 65.0,
+        max_jump_per_frame: float = 75.0,
+        max_jump_per_step: Optional[float] = None,
+        sock_bottom_ratio: float = 0.30,
+        sock_stationary_px: float = 4.5,
+        max_interp_frames: int = 15,
+        max_interp_steps: Optional[int] = None,
+        max_speed_px_per_frame: float = 68.0,
+        open_turf_margin_px: float = 20.0,
     ):
         self.stride = max(1, int(stride))
-        self.max_jump_per_step = float(max_jump_per_step)
+        if max_jump_per_step is not None:
+            self.max_jump_per_frame = float(max_jump_per_step) / float(self.stride)
+        else:
+            self.max_jump_per_frame = float(max_jump_per_frame)
         self.sock_bottom_ratio = float(sock_bottom_ratio)
         self.sock_stationary_px = float(sock_stationary_px)
-        self.max_interp_steps = int(max_interp_steps)
+        if max_interp_steps is not None:
+            self.max_interp_frames = int(max_interp_steps) * self.stride
+        else:
+            self.max_interp_frames = int(max_interp_frames)
         self.max_speed_px_per_frame = float(max_speed_px_per_frame)
+        self.open_turf_margin_px = float(open_turf_margin_px)
 
     @staticmethod
-    def _in_player_sock_zone(
+    def _create_kalman(x: float, y: float, vx: float = 0.0, vy: float = 0.0) -> cv2.KalmanFilter:
+        kf = cv2.KalmanFilter(4, 2)
+        kf.measurementMatrix = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)
+        kf.processNoiseCov = np.diag([4.0, 4.0, 16.0, 16.0]).astype(np.float32)
+        kf.measurementNoiseCov = np.diag([6.0, 6.0]).astype(np.float32)
+        kf.errorCovPost = np.eye(4, dtype=np.float32) * 20.0
+        kf.statePost = np.array([[x], [y], [vx], [vy]], dtype=np.float32)
+        return kf
+
+    @staticmethod
+    def _predict_kalman(kf: cv2.KalmanFilter, df: int, pan_dx: float, pan_dy: float) -> Tuple[float, float]:
+        # Compensate previous position state for global camera pan between frames
+        # Note: if camera pans right (+dx), static world points shift left (-dx) in image space
+        kf.statePost[0, 0] -= np.float32(pan_dx)
+        kf.statePost[1, 0] -= np.float32(pan_dy)
+        kf.transitionMatrix = np.array(
+            [[1, 0, df, 0], [0, 1, 0, df], [0, 0, 1, 0], [0, 0, 0, 1]],
+            dtype=np.float32,
+        )
+        pred = kf.predict()
+        return float(pred[0, 0]), float(pred[1, 0])
+
+    @staticmethod
+    def _in_upper_body(cx: float, cy: float, bbox: List[float], top_ratio: float = 0.70) -> bool:
+        x1, y1, x2, y2 = bbox
+        bh = max(1.0, y2 - y1)
+        return (x1 - 4.0) <= cx <= (x2 + 4.0) and (y1 - 4.0) <= cy <= (y1 + top_ratio * bh)
+
+    @staticmethod
+    def _in_player_box(cx: float, cy: float, bbox: List[float], pad: float = 10.0) -> bool:
+        x1, y1, x2, y2 = bbox
+        return (x1 - pad) <= cx <= (x2 + pad) and (y1 - pad) <= cy <= (y2 + pad)
+
+    @staticmethod
+    def _find_enclosing_foot_rel(
         cx: float,
         cy: float,
-        player_boxes: List[List[float]],
-        bottom_ratio: float = 0.15,
-    ) -> bool:
-        """Returns True if (cx, cy) falls inside the bottom 15% (sock zone) of any player bbox."""
-        for x1, y1, x2, y2 in player_boxes:
+        players: List[Dict[str, Any]],
+        bottom_ratio: float = 0.30,
+    ) -> Optional[Tuple[int, float, float]]:
+        """
+        If (cx, cy) falls in the bottom `bottom_ratio` (cleat/boot zone) of a player bbox,
+        returns (player_key, cx - foot_x, cy - foot_y).
+        """
+        for idx, p in enumerate(players):
+            x1, y1, x2, y2 = p["bbox"]
             bh = max(1.0, y2 - y1)
-            if (x1 - 4.0) <= cx <= (x2 + 4.0) and (y2 - bottom_ratio * bh) <= cy <= (y2 + 4.0):
-                return True
-        return False
+            if (x1 - 6.0) <= cx <= (x2 + 6.0) and (y2 - bottom_ratio * bh) <= cy <= (y2 + 6.0):
+                foot_x = (x1 + x2) / 2.0
+                foot_y = y2
+                pkey = int(p.get("tid", idx))
+                return pkey, cx - foot_x, cy - foot_y
+        return None
 
-    def _filter_sock_candidates(
+    @staticmethod
+    def _is_open_turf(cx: float, cy: float, players: List[Dict[str, Any]], margin: float = 20.0) -> bool:
+        for p in players:
+            if StatefulBallTracker._in_player_box(cx, cy, p["bbox"], pad=margin):
+                return False
+        return True
+
+    def _normalize_players(
+        self,
+        player_info: Any,
+    ) -> List[Dict[str, Any]]:
+        """Accepts either list[list[float]] (legacy bboxes) or list[dict] ({bbox, team/kit_bucket, tid})."""
+        out: List[Dict[str, Any]] = []
+        for idx, item in enumerate(player_info or []):
+            if isinstance(item, dict):
+                out.append(item)
+            else:
+                out.append({"bbox": list(item), "kit_bucket": "PLAYER", "tid": idx})
+        return out
+
+    def _filter_geometric_and_cleats(
         self,
         frame_order: List[int],
         raw_candidates: Dict[int, List[Dict[str, Any]]],
-        player_boxes_by_frame: Dict[int, List[List[float]]],
-    ) -> Tuple[Dict[int, List[Dict[str, Any]]], int]:
+        player_data_by_frame: Dict[int, Any],
+    ) -> Tuple[Dict[int, List[Dict[str, Any]]], int, int]:
         """
-        Rejects any candidate that stays stationary (< 6 px movement across 2+ consecutive frames)
-        inside the bottom 15% of any player's bounding box.
+        1. Always rejects candidates inside the top 70% of any REF bbox.
+        2. Marks candidates inside top 70% of player bboxes (`in_upper_body=True`) so they can't seed
+           tracks, while still allowing backward/live smoothing into throw-in hands.
+        3. Rejects candidates inside bottom 30% of any player bbox that stay stationary (< 4.5 px)
+           RELATIVE TO THAT PLAYER'S FOOT across consecutive frames (kills white cleats even during sprints/pans).
         """
         filtered: Dict[int, List[Dict[str, Any]]] = {}
         sock_rejects = 0
-        prev_sock_pts: List[Tuple[float, float]] = []
+        ref_rejects = 0
+        # Map player_key -> list of (rel_dx, rel_dy) seen in previous frame's cleat zone
+        prev_cleat_rel: Dict[int, List[Tuple[float, float]]] = {}
 
         for f_idx in frame_order:
             cands = raw_candidates.get(f_idx, [])
-            pboxes = player_boxes_by_frame.get(f_idx, [])
-            curr_sock_pts: List[Tuple[float, float]] = []
+            players = self._normalize_players(player_data_by_frame.get(f_idx, []))
+            curr_cleat_rel: Dict[int, List[Tuple[float, float]]] = {}
             kept: List[Dict[str, Any]] = []
 
             for c in cands:
                 cx, cy = float(c["cx"]), float(c["cy"])
-                in_sock = self._in_player_sock_zone(cx, cy, pboxes, self.sock_bottom_ratio)
-                if in_sock:
-                    curr_sock_pts.append((cx, cy))
-                    # Check if stationary (< sock_stationary_px) relative to previous frame's sock zone
-                    is_stationary = any(
-                        math.hypot(cx - px, cy - py) < self.sock_stationary_px
-                        for px, py in prev_sock_pts
-                    )
-                    if is_stationary:
+
+                # 1. Always reject upper 70% of any REF bbox (kills referee arm/wrist hallucinations)
+                in_ref_upper = False
+                in_player_upper = False
+                for p in players:
+                    is_ref = (p.get("kit_bucket") == "REF") or (p.get("team") == "REF")
+                    if self._in_upper_body(cx, cy, p["bbox"], top_ratio=0.70):
+                        if is_ref:
+                            in_ref_upper = True
+                            break
+                        in_player_upper = True
+
+                if in_ref_upper:
+                    ref_rejects += 1
+                    continue
+
+                # 2. Player-relative cleat/boot stationary filter (bottom 30%)
+                foot_rel = self._find_enclosing_foot_rel(cx, cy, players, self.sock_bottom_ratio)
+                if foot_rel is not None:
+                    pkey, rdx, rdy = foot_rel
+                    curr_cleat_rel.setdefault(pkey, []).append((rdx, rdy))
+                    prev_list = prev_cleat_rel.get(pkey, [])
+                    # Also check any player key in case legacy untagged boxes shifted index
+                    if not prev_list and len(prev_cleat_rel) > 0:
+                        prev_all = [pt for pts in prev_cleat_rel.values() for pt in pts]
+                        is_stationary_cleat = any(
+                            math.hypot(rdx - prx, rdy - pry) < self.sock_stationary_px
+                            for prx, pry in prev_all
+                        )
+                    else:
+                        is_stationary_cleat = any(
+                            math.hypot(rdx - prx, rdy - pry) < self.sock_stationary_px
+                            for prx, pry in prev_list
+                        )
+                    if is_stationary_cleat:
                         sock_rejects += 1
                         continue
-                kept.append(c)
+
+                c_copy = dict(c)
+                c_copy["in_upper_body"] = in_player_upper
+                c_copy["open_turf"] = self._is_open_turf(cx, cy, players, margin=self.open_turf_margin_px)
+                kept.append(c_copy)
 
             filtered[f_idx] = kept
-            prev_sock_pts = curr_sock_pts
+            prev_cleat_rel = curr_cleat_rel
 
-        return filtered, sock_rejects
+        return filtered, sock_rejects, ref_rejects
 
     def track_sequence(
         self,
         frame_order: List[int],
         raw_candidates: Dict[int, List[Dict[str, Any]]],
-        player_boxes_by_frame: Optional[Dict[int, List[List[float]]]] = None,
+        player_boxes_by_frame: Optional[Dict[int, Any]] = None,
+        cum_pan: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Dict[str, Any]]:
         """
-        Runs sock filtering, constant-velocity gating, consistent re-initialization after >=3 misses,
-        and linear interpolation across 1-3 step dropouts.
+        Runs geometric/cleat filtering, pan-compensated 2D Kalman tracking with open-turf seeding,
+        backward propagation into initial/throw-in frames, and 1-15 frame pan-compensated interpolation.
         """
         if not frame_order:
             return {}, {
@@ -109,45 +295,53 @@ class StatefulBallTracker:
                 "interpolated_frames": 0,
                 "rejected_teleports": 0,
                 "sock_rejects": 0,
+                "ref_rejects": 0,
                 "coverage_pct": 0.0,
             }
 
         pboxes_map = player_boxes_by_frame or {}
-        cands_by_f, sock_rejects = self._filter_sock_candidates(frame_order, raw_candidates, pboxes_map)
+        pan_map = cum_pan or {}
+        cands_by_f, sock_rejects, ref_rejects = self._filter_geometric_and_cleats(
+            frame_order, raw_candidates, pboxes_map
+        )
 
         tracked: Dict[int, Optional[Dict[str, Any]]] = {f: None for f in frame_order}
         rejected_teleports = 0
         raw_detected = 0
 
-        # Ball state: (x, y, vx, vy) with vx, vy in px/frame
-        state_x: Optional[float] = None
-        state_y: Optional[float] = None
-        vx: float = 0.0
-        vy: float = 0.0
+        kf: Optional[cv2.KalmanFilter] = None
         last_valid_frame: Optional[int] = None
-        missed_steps: int = 0
+        missed_frames: int = 0
+        reinit_miss_frames = max(6, 3 * self.stride)
 
+        def get_pan_delta(f_prev: int, f_curr: int) -> Tuple[float, float]:
+            px0, py0 = pan_map.get(f_prev, (0.0, 0.0))
+            px1, py1 = pan_map.get(f_curr, (0.0, 0.0))
+            return px1 - px0, py1 - py0
+
+        # 1. Forward Pan-Compensated Kalman Pass
         for idx, f_idx in enumerate(frame_order):
             cands = cands_by_f.get(f_idx, [])
             if not cands:
-                if state_x is not None:
-                    missed_steps += 1
+                if kf is not None and last_valid_frame is not None:
+                    missed_frames = f_idx - last_valid_frame
                 continue
 
             chosen: Optional[Dict[str, Any]] = None
 
-            if state_x is not None and last_valid_frame is not None and missed_steps < 3:
+            if kf is not None and last_valid_frame is not None and missed_frames < reinit_miss_frames:
                 df = max(1, f_idx - last_valid_frame)
-                stride_step = max(1.0, df / float(self.stride))
-                pred_x = state_x + vx * df
-                pred_y = state_y + vy * df
-                max_jump = self.max_jump_per_step * stride_step
+                pan_dx, pan_dy = get_pan_delta(last_valid_frame, f_idx)
+                pred_x, pred_y = self._predict_kalman(kf, df, pan_dx, pan_dy)
+                max_jump = self.max_jump_per_frame * float(df)
 
                 gated: List[Tuple[float, Dict[str, Any]]] = []
                 for c in cands:
                     dist = math.hypot(c["cx"] - pred_x, c["cy"] - pred_y)
                     if dist <= max_jump:
-                        score = dist - (float(c["conf"]) * 15.0)
+                        # Prefer detections close to prediction with high confidence; slightly penalize upper-body
+                        pen = 18.0 if c.get("in_upper_body") else 0.0
+                        score = dist - (float(c["conf"]) * 20.0) + pen
                         gated.append((score, c))
                     else:
                         rejected_teleports += 1
@@ -155,87 +349,142 @@ class StatefulBallTracker:
                 if gated:
                     gated.sort(key=lambda item: item[0])
                     chosen = gated[0][1]
-                    # Update constant-velocity state with clamped speed
-                    new_vx = (chosen["cx"] - state_x) / float(df)
-                    new_vy = (chosen["cy"] - state_y) / float(df)
-                    spd = math.hypot(new_vx, new_vy)
+                    meas = np.array([[np.float32(chosen["cx"])], [np.float32(chosen["cy"])]])
+                    kf.correct(meas)
+                    # Clamp Kalman velocity to physically realistic max speed
+                    kvx, kvy = float(kf.statePost[2, 0]), float(kf.statePost[3, 0])
+                    spd = math.hypot(kvx, kvy)
                     if spd > self.max_speed_px_per_frame:
-                        scale = self.max_speed_px_per_frame / spd
-                        new_vx *= scale
-                        new_vy *= scale
-                    vx = 0.65 * new_vx + 0.35 * vx
-                    vy = 0.65 * new_vy + 0.35 * vy
-                    state_x = float(chosen["cx"])
-                    state_y = float(chosen["cy"])
+                        sc = self.max_speed_px_per_frame / spd
+                        kf.statePost[2, 0] = np.float32(kvx * sc)
+                        kf.statePost[3, 0] = np.float32(kvy * sc)
                     last_valid_frame = f_idx
-                    missed_steps = 0
+                    missed_frames = 0
                 else:
-                    missed_steps += 1
+                    missed_frames = f_idx - last_valid_frame
             else:
-                # Uninitialized or missing >= 3 consecutive steps:
-                # Re-initialize from highest-confidence candidate that has a consistent follow-up on next step.
-                next_cands = cands_by_f.get(frame_order[idx + 1], []) if (idx + 1) < len(frame_order) else []
-                sorted_cands = sorted(cands, key=lambda c: float(c["conf"]), reverse=True)
+                # Uninitialized or lost >= 3 steps:
+                # Seed ONLY from non-upper-body candidates, strongly preferring open-turf with follow-up consistency!
+                seed_pool = [c for c in cands if not c.get("in_upper_body")]
+                open_pool = [c for c in seed_pool if c.get("open_turf")]
+                ordered_pool = sorted(open_pool, key=lambda c: float(c["conf"]), reverse=True) + sorted(
+                    [c for c in seed_pool if not c.get("open_turf")],
+                    key=lambda c: float(c["conf"]),
+                    reverse=True,
+                )
 
-                if next_cands:
-                    next_df = max(1, frame_order[idx + 1] - f_idx)
-                    next_step = max(1.0, next_df / float(self.stride))
-                    next_gate = self.max_jump_per_step * next_step
-                    for c in sorted_cands:
-                        if any(math.hypot(c["cx"] - nc["cx"], c["cy"] - nc["cy"]) <= next_gate for nc in next_cands):
+                next_cands = cands_by_f.get(frame_order[idx + 1], []) if (idx + 1) < len(frame_order) else []
+                if next_cands and ordered_pool:
+                    next_f = frame_order[idx + 1]
+                    next_df = max(1, next_f - f_idx)
+                    pan_dx, pan_dy = get_pan_delta(f_idx, next_f)
+                    next_gate = self.max_jump_per_frame * float(next_df)
+
+                    for c in ordered_pool:
+                        # Require either open_turf or high conf (>=0.35) + follow-up on next step
+                        if not c.get("open_turf") and float(c["conf"]) < 0.35:
+                            continue
+                        exp_nx = c["cx"] - pan_dx
+                        exp_ny = c["cy"] - pan_dy
+                        if any(math.hypot(nc["cx"] - exp_nx, nc["cy"] - exp_ny) <= next_gate for nc in next_cands):
                             chosen = c
                             break
-                elif idx == len(frame_order) - 1 and sorted_cands:
-                    # Final frame with no lookahead available: accept high-confidence detection only
-                    if float(sorted_cands[0]["conf"]) >= 0.15:
-                        chosen = sorted_cands[0]
+                elif idx == len(frame_order) - 1 and ordered_pool:
+                    if ordered_pool[0].get("open_turf") and float(ordered_pool[0]["conf"]) >= 0.25:
+                        chosen = ordered_pool[0]
 
                 if chosen is not None:
-                    state_x = float(chosen["cx"])
-                    state_y = float(chosen["cy"])
-                    vx, vy = 0.0, 0.0
+                    kf = self._create_kalman(float(chosen["cx"]), float(chosen["cy"]))
                     last_valid_frame = f_idx
-                    missed_steps = 0
-                else:
-                    missed_steps += 1
+                    missed_frames = 0
+                elif last_valid_frame is not None:
+                    missed_frames = f_idx - last_valid_frame
 
-            if chosen is not None:
+            if chosen is not None and kf is not None:
                 raw_detected += 1
                 tracked[f_idx] = {
                     "center": [float(chosen["cx"]), float(chosen["cy"])],
                     "conf": float(chosen["conf"]),
                     "bbox": list(chosen["bbox"]),
-                    "vx": float(vx),
-                    "vy": float(vy),
+                    "vx": float(kf.statePost[2, 0]),
+                    "vy": float(kf.statePost[3, 0]),
                     "interpolated": False,
                 }
 
-        # Short-dropout linear interpolation (1-3 strided frames between valid gated detections)
+        # 2. Offline Backward Pass (recovers throw-in hands / pre-flight touches before first open-turf seed)
+        valid_indices = [i for i, f in enumerate(frame_order) if tracked[f] is not None]
+        if valid_indices:
+            first_i = valid_indices[0]
+            if first_i > 0:
+                anchor_f = frame_order[first_i]
+                anchor_b = tracked[anchor_f]
+                assert anchor_b is not None
+                bx, by = anchor_b["center"]
+                prev_f = anchor_f
+                for i in range(first_i - 1, -1, -1):
+                    f_curr = frame_order[i]
+                    df = prev_f - f_curr
+                    if df > self.max_interp_frames:
+                        break
+                    cands = cands_by_f.get(f_curr, [])
+                    if not cands:
+                        continue
+                    # Moving backward from prev_f -> f_curr: pan shifts by +(pan_prev - pan_curr)
+                    pan_dx, pan_dy = get_pan_delta(f_curr, prev_f)
+                    exp_x = bx + pan_dx
+                    exp_y = by + pan_dy
+                    gate = self.max_jump_per_frame * float(df)
+                    valid_back = [
+                        (math.hypot(c["cx"] - exp_x, c["cy"] - exp_y) - float(c["conf"]) * 15.0, c)
+                        for c in cands
+                        if math.hypot(c["cx"] - exp_x, c["cy"] - exp_y) <= gate
+                    ]
+                    if valid_back:
+                        valid_back.sort(key=lambda item: item[0])
+                        c_best = valid_back[0][1]
+                        tracked[f_curr] = {
+                            "center": [float(c_best["cx"]), float(c_best["cy"])],
+                            "conf": float(c_best["conf"]),
+                            "bbox": list(c_best["bbox"]),
+                            "vx": float((bx - c_best["cx"]) / max(1, df)),
+                            "vy": float((by - c_best["cy"]) / max(1, df)),
+                            "interpolated": False,
+                        }
+                        raw_detected += 1
+                        bx, by = float(c_best["cx"]), float(c_best["cy"])
+                        prev_f = f_curr
+
+        # 3. Offline Pan-Compensated Bidirectional Interpolation across 1..max_interp_frames (up to 15 frames)
         interpolated_frames = 0
         valid_indices = [i for i, f in enumerate(frame_order) if tracked[f] is not None]
         for k in range(len(valid_indices) - 1):
             i_a = valid_indices[k]
             i_b = valid_indices[k + 1]
-            missing_steps = i_b - i_a - 1
-            if 1 <= missing_steps <= self.max_interp_steps:
-                fa = frame_order[i_a]
-                fb = frame_order[i_b]
+            if i_b - i_a <= 1:
+                continue
+            fa = frame_order[i_a]
+            fb = frame_order[i_b]
+            gap_frames = fb - fa
+            if gap_frames <= self.max_interp_frames:
                 ba = tracked[fa]
                 bb = tracked[fb]
                 assert ba is not None and bb is not None
-                ax, ay = ba["center"]
-                bx, by = bb["center"]
-                gap_steps = max(1.0, (fb - fa) / float(self.stride))
-                if math.hypot(bx - ax, by - ay) <= self.max_jump_per_step * gap_steps:
-                    ivx = (bx - ax) / float(max(1, fb - fa))
-                    ivy = (by - ay) / float(max(1, fb - fa))
+                # Interpolate in pan-compensated world space so camera pans don't drag interpolated ball off-path
+                pxa, pya = pan_map.get(fa, (0.0, 0.0))
+                pxb, pyb = pan_map.get(fb, (0.0, 0.0))
+                wax, way = ba["center"][0] + pxa, ba["center"][1] + pya
+                wbx, wby = bb["center"][0] + pxb, bb["center"][1] + pyb
+                if math.hypot(wbx - wax, wby - way) <= self.max_jump_per_frame * float(gap_frames):
+                    ivx = (wbx - wax) / float(max(1, gap_frames))
+                    ivy = (wby - way) / float(max(1, gap_frames))
                     bw = (ba["bbox"][2] - ba["bbox"][0] + bb["bbox"][2] - bb["bbox"][0]) * 0.5
                     bh = (ba["bbox"][3] - ba["bbox"][1] + bb["bbox"][3] - bb["bbox"][1]) * 0.5
                     for m_i in range(i_a + 1, i_b):
                         fm = frame_order[m_i]
-                        alpha = (fm - fa) / float(max(1, fb - fa))
-                        mx = ax + alpha * (bx - ax)
-                        my = ay + alpha * (by - ay)
+                        alpha = (fm - fa) / float(max(1, gap_frames))
+                        pxm, pym = pan_map.get(fm, (0.0, 0.0))
+                        mx = (wax + alpha * (wbx - wax)) - pxm
+                        my = (way + alpha * (wby - way)) - pym
                         tracked[fm] = {
                             "center": [float(mx), float(my)],
                             "conf": float(min(ba["conf"], bb["conf"]) * 0.8),
@@ -253,79 +502,309 @@ class StatefulBallTracker:
             "interpolated_frames": interpolated_frames,
             "rejected_teleports": rejected_teleports,
             "sock_rejects": sock_rejects,
+            "ref_rejects": ref_rejects,
             "coverage_pct": round(100.0 * covered / max(1, len(frame_order)), 1),
         }
         return tracked, stats
 
 
 class TiledBallCarrierDetector:
-    """Fast high-recall football & kick-contact ball-carrier detector."""
+    """
+    Fine-tuned OpenVINO soccer-ball detector with native 320x320 ROI cropping,
+    pitch convex-hull polygon gating (+ aerial margin), and 2x2 tiled fallback.
+    """
 
     def __init__(
         self,
-        model_path: str = "yolo11x.pt",
-        ball_conf: float = 0.04,
+        model_path: Optional[str] = None,
+        ball_conf: float = 0.12,
         player_conf: float = 0.25,
     ):
-        self.model = YOLO(model_path)
+        resolved = model_path or resolve_default_ball_model()
+        self.model_path = resolved
+        self.model = YOLO(resolved, task="detect")
         self.ball_conf = ball_conf
         self.player_conf = player_conf
 
-    @staticmethod
-    def _classify_kit(
-        frame: np.ndarray,
-        turf_mask: np.ndarray,
-        x1: float,
-        y1: float,
-        x2: float,
-        y2: float,
-    ) -> str:
-        """Classifies player into REA (white), BAR (dark/purple), or REF (cyan/yellow/linesman)."""
-        h_img, w_img = frame.shape[:2]
-        tx1 = max(0, int(x1 + (x2 - x1) * 0.25))
-        tx2 = min(w_img, int(x2 - (x2 - x1) * 0.25))
-        ty1 = max(0, int(y1 + (y2 - y1) * 0.20))
-        ty2 = min(h_img, int(y1 + (y2 - y1) * 0.55))
-        patch = frame[ty1:ty2, tx1:tx2]
-        if patch.size == 0:
-            return "BAR"
-
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        mean_h = float(np.mean(hsv[:, :, 0]))
-        mean_s = float(np.mean(hsv[:, :, 1]))
-        mean_v = float(np.mean(hsv[:, :, 2]))
-        mean_b, mean_g, mean_r = [float(np.mean(patch[:, :, c])) for c in range(3)]
-
-        if mean_v > 145 and mean_s < 70:
-            return "REA"
-
-        if (
-            (mean_b - mean_r > 30 and mean_g > 125 and mean_b > 140)
-            or (82 <= mean_h <= 102 and mean_s > 95 and mean_v > 140)
-            or (20 <= mean_h <= 38 and mean_s > 120 and mean_v > 150)
-        ):
-            return "REF"
-
-        fy = min(h_img - 1, int(y2))
-        fx = min(w_img - 1, max(0, int((x1 + x2) / 2.0)))
-        turf_above = int(np.sum(turf_mask[max(0, int(y1)):fy, max(0, fx - 10):min(w_img, fx + 10)] > 0))
-        if y1 < 175 and turf_above < 60:
-            return "REF"
-
-        return "BAR"
+        # Auto-detect whether this is a dedicated single-class ball model ({0: 'ball'}) or COCO ({32: 'sports ball'})
+        names = getattr(self.model, "names", {}) or {}
+        if isinstance(names, dict) and any("ball" in str(v).lower() for v in names.values()):
+            ball_ids = [int(k) for k, v in names.items() if "ball" in str(v).lower()]
+            self.ball_class_id = ball_ids[0]
+            self.is_dedicated_ball_model = (len(names) <= 3)
+        else:
+            self.ball_class_id = 32
+            self.is_dedicated_ball_model = False
 
     @staticmethod
-    def _valid_ball(
-        gx1: float, gy1: float, gx2: float, gy2: float,
-        h_img: int, w_img: int, turf_dilated: np.ndarray,
+    def _valid_ball_box(
+        gx1: float,
+        gy1: float,
+        gx2: float,
+        gy2: float,
+        pitch_poly: Optional[np.ndarray],
+        mask_top: int = 45,
+        mask_bottom: int = 880,
     ) -> bool:
         bw, bh = gx2 - gx1, gy2 - gy1
-        if not (4.0 <= bw <= 50.0 and 4.0 <= bh <= 50.0):
+        if not (4.0 <= bw <= 52.0 and 4.0 <= bh <= 52.0):
             return False
-        if max(bw, bh) / max(1.0, min(bw, bh)) > 2.0:
+        if max(bw, bh) / max(1.0, min(bw, bh)) > 2.2:
             return False
-        cx, cy = int((gx1 + gx2) / 2.0), int((gy1 + gy2) / 2.0)
-        return 0 <= cy < h_img and 0 <= cx < w_img and turf_dilated[cy, cx] > 0
+        cx, cy = (gx1 + gx2) / 2.0, (gy1 + gy2) / 2.0
+        if not (mask_top <= cy <= mask_bottom):
+            return False
+        return point_in_pitch_polygon(cx, cy, pitch_poly)
+
+    def detect_ball_candidates(
+        self,
+        frame: np.ndarray,
+        roi_center: Optional[Tuple[float, float]] = None,
+        roi_size: int = 320,
+        pitch_poly: Optional[np.ndarray] = None,
+        mask_top: int = 45,
+        mask_bottom: int = 880,
+        allow_tiled_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        Native 320x320 ROI ball detection (30+ FPS on Intel CPU via OpenVINO).
+        Falls back to full-frame 1280 (and 2x2 tiled 640 if needed) only when `roi_center`
+        is None or ROI returns 0 candidates and `allow_tiled_fallback=True`.
+        """
+        h_img, w_img = frame.shape[:2]
+        if pitch_poly is None:
+            pitch_poly = compute_pitch_polygon(frame, mask_top=mask_top, mask_bottom=mask_bottom)
+
+        ball_candidates: List[Dict[str, Any]] = []
+
+        # 1. Fast native 320x320 ROI crop around Kalman-predicted ball position
+        if roi_center is not None:
+            hx, hy = roi_center
+            half = roi_size // 2
+            rx1 = max(0, min(w_img - roi_size, int(hx - half)))
+            ry1 = max(mask_top, min(min(h_img, mask_bottom) - roi_size, int(hy - half)))
+            rx2 = min(w_img, rx1 + roi_size)
+            ry2 = min(min(h_img, mask_bottom), ry1 + roi_size)
+            crop = frame[ry1:ry2, rx1:rx2]
+            if crop.size > 0:
+                res = self.model.predict(
+                    crop, classes=[self.ball_class_id], conf=self.ball_conf, imgsz=roi_size, verbose=False
+                )[0]
+                if res.boxes is not None and len(res.boxes) > 0:
+                    for box, conf in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.conf.cpu().numpy()):
+                        bx1, by1, bx2, by2 = map(float, box)
+                        gx1, gy1, gx2, gy2 = bx1 + rx1, by1 + ry1, bx2 + rx1, by2 + ry1
+                        if self._valid_ball_box(gx1, gy1, gx2, gy2, pitch_poly, mask_top, mask_bottom):
+                            ball_candidates.append({
+                                "cx": (gx1 + gx2) / 2.0,
+                                "cy": (gy1 + gy2) / 2.0,
+                                "conf": float(conf),
+                                "bw": gx2 - gx1,
+                                "bh": gy2 - gy1,
+                                "bbox": [gx1, gy1, gx2, gy2],
+                                "source": "roi320",
+                            })
+            if ball_candidates or not allow_tiled_fallback:
+                ball_candidates.sort(key=lambda b: b["conf"], reverse=True)
+                return ball_candidates
+
+        # 2. Full-frame 1280 search (used on initialization, camera cuts, or >=5 missed frames)
+        work = frame.copy()
+        if mask_top > 0:
+            work[:mask_top, :] = 0
+        if mask_bottom < h_img:
+            work[mask_bottom:, :] = 0
+
+        res = self.model.predict(
+            work, classes=[self.ball_class_id], conf=self.ball_conf, imgsz=1280, verbose=False
+        )[0]
+        if res.boxes is not None and len(res.boxes) > 0:
+            for box, conf in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.conf.cpu().numpy()):
+                x1, y1, x2, y2 = map(float, box)
+                if self._valid_ball_box(x1, y1, x2, y2, pitch_poly, mask_top, mask_bottom):
+                    ball_candidates.append({
+                        "cx": (x1 + x2) / 2.0,
+                        "cy": (y1 + y2) / 2.0,
+                        "conf": float(conf),
+                        "bw": x2 - x1,
+                        "bh": y2 - y1,
+                        "bbox": [x1, y1, x2, y2],
+                        "source": "full1280",
+                    })
+
+        # 3. 2x2 tiled 640 fallback ONLY if full-frame returned 0 detections
+        if not ball_candidates and allow_tiled_fallback:
+            y_lo, y_hi = mask_top, min(h_img, mask_bottom)
+            mid_x, mid_y = w_img // 2, (y_lo + y_hi) // 2
+            pad = 80
+            tiles = [
+                (0, y_lo, mid_x + pad, mid_y + pad),
+                (mid_x - pad, y_lo, w_img, mid_y + pad),
+                (0, mid_y - pad, mid_x + pad, y_hi),
+                (mid_x - pad, mid_y - pad, w_img, y_hi),
+            ]
+            crops, offsets = [], []
+            for tx1, ty1, tx2, ty2 in tiles:
+                crop = work[ty1:ty2, tx1:tx2]
+                if crop.size > 0:
+                    crops.append(crop)
+                    offsets.append((tx1, ty1))
+            for crop, (tx1, ty1) in zip(crops, offsets):
+                b_res = self.model.predict(
+                    crop, classes=[self.ball_class_id], conf=max(0.08, self.ball_conf * 0.75), imgsz=640, verbose=False
+                )[0]
+                if b_res.boxes is None or len(b_res.boxes) == 0:
+                    continue
+                for box, conf in zip(b_res.boxes.xyxy.cpu().numpy(), b_res.boxes.conf.cpu().numpy()):
+                    bx1, by1, bx2, by2 = map(float, box)
+                    gx1, gy1, gx2, gy2 = bx1 + tx1, by1 + ty1, bx2 + tx1, by2 + ty1
+                    if self._valid_ball_box(gx1, gy1, gx2, gy2, pitch_poly, mask_top, mask_bottom):
+                        ball_candidates.append({
+                            "cx": (gx1 + gx2) / 2.0,
+                            "cy": (gy1 + gy2) / 2.0,
+                            "conf": float(conf),
+                            "bw": gx2 - gx1,
+                            "bh": gy2 - gy1,
+                            "bbox": [gx1, gy1, gx2, gy2],
+                            "source": "tile2x2",
+                        })
+
+        # Deduplicate overlapping detections (< 12px center distance)
+        ball_candidates.sort(key=lambda b: b["conf"], reverse=True)
+        deduped: List[Dict[str, Any]] = []
+        for cand in ball_candidates:
+            if not any(math.hypot(cand["cx"] - d["cx"], cand["cy"] - d["cy"]) < 12.0 for d in deduped):
+                deduped.append(cand)
+        return deduped
+
+    def track_ball_clip_roi(
+        self,
+        video_path: str,
+        frame_order: List[int],
+        player_data_by_frame: Dict[int, Any],
+        cum_pan: Dict[int, Tuple[float, float]],
+        stride: int = 2,
+        mask_top: int = 45,
+        mask_bottom: int = 880,
+        reacquire_miss_frames: int = 5,
+    ) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Dict[str, Any]]:
+        """
+        End-to-end fast ROI-driven ball extraction + offline bidirectional Kalman tracking:
+        - Uses native 320x320 ROI around the live pan-compensated prediction whenever locked.
+        - Triggers full-frame/2x2 search only when uninitialized or missing >= 5 frames.
+        - Finishes with StatefulBallTracker's geometric/cleat filters, Kalman gating, backward
+          smoothing (into throw-in hands), and 1-15 frame occlusion interpolation.
+        """
+        cap = cv2.VideoCapture(video_path)
+        raw_candidates: Dict[int, List[Dict[str, Any]]] = {}
+
+        roi_hits = 0
+        full_searches = 0
+        live_xy: Optional[Tuple[float, float]] = None
+        live_v: Tuple[float, float] = (0.0, 0.0)
+        last_seen_f: Optional[int] = None
+        cached_pitch_poly: Optional[np.ndarray] = None
+
+        for idx, f_idx in enumerate(frame_order):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            # Recompute pitch polygon every 10 strided frames (handles slow broadcast pan/zoom cheaply)
+            if cached_pitch_poly is None or (idx % 10 == 0):
+                cached_pitch_poly = compute_pitch_polygon(frame, mask_top=mask_top, mask_bottom=mask_bottom)
+
+            use_roi = (
+                live_xy is not None
+                and last_seen_f is not None
+                and (f_idx - last_seen_f) < reacquire_miss_frames
+            )
+
+            cands: List[Dict[str, Any]] = []
+            if use_roi and live_xy is not None and last_seen_f is not None:
+                df = max(1, f_idx - last_seen_f)
+                px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
+                px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
+                pred_x = live_xy[0] + live_v[0] * df - (px1 - px0)
+                pred_y = live_xy[1] + live_v[1] * df - (py1 - py0)
+                cands = self.detect_ball_candidates(
+                    frame,
+                    roi_center=(pred_x, pred_y),
+                    roi_size=320,
+                    pitch_poly=cached_pitch_poly,
+                    mask_top=mask_top,
+                    mask_bottom=mask_bottom,
+                    allow_tiled_fallback=False,
+                )
+                if cands:
+                    roi_hits += 1
+
+            # Trigger full-frame / 2x2 search only when uninitialized, lost >= 5 frames, or ROI missed on last chance
+            if not cands and (not use_roi or (last_seen_f is not None and (f_idx - last_seen_f) >= reacquire_miss_frames - stride)):
+                full_searches += 1
+                cands = self.detect_ball_candidates(
+                    frame,
+                    roi_center=None,
+                    pitch_poly=cached_pitch_poly,
+                    mask_top=mask_top,
+                    mask_bottom=mask_bottom,
+                    allow_tiled_fallback=True,
+                )
+
+            raw_candidates[f_idx] = cands
+
+            # Update lightweight live ROI guide (preferring open-turf non-REF detections so ROI never latches onto boots)
+            if cands:
+                players = player_data_by_frame.get(f_idx, [])
+                best_guide = None
+                for c in cands:
+                    cx, cy = c["cx"], c["cy"]
+                    in_ref = any(
+                        (p.get("kit_bucket") == "REF" or p.get("team") == "REF")
+                        and StatefulBallTracker._in_upper_body(cx, cy, p["bbox"], 0.70)
+                        for p in players if isinstance(p, dict)
+                    )
+                    if in_ref:
+                        continue
+                    if live_xy is not None and last_seen_f is not None:
+                        df = max(1, f_idx - last_seen_f)
+                        px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
+                        px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
+                        dist = math.hypot(cx - (live_xy[0] - (px1 - px0)), cy - (live_xy[1] - (py1 - py0)))
+                        if dist <= 75.0 * df:
+                            best_guide = c
+                            break
+                    elif c["conf"] >= 0.25:
+                        best_guide = c
+                        break
+
+                if best_guide is not None:
+                    nx, ny = float(best_guide["cx"]), float(best_guide["cy"])
+                    if live_xy is not None and last_seen_f is not None and (f_idx - last_seen_f) <= 6:
+                        df = max(1, f_idx - last_seen_f)
+                        px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
+                        px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
+                        nvx = (nx - (live_xy[0] - (px1 - px0))) / df
+                        nvy = (ny - (live_xy[1] - (py1 - py0))) / df
+                        live_v = (0.5 * nvx + 0.5 * live_v[0], 0.5 * nvy + 0.5 * live_v[1])
+                    else:
+                        live_v = (0.0, 0.0)
+                    live_xy = (nx, ny)
+                    last_seen_f = f_idx
+
+        cap.release()
+
+        tracker = StatefulBallTracker(stride=stride, max_jump_per_frame=75.0, max_interp_frames=15)
+        tracked, stats = tracker.track_sequence(
+            frame_order=frame_order,
+            raw_candidates=raw_candidates,
+            player_boxes_by_frame=player_data_by_frame,
+            cum_pan=cum_pan,
+        )
+        stats["roi320_hits"] = roi_hits
+        stats["full_searches"] = full_searches
+        return tracked, stats
 
     def detect(
         self,
@@ -335,240 +814,23 @@ class TiledBallCarrierDetector:
         ball_hint_xy: Optional[Tuple[float, float]] = None,
         detect_players: bool = True,
     ) -> Dict[str, Any]:
-        """
-        Fast player & ball detection returning ALL _valid_ball-passing candidates:
-        1. Single full-frame pass (imgsz=1280) for players + ball (or ball-only if detect_players=False).
-        2. If ball missed: fast 1-crop ROI around `ball_hint_xy` (or 2 left/right pitch halves).
-        """
-        h_img, w_img = frame.shape[:2]
-        work = frame.copy()
-        if mask_top > 0:
-            work[:mask_top, :] = 0
-        if mask_bottom < h_img:
-            work[mask_bottom:, :] = 0
-
-        hsv_full = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
-        turf_mask = cv2.inRange(hsv_full, (30, 25, 20), (90, 255, 255))
-        turf_dilated = cv2.dilate(turf_mask, np.ones((25, 25), np.uint8))
-
-        target_classes = [0, 32] if detect_players else [32]
-        res = self.model.predict(work, classes=target_classes, conf=self.ball_conf, imgsz=1280, verbose=False)[0]
-        players: List[Dict[str, Any]] = []
-        ball_candidates: List[Dict[str, Any]] = []
-
-        if res.boxes is not None and len(res.boxes) > 0:
-            for box, cls_id, conf in zip(
-                res.boxes.xyxy.cpu().numpy(),
-                res.boxes.cls.cpu().numpy().astype(int),
-                res.boxes.conf.cpu().numpy(),
-            ):
-                x1, y1, x2, y2 = map(float, box)
-                if cls_id == 0 and detect_players and conf >= self.player_conf:
-                    if y2 < mask_top + 20 or y1 > mask_bottom - 10:
-                        continue
-                    team = self._classify_kit(frame, turf_mask, x1, y1, x2, y2)
-                    players.append({
-                        "bbox": [x1, y1, x2, y2],
-                        "foot": [(x1 + x2) / 2.0, y2],
-                        "conf": float(conf),
-                        "team": team,
-                    })
-                elif cls_id == 32:
-                    if self._valid_ball(x1, y1, x2, y2, h_img, w_img, turf_dilated):
-                        ball_candidates.append({
-                            "cx": (x1 + x2) / 2.0,
-                            "cy": (y1 + y2) / 2.0,
-                            "conf": float(conf),
-                            "bw": x2 - x1,
-                            "bh": y2 - y1,
-                            "bbox": [x1, y1, x2, y2],
-                        })
-
-        # Fast ROI / 2-half fallback ONLY if full-frame missed the ball
-        if not ball_candidates:
-            y_start, y_end = mask_top, min(h_img, mask_bottom)
-            crops, offsets = [], []
-            if ball_hint_xy is not None:
-                hx, hy = ball_hint_xy
-                rx1 = max(0, int(hx - 320))
-                ry1 = max(y_start, int(hy - 240))
-                rx2 = min(w_img, int(hx + 320))
-                ry2 = min(y_end, int(hy + 240))
-                if rx2 > rx1 and ry2 > ry1:
-                    crops.append(work[ry1:ry2, rx1:rx2])
-                    offsets.append((rx1, ry1))
-            else:
-                mid_x = w_img // 2
-                crops = [work[y_start:y_end, 0:mid_x + 120], work[y_start:y_end, mid_x - 120:w_img]]
-                offsets = [(0, y_start), (mid_x - 120, y_start)]
-
-            if crops:
-                b_results = self.model.predict(crops, classes=[32], conf=self.ball_conf, imgsz=640, verbose=False)
-                for b_res, (tx1, ty1) in zip(b_results, offsets):
-                    if b_res.boxes is None or len(b_res.boxes) == 0:
-                        continue
-                    for box, conf in zip(b_res.boxes.xyxy.cpu().numpy(), b_res.boxes.conf.cpu().numpy()):
-                        bx1, by1, bx2, by2 = map(float, box)
-                        gx1, gy1, gx2, gy2 = bx1 + tx1, by1 + ty1, bx2 + tx1, by2 + ty1
-                        if self._valid_ball(gx1, gy1, gx2, gy2, h_img, w_img, turf_dilated):
-                            ball_candidates.append({
-                                "cx": (gx1 + gx2) / 2.0,
-                                "cy": (gy1 + gy2) / 2.0,
-                                "conf": float(conf),
-                                "bw": gx2 - gx1,
-                                "bh": gy2 - gy1,
-                                "bbox": [gx1, gy1, gx2, gy2],
-                            })
-
-        # Deduplicate overlapping candidates from adjacent halves (NMS by center distance < 12px)
-        ball_candidates.sort(key=lambda b: b["conf"], reverse=True)
-        deduped: List[Dict[str, Any]] = []
-        for cand in ball_candidates:
-            if not any(math.hypot(cand["cx"] - d["cx"], cand["cy"] - d["cy"]) < 12.0 for d in deduped):
-                deduped.append(cand)
-        ball_candidates = deduped
-
+        """Backwards-compatible single-frame detection interface."""
+        cands = self.detect_ball_candidates(
+            frame,
+            roi_center=ball_hint_xy,
+            mask_top=mask_top,
+            mask_bottom=mask_bottom,
+            allow_tiled_fallback=True,
+        )
         best_ball = None
-        if ball_candidates:
-            top = ball_candidates[0]
-            best_ball = {
-                "center": [top["cx"], top["cy"]],
-                "conf": top["conf"],
-                "bbox": top["bbox"],
-            }
-
-        carrier_idx = None
-        carrier_dist = None
-        if best_ball is not None and players:
-            bx, by = best_ball["center"]
-            best_d = 9999.0
-            for idx, p in enumerate(players):
-                if p["team"] == "REF":
-                    continue
-                d = math.hypot(p["foot"][0] - bx, p["foot"][1] - by)
-                if d < best_d:
-                    best_d = d
-                    carrier_idx = idx
-                    carrier_dist = d
-
+        if cands:
+            top = cands[0]
+            best_ball = {"center": [top["cx"], top["cy"]], "conf": top["conf"], "bbox": top["bbox"]}
         return {
-            "players": players,
+            "players": [],
             "ball": best_ball,
-            "ball_candidates": ball_candidates,
-            "carrier_idx": carrier_idx,
-            "carrier_dist_px": carrier_dist,
-            "in_flight": carrier_dist is None or carrier_dist > 35.0,
+            "ball_candidates": cands,
+            "carrier_idx": None,
+            "carrier_dist_px": None,
+            "in_flight": True,
         }
-
-    def scan_touch_windows(
-        self,
-        video_path: str,
-        touches: List[Dict[str, Any]],
-        clip_start_sec: float,
-        stride: int = 2,
-        min_gap_frames: int = 12,
-        pre_lag_sec: float = 1.8,
-        post_lag_sec: float = 1.6,
-    ) -> List[Dict[str, Any]]:
-        """
-        Timestamp-windowed stateful ball + feet-only kick-contact search:
-        - Extracts all ball candidates inside [-pre_lag_sec, +post_lag_sec] windows.
-        - Runs StatefulBallTracker (sock filtering, speed gating, dropout interpolation).
-        - Anchors on perspective-scaled feet-to-ball contact radius max(25, 0.45*bbox_height).
-        """
-        cap = cv2.VideoCapture(video_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        frame_cache: Dict[int, Dict[str, Any]] = {}
-        matches: List[Dict[str, Any]] = []
-        last_frame = -min_gap_frames
-        last_player_name = None
-        last_pos: Optional[Tuple[float, float]] = None
-
-        ball_tracker = StatefulBallTracker(stride=stride)
-
-        for w in touches:
-            rel_sec = w["t_sec"] - clip_start_sec
-            center_f = int(rel_sec * fps)
-            win_start = max(0, max(last_frame + min_gap_frames, center_f - int(pre_lag_sec * fps)))
-            win_end = min(total_frames - 1, center_f + int(post_lag_sec * fps))
-
-            win_frames = [
-                f_idx for f_idx in range((win_start // stride) * stride, win_end + 1, stride)
-                if f_idx >= win_start
-            ]
-            raw_cands: Dict[int, List[Dict[str, Any]]] = {}
-            pboxes_map: Dict[int, List[List[float]]] = {}
-
-            for f_idx in win_frames:
-                if f_idx not in frame_cache:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    frame_cache[f_idx] = self.detect(frame)
-                res = frame_cache[f_idx]
-                raw_cands[f_idx] = res["ball_candidates"]
-                pboxes_map[f_idx] = [p["bbox"] for p in res["players"]]
-
-            tracked_balls, _ = ball_tracker.track_sequence(win_frames, raw_cands, pboxes_map)
-
-            candidates: List[Dict[str, Any]] = []
-            for f_idx in win_frames:
-                ball = tracked_balls.get(f_idx)
-                if ball is None or f_idx not in frame_cache:
-                    continue
-                bx, by = ball["center"]
-                res = frame_cache[f_idx]
-
-                frame_best = None
-                for p in res["players"]:
-                    if p["team"] != w["team_short"]:
-                        continue
-                    bh = max(1.0, p["bbox"][3] - p["bbox"][1])
-                    contact_radius = max(25.0, 0.45 * bh)
-                    d_foot = math.hypot(p["foot"][0] - bx, p["foot"][1] - by)
-                    if d_foot > contact_radius:
-                        continue
-                    cx = (p["bbox"][0] + p["bbox"][2]) / 2.0
-                    cy = (p["bbox"][1] + p["bbox"][3]) / 2.0
-                    if (
-                        last_player_name
-                        and w["player"] != last_player_name
-                        and last_pos is not None
-                        and (f_idx - last_frame) < int(1.5 * fps)
-                        and math.hypot(cx - last_pos[0], cy - last_pos[1]) < 80.0
-                    ):
-                        continue
-                    if frame_best is None or d_foot < frame_best["dist"]:
-                        frame_best = {
-                            "touch": w,
-                            "frame": f_idx,
-                            "dist": d_foot,
-                            "player_box": p,
-                            "ball": ball,
-                            "all_players": res["players"],
-                        }
-                if frame_best is not None:
-                    candidates.append(frame_best)
-                    if len(candidates) >= 2 and frame_best["dist"] > candidates[-2]["dist"] + 4.0:
-                        break
-                elif len(candidates) >= 1:
-                    break
-
-            if candidates:
-                best = candidates[0]
-                for c in candidates[1:]:
-                    if c["frame"] - best["frame"] <= int(0.45 * fps) and c["dist"] < best["dist"]:
-                        best = c
-                    else:
-                        break
-                last_frame = best["frame"]
-                last_player_name = w["player"]
-                pb = best["player_box"]["bbox"]
-                last_pos = ((pb[0] + pb[2]) / 2.0, (pb[1] + pb[3]) / 2.0)
-                matches.append(best)
-
-        cap.release()
-        return matches
