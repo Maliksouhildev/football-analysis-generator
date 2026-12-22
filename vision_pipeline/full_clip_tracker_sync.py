@@ -389,6 +389,7 @@ def split_conflicting_tracks(
                 "shirtNo": shirt_lookup.get(w["player"]),
                 "team_short": w["team_short"],
                 "dist": a["dist"],
+                "consec": int(a.get("consec", 1)),
                 "anchor_frame": a["frame"],
                 "clock": w["clock"],
                 "span_frames": [hist[0][0], hist[-1][0]],
@@ -459,10 +460,29 @@ def split_conflicting_tracks(
                 "shirtNo": shirt_lookup.get(w["player"]),
                 "team_short": w["team_short"],
                 "dist": anchor["dist"],
+                "consec": int(anchor.get("consec", 1)),
                 "anchor_frame": anchor["frame"],
                 "clock": w["clock"],
                 "span_frames": [seg_hist[0][0], seg_hist[-1][0]],
             }
+
+    # Enforce physical bijection: the same player cannot be CERTAIN on two overlapping tracklets simultaneously
+    by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for info in certain_tid_info.values():
+        by_name[info["name"]].append(info)
+    for pname, infos in by_name.items():
+        if len(infos) < 2:
+            continue
+        # Rank stronger anchors first (higher hysteresis consec, then tighter foot distance)
+        infos.sort(key=lambda x: (-int(x.get("consec", 1)), float(x["dist"])))
+        kept: List[Dict[str, Any]] = []
+        for cand in infos:
+            s1, e1 = cand["span_frames"]
+            overlaps = any(max(s1, k["span_frames"][0]) <= min(e1, k["span_frames"][1]) for k in kept)
+            if overlaps:
+                certain_tid_info.pop(cand["tid"], None)
+            else:
+                kept.append(cand)
 
     return certain_tid_info, conflict_splits
 
@@ -1015,9 +1035,11 @@ def run_full_pipeline(
 
     shot_frames = [
         0,
-        int(cut_frame * 0.18),
+        int(cut_frame * 0.12),
+        int(cut_frame * 0.25),
         int(cut_frame * 0.38),
-        int(cut_frame * 0.58),
+        int(cut_frame * 0.50),
+        int(cut_frame * 0.65),
         int(cut_frame * 0.78),
         min(cut_frame - 1, int(cut_frame * 0.92)),
     ]
@@ -1031,6 +1053,7 @@ def run_full_pipeline(
         cv2.rectangle(img, (x1, ly - th - 6), (x1 + tw + 8, ly + 2), color, -1)
         cv2.putText(img, text, (x1 + 4, ly - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 0, 0), 2)
 
+    recent_ball_pts: List[Tuple[int, int]] = []
     for f_idx in range(cut_frame):
         ok, frame = cap.read()
         if not ok:
@@ -1052,13 +1075,24 @@ def run_full_pipeline(
                 no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
                 draw_head_badge(frame, b["bbox"], f"GUESS: {g['player_name']}{no_str} ({tshort})", (0, 180, 255), 2)
             else:
-                draw_head_badge(frame, b["bbox"], f"GUESS: ST{tid} ({tshort})", (0, 140, 220), 1)
+                draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (0, 140, 220), 1)
 
         ball = ball_cache.get(nearest_f)
         if ball is not None:
             bx, by = map(int, ball["center"])
+            if not recent_ball_pts or math.hypot(bx - recent_ball_pts[-1][0], by - recent_ball_pts[-1][1]) <= 160.0:
+                if not recent_ball_pts or (bx, by) != recent_ball_pts[-1]:
+                    recent_ball_pts.append((bx, by))
+                    if len(recent_ball_pts) > 10:
+                        recent_ball_pts.pop(0)
+            else:
+                recent_ball_pts = [(bx, by)]
+            for k in range(1, len(recent_ball_pts)):
+                cv2.line(frame, recent_ball_pts[k - 1], recent_ball_pts[k], (0, 220, 255), max(1, k // 3))
             bcol = (0, 200, 255) if ball.get("interpolated") else (0, 255, 255)
             cv2.circle(frame, (bx, by), 11, bcol, 2)
+        else:
+            recent_ball_pts.clear()
 
         clk_s = int(clip_start_sec + f_idx / fps)
         cv2.putText(
