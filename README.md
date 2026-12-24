@@ -1,156 +1,137 @@
-# ⚽ Football Analysis Generator — Tactical Masterclass & Broadcast Vision AI
-
 <div align="center">
 
-[![Python](https://img.shields.io/badge/Computer%20Vision-Python%203.11+-3776ab?style=for-the-badge&logo=python)](https://python.org)
-[![OpenCV](https://img.shields.io/badge/Image%20Processing-OpenCV%204-5c3ee8?style=for-the-badge&logo=opencv)](https://opencv.org)
-[![Gemini](https://img.shields.io/badge/Multimodal%20AI-Google%20Gemini%20Vision-4285f4?style=for-the-badge&logo=google)](https://ai.google.dev)
-[![n8n](https://img.shields.io/badge/Workflow-n8n--as--code-ea4b71?style=for-the-badge&logo=n8n)](https://n8n.io)
-[![Remotion](https://img.shields.io/badge/Video%20Renderer-Remotion%20React-0b84f3?style=for-the-badge&logo=react)](https://remotion.dev)
-[![License](https://img.shields.io/badge/License-MIT-orange?style=for-the-badge)](LICENSE)
+# ⚽ Football Analysis Generator
 
-**An autonomous AI vision pipeline and tactical studio transforming raw football match broadcast footage into professional tactical breakdowns, player tracking overlays, and broadcast-grade telestrations.**
+**Turn raw football match clips into tactical breakdowns with player tracking, floor rings, heatmaps, and pass networks — plus an interactive browser control room.**
 
-[Overview](#-overview) • [Visual Outputs](#-broadcast-grade-tactical-telestrations--visual-outputs) • [Key Capabilities](#-key-capabilities) • [Pipeline Walkthrough](#-two-pass-vision-pipeline-execution) • [Quick Start](#-quick-start) • [Control Room](#-interactive-tactical-control-room)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
+[![OpenCV](https://img.shields.io/badge/OpenCV-Vision-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org)
+[![Gemini](https://img.shields.io/badge/Gemini-Vision%20AI-4285F4?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev)
+[![n8n](https://img.shields.io/badge/n8n-Workflow-EA4B71?style=for-the-badge&logo=n8n&logoColor=white)](https://n8n.io)
+[![Pytest](https://img.shields.io/badge/Tests-Pytest-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
+
+[Overview](#-what-is-this) • [Preview](#-visual-outputs) • [Project Structure](#-project-structure) • [Install](#-step-by-step-installation) • [Status & Roadmap](#-status--roadmap)
 
 </div>
 
 ---
 
-## 📋 Overview
+## 📖 What Is This?
 
-Television tactical analysis (e.g. Sky Sports' Monday Night Football, Match of the Day) requires sophisticated telestration: highlighting player positioning, projecting pass vectors, drawing defensive cover shadows, and calculating team press intensity.
+Making TV-style tactical football analysis (spotlights, pass maps, heatmaps, player movement trails) normally takes hours of manual keyframing. This project automates it with a **two-pass computer vision pipeline**:
 
-**Football Analysis Generator** brings broadcast-grade tactical telestration to automated pipelines:
-1. Detects and tracks 22 outfield players and the ball with sub-pixel turf anchoring.
-2. Resolves real player identities (e.g., Lamine Yamal, Raphinha, Lewandowski) dynamically via jersey numbers, kit color clustering, and tactical formation geometry.
-3. Renders perspective-correct floor rings, volumetric spotlights, motion breadcrumb trails, and glassmorphic HUD cards.
-4. Generates tactical commentary, audio voiceovers, and synchronizes broadcast sound effects.
+1. **Local tracking (Pass 1):** Detects players on the grass using OpenCV and tracks them across frames with BoT-SORT / ByteTrack configs.
+2. **Player identification (Pass 2):** Batches cropped jersey snapshots into **Gemini Vision** to read numbers and match players against the roster.
+3. **Overlay rendering:** Draws floor rings, spotlights, heatmaps, and pass networks onto frames/clips.
+4. **Control room:** Inspect results interactively using the bundled browser dashboard (`dashboard/index.html`).
 
 ---
 
-## 📸 Broadcast-Grade Tactical Telestrations & Visual Outputs
+## 📸 Visual Outputs
 
 <div align="center">
 
-### 1. Volumetric Spotlights & Player Floor Rings
 ![Tactical Spotlight Overlay](docs/images/tactical_spotlight_overlay.png)
 
-*Perspective-correct 3D pitch homography rendering volumetric spotlights and anchored floor rings under tracked players with sub-pixel turf grounding.*
+*Perspective-aligned spotlight and floor ring tracking overlay.*
 
----
-
-### 2. Tactical Heatmaps & Pass Networks
 <p align="center">
-  <img src="docs/images/heatmap_lamine_yamal.png" width="48%" alt="Lamine Yamal Tactical Heatmap" />
-  <img src="docs/images/pass_network_barcelona.png" width="48%" alt="FC Barcelona Pass Network Matrix" />
+  <img src="docs/images/heatmap_lamine_yamal.png" width="48%" alt="Player Tactical Heatmap" />
+  <img src="docs/images/pass_network_barcelona.png" width="48%" alt="Team Pass Network" />
 </p>
 
-*Left: Dynamic spatial density heatmap generated for Lamine Yamal (Right Flank / Half-Space Penetration). Right: Passing network graph reflecting progressive ball progression and player connectivity.*
+*Left: Player spatial heatmap. Right: Team passing network diagram.*
 
 </div>
 
 ---
 
-## ⚡ Key Capabilities
+## 📂 Project Structure
 
-- 🌱 **Sub-Pixel Turf Grounding**: Local OpenCV spatial detection eliminates coordinate drifting and hallucinated positions on grass.
-- 💡 **Perspective Floor Rings & Spotlights**: Pitch homography maps 2D image coordinates to authentic 3D pitch planes, generating volumetric illumination under selected players.
-- 🏃 **Continuous Multi-Object Tracking (MOT)**: Tracks player trajectories across successive buildup frames ($T_0 \dots T_4$) with velocity estimation in km/h and motion breadcrumb splines.
-- 🤖 **Two-Pass Hybrid VLM Integration**: Couples fast local player proposals with a single batched sprite montage call to Gemini Vision, bypassing API rate limits while retaining maximum visual clarity.
-- 👥 **Dynamic Non-Hardcoded Rosters**: Reconciles lineups directly from official rosters, automatically assigning kit colors, squad numbers, and positional bounds.
-- 🖥️ **Interactive Tactical Control Room**: Zero-install HTML5/JS dashboard featuring real-time scrubber controls, layer toggles (rings, breadcrumbs, vectors, cards), and side-by-side buildup vs. outcome analysis.
+```text
+football-analysis-generator/
+├── vision_pipeline/        # Core CV modules (detector, tracker, montage builder, renderer, API server)
+├── configs/                # BoT-SORT & ByteTrack tracker YAML configs
+├── dashboard/              # Static HTML/JS tactical control room (index.html)
+├── scripts/                # Pipeline runners, evaluators, asset & clip helpers
+├── src/                    # Auxiliary scrapers, checks & pipeline runner scripts
+├── workflows/              # n8n workflow definitions
+├── tests/                  # Automated unit & integration tests (27 test files)
+├── docs/                   # Handover docs, tactical spec & preview images
+├── test_data/              # Sample data used in evaluations
+├── scratch/                # Experimental prototype script
+├── pytest.ini              # Pytest configuration
+└── .env.example            # Environment variables template
+```
+
+> **Note:** `scripts/` and `src/` currently contain several evaluation/experiment scripts alongside the main runners — see the roadmap below for planned cleanup (left untouched here to avoid breaking imports).
 
 ---
 
-## 🔬 Two-Pass Vision Pipeline Execution
+## 🚀 Step-by-Step Installation
 
-| Stage | Subsystem | Action & Technique |
-|:------|:----------|:-------------------|
-| **Frame Ingestion** | Ingestion Engine | Sparse clock OCR slices key buildup frames ($T_0 \dots T_4$) around shots, progressive carries, and turnovers. |
-| **Pass 1: Local MOT** | OpenCV + Bot-SORT | Sub-pixel turf mask filtering detects player bounding boxes; Bot-SORT assigns persistent track IDs; K-means clusters team kit colors. |
-| **Pass 2: VLM Identification** | Gemini 2.5 Flash | Single-call sprite collage passes cropped jerseys to Gemini Vision, extracting squad numbers and visual traits without API rate-limit stalls. |
-| **Bijective Resolution** | Hungarian Matching | Reconciles visual proposals against official match rosters, enforcing a 1-to-1 bijection of starting XI and tactical roles. |
-| **Broadcast Overlays** | Tactical Studio | Projects perspective floor rings, motion breadcrumb splines, speed readouts (km/h), and aerodynamic pass curves. |
+> **Compatibility:** Windows, macOS, and Linux. Requires **Python 3.11+**, **FFmpeg**, and a **Google Gemini API key**.
 
----
+1. **Clone the repository**
+   ```bash
+   git clone https://github.com/Maliksouhildev/football-analysis-generator.git
+   cd football-analysis-generator
+   ```
 
-## 🚀 Quick Start
+2. **Install Python packages** *(a `requirements.txt` hasn't been added yet — see Roadmap)*
+   ```bash
+   pip install opencv-python numpy pillow requests google-genai pyyaml pytest
+   ```
 
-### 1. Prerequisites
-- **Python**: 3.11+
-- **FFmpeg**: Configured on system `PATH`
-- **Google Gemini API Key**
+3. **Verify FFmpeg is available**
+   ```bash
+   ffmpeg -version
+   ```
 
-### 2. Installation
+4. **Set up environment variables**
+   ```bash
+   cp .env.example .env
+   ```
+   Fill in `GEMINI_API_KEY` (and optional Telegram scraper variables if needed).
 
-```bash
-# Clone the repository
-git clone https://github.com/Maliksouhildev/football-analysis-generator.git
-cd football-analysis-generator
+5. **Run the pipeline on a match clip**
+   ```bash
+   python scripts/run_video_pipeline.py --input match_clip.mp4 --output tactical_masterclass.mp4
+   ```
 
-# Install Python dependencies
-pip install -r requirements.txt 2>/dev/null || pip install opencv-python numpy pillow requests google-genai pyyaml
-```
+6. **Start the local API server & open the dashboard**
+   ```bash
+   python vision_pipeline/api_server.py
+   ```
+   Then open `dashboard/index.html` in your browser.
 
-### 3. Setup Environment Variables
-
-```bash
-cp .env.example .env
-```
-Edit `.env`:
-```ini
-GEMINI_API_KEY=your_gemini_api_key_here
-PORT=5055
-```
-
-### 4. Run the Pipeline on Video
-
-To process a match video file with automated player tracking and tactical telestrations:
-
-```bash
-python scripts/run_video_pipeline.py --input match_clip.mp4 --output tactical_masterclass.mp4
-```
-
-### 5. Launch the Tactical API Server & Dashboard
-
-Start the local server listening on port `5055`:
-
-```bash
-python vision_pipeline/api_server.py
-```
-
-Now double-click or open [`dashboard/index.html`](dashboard/index.html) in any modern web browser to interact with the Tactical Control Room.
+7. **Run the test suite**
+   ```bash
+   pytest
+   ```
 
 ---
 
-## 🖥️ Interactive Tactical Control Room
+## 📊 Status & Roadmap
 
-The bundled [`dashboard/index.html`](dashboard/index.html) is an interactive control room for tactical analysts:
-- **5-Stage Scrubber**: Move through sequence frames from defensive buildup to shot execution.
-- **Layer Visibility Toggles**: Toggle floor rings, velocity meters, breadcrumbs, and floating identity HUDs.
-- **Side-by-Side Verification**: Inspect raw broadcast footage against annotated tactical feeds.
+```text
+Progress: [███████░░░] ~70% — Core vision pipeline & dashboard work; packaging & cleanup needed
+```
+
+- [x] Local player detection & tracking configs (BoT-SORT / ByteTrack)
+- [x] Two-pass hybrid Gemini Vision identification engine
+- [x] Spotlight overlays, heatmaps, and pass network generators
+- [x] Static tactical control room dashboard & local API server
+- [x] Broad test suite in `tests/`
+- [ ] Add a pinned `requirements.txt` (or `pyproject.toml`) for one-step installs
+- [ ] Add a `Dockerfile` for reproducible FFmpeg + OpenCV setup
+- [ ] Move experimental files out of `scratch/` and prune one-off scripts in `src/`
+- [ ] Add a `LICENSE` file and GitHub Actions CI
 
 ---
 
-## 🧪 Testing & Evaluation Suite
+## 🤝 Contributing
 
-Run the automated prompt and model sweep evaluation harness:
+Contributions are welcome — especially adding a proper `requirements.txt`, Docker support, or improving player tracking accuracy. Check [`docs/DEVELOPER_HANDOVER.md`](docs/DEVELOPER_HANDOVER.md) before opening a PR.
 
-```bash
-python vision_pipeline/eval_loop.py
-```
-
-Run test suite:
-
-```bash
-python -m unittest discover -s tests
-```
-
----
-
-## 📄 Contributing & License
-
-Contributions, tactical enhancements, and pull requests are welcomed.
-
-Distributed under the **MIT License**. Created & maintained by [Maliksouhildev](https://github.com/Maliksouhildev).
+Maintained by [Maliksouhildev](https://github.com/Maliksouhildev).
