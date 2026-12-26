@@ -12,6 +12,7 @@ from vision_pipeline.ball_physics_engine import (
     BallTracklet,
     compute_reacquire_cost,
     compute_tracklet_reward,
+    filter_boomerang_segments,
     fit_ballistic_parabola,
     solve_ball_trajectory,
     solve_global_ball_dag,
@@ -780,6 +781,104 @@ class TestTrackerUpgrades(unittest.TestCase):
                     res_fail = export_web_preview_mp4(full_mp4)
             self.assertIsNone(res_fail)
             self.assertTrue(any("exit=1" in m for m in logs.output))
+
+    def test_osnet_stitcher_no_ghost_boxes_over_6f_gap(self):
+        # Track 1 (f=0..10), Track 2 (f=30..40, gap=20f in [13..36]), Track 3 (f=46..56, gap=6f <= 6f).
+        # All 3 must merge into 1 track ID (identity survives across the 20f gap!),
+        # short <=6f gap (f=42,44) IS filled, while >6f gap (f=12..28) has ZERO ghost boxes!
+        cum_pan = {f: (float(f * 10.0), 0.0) for f in range(0, 70)}
+        e_same = np.zeros(512, dtype=np.float32)
+        e_same[0] = 1.0
+
+        def mk_world_box(wx, wy, px, py):
+            sx, sy = wx - px, wy - py
+            return [sx - 18.0, sy - 45.0, sx + 18.0, sy + 45.0]
+
+        hist = {
+            1: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "LIGHT") for f in range(0, 12, 2)],
+            2: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "LIGHT") for f in range(30, 42, 2)],
+            3: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "LIGHT") for f in range(46, 58, 2)],
+        }
+        roles = {1: "REA", 2: "REA", 3: "REA"}
+        embs = {tid: {f: e_same for f, _, _ in h} for tid, h in hist.items()}
+        iso = {tid: {f: {"is_isolated": True} for f, _, _ in h} for tid, h in hist.items()}
+
+        out_hist, _, out_embs, seams, stats = stitch_tracklets_osnet(
+            hist, roles, cum_pan, track_embs=embs, isolated_obs_by_tid=iso,
+            stride=2, max_gap_frames=36, max_fill_gap_frames=6, min_osnet_cos=0.78, unambiguity_radius_px=70.0,
+        )
+        # Re-run GSI with max_gap_frames=6 -> must NOT fill the 20f gap!
+        out_hist, gsi_st = apply_gsi_interpolation(out_hist, stride=2, max_gap_frames=6, tau=6.0, min_track_hits=4)
+        self.assertEqual(list(out_hist.keys()), [1])
+        self.assertEqual(stats["osnet_merges"], 2)
+        self.assertEqual(stats["unfilled_long_gaps"], 1)
+        fs_present = {f for f, _, _ in out_hist[1]}
+        # Zero ghost boxes inside the 20f gap (f=12..28)
+        for fg in range(12, 30, 2):
+            self.assertNotIn(fg, fs_present)
+        # Short <=6f gap (f=42, 44) IS filled cleanly
+        self.assertIn(42, fs_present)
+        self.assertIn(44, fs_present)
+        # Identity propagation still bridges the 20f unfilled gap cleanly!
+        frame_bodies = {f: [{"tid": 1, "bbox": b, "kit_bucket": kb}] for f, b, kb in out_hist[1]}
+        span = compute_bounded_span(
+            1, 4, out_hist, seams, frame_bodies, {1: "LIGHT"},
+            fps=30.0, max_gap_sec=2.0, track_embs=out_embs, halt_at_stitch_seams=False,
+        )
+        self.assertEqual(span, [0, 56])
+
+    def test_ball_dag_blocks_far_noisy_reacquire_and_drops_boomerang_segment(self):
+        # Part A: Non-restart BALL_CHANGE (df >= 8) MUST block >300px world jump into
+        #   - short tracklet (< 6 detections), OR
+        #   - foot-heavy tracklet (foot_ratio > 0.5).
+        cum_pan = {f: (0.0, 0.0) for f in range(0, 70)}
+        players = {f: [] for f in range(0, 70)}
+
+        def mk_tr(tid, fs, x0, vx, foot_ratio=0.0, conf=0.8):
+            pts = [
+                {
+                    "frame": f, "cx": x0 + vx * (f - fs[0]), "cy": 500.0,
+                    "wx": x0 + vx * (f - fs[0]), "wy": 500.0,
+                    "conf": conf, "bbox": [x0 - 6, 494, x0 + 6, 506], "open_turf": (foot_ratio < 0.5),
+                }
+                for f in fs
+            ]
+            return BallTracklet(
+                tid=tid, points=pts, f_start=fs[0], f_end=fs[-1],
+                w_start=(pts[0]["wx"], 500.0), w_end=(pts[-1]["wx"], 500.0),
+                v_start=(vx, 0.0), v_end=(vx, 0.0),
+                median_speed=abs(vx), max_speed=abs(vx),
+                open_turf_ratio=0.0 if foot_ratio > 0.5 else 1.0,
+                foot_ratio=foot_ratio, mean_conf=conf,
+            )
+
+        t_a = mk_tr(1, [0, 2, 4, 6, 8, 10], x0=300.0, vx=4.0, foot_ratio=0.0)
+        t_short_far = mk_tr(2, [20, 22, 24, 26], x0=1250.0, vx=3.0, foot_ratio=0.0)   # len=4 < 6, 910px away -> BLOCK!
+        t_foot_far = mk_tr(3, [20, 22, 24, 26, 28, 30, 32], x0=1260.0, vx=3.0, foot_ratio=0.75)  # foot_ratio>0.5, 920px away -> BLOCK!
+        t_real_next = mk_tr(4, [38, 40, 42, 44, 46, 48, 50], x0=420.0, vx=4.0, foot_ratio=0.0)   # real ball near A
+
+        sel, _, _ = solve_global_ball_dag([t_a, t_short_far, t_foot_far, t_real_next], players, cum_pan)
+        sel_ids = [t.tid for t in sel]
+        self.assertNotIn(2, sel_ids)
+        self.assertNotIn(3, sel_ids)
+        self.assertEqual(sel_ids, [1, 4])
+
+        # Part B: Post-DAG boomerang filter directly drops isolated <5-frame segment >350px away from both neighbors within <=30f
+        s_prev = mk_tr(10, [0, 2, 4, 6, 8, 10], x0=300.0, vx=4.0)
+        s_boom = mk_tr(11, [20, 22, 24], x0=1250.0, vx=2.0)  # 3 frames (<5), 910px from prev & next, gaps=10f & 10f <= 30f
+        s_next = mk_tr(12, [34, 36, 38, 40, 42, 44], x0=390.0, vx=4.0)
+        e_in = {"type": "BALL_CHANGE", "cost": 60.0, "df": 10}
+        e_out = {"type": "BALL_CHANGE", "cost": 60.0, "df": 10}
+        out_sel, out_edges, dropped = filter_boomerang_segments([s_prev, s_boom, s_next], [e_in, e_out])
+        self.assertEqual(dropped, 1)
+        self.assertEqual([t.tid for t in out_sel], [10, 12])
+        self.assertEqual(len(out_edges), 1)
+
+        # Non-boomerang >=5-frame segment MUST be kept
+        s_long_far = mk_tr(13, [20, 22, 24, 26, 28], x0=1250.0, vx=2.0)  # 5 frames (>=5)
+        out_sel2, _, dropped2 = filter_boomerang_segments([s_prev, s_long_far, s_next], [e_in, e_out])
+        self.assertEqual(dropped2, 0)
+        self.assertEqual([t.tid for t in out_sel2], [10, 13, 12])
 
 
 if __name__ == "__main__":

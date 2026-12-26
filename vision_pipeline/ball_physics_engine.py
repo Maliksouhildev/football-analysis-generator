@@ -386,6 +386,7 @@ class BallTracklet:
     in_throw_hands_ratio: float = 0.0
     foot_locked: bool = False
     foot_lock_player_tid: Optional[int] = None
+    foot_ratio: float = 0.0
     mean_conf: float = 0.0
 
 
@@ -548,11 +549,13 @@ def build_physics_tracklets(
 
         # Check foot-locked cleat signature (Amendment #3: tag rather than blind hard-delete!)
         foot_hits_by_pid: Dict[int, int] = defaultdict(int)
+        foot_hit_frames = 0
         rel_speeds: List[float] = []
         for k, pt in enumerate(pts):
             players_f = _normalize_players(player_data_by_frame.get(pt["frame"], []))
             m_foot = _player_foot_zone_match(pt["cx"], pt["cy"], players_f, bottom_ratio=0.35)
             if m_foot is not None:
+                foot_hit_frames += 1
                 pid_hit = m_foot[0]
                 foot_hits_by_pid[pid_hit] += 1
                 if k > 0:
@@ -579,6 +582,7 @@ def build_physics_tracklets(
                 foot_lock_pid = top_pid
                 foot_locked_tagged += 1
 
+        foot_ratio = foot_hit_frames / float(len(pts))
         v_start = _compute_endpoint_vel(pts, from_start=True)
         v_end = _compute_endpoint_vel(pts, from_start=False)
 
@@ -598,6 +602,7 @@ def build_physics_tracklets(
                 in_throw_hands_ratio=ti_ratio,
                 foot_locked=foot_locked,
                 foot_lock_player_tid=foot_lock_pid,
+                foot_ratio=foot_ratio,
                 mean_conf=mean_conf,
             )
         )
@@ -702,6 +707,97 @@ def compute_tracklet_reward(
 def compute_reacquire_cost(df: int) -> float:
     """Segment-breaking re-acquisition edge cost (`BALL_CHANGE` on df >= 8): always exceeds 1-frame noise reward (<= 38)."""
     return 58.0 + 0.15 * float(min(max(0, df), 60))
+
+
+def _edge_breaks_segment(a: BallTracklet, b: BallTracklet, edge: Dict[str, Any]) -> bool:
+    etype = edge.get("type")
+    if etype == "BALL_CHANGE":
+        return True
+    if etype == "PLAYER_MEDIATED":
+        gap = b.f_start - a.f_end
+        dist_w = math.hypot(b.w_start[0] - a.w_end[0], b.w_start[1] - a.w_end[1])
+        avg_spd = dist_w / float(max(1, gap))
+        max_gap_fill = 16 if edge.get("subtype") == "carry" else 26
+        if not (gap <= max_gap_fill and avg_spd <= 48.0 and dist_w <= 540.0):
+            return True
+    return False
+
+
+def filter_boomerang_segments(
+    selected_tracklets: List[BallTracklet],
+    edges: List[Dict[str, Any]],
+    eval_edge_fn: Optional[Any] = None,
+    max_seg_frames: int = 5,
+    min_jump_px: float = 350.0,
+    max_gap_frames: int = 30,
+) -> Tuple[List[BallTracklet], List[Dict[str, Any]], int]:
+    """
+    Post-DAG boomerang filter:
+    Drops any isolated segment with `< max_seg_frames` (`< 5`) detections sitting `> min_jump_px`
+    (`> 350px` world distance) away from BOTH its preceding and following segments within
+    `<= max_gap_frames` (`<= 30` video frames), then cleanly re-links the flanking segments.
+    """
+    if len(selected_tracklets) < 3 or len(edges) != len(selected_tracklets) - 1:
+        return list(selected_tracklets), list(edges), 0
+
+    segs: List[Dict[str, Any]] = [{"tracklets": [selected_tracklets[0]], "inner_edges": []}]
+    between_edges: List[Dict[str, Any]] = []
+    for k, e in enumerate(edges):
+        nxt_t = selected_tracklets[k + 1]
+        if _edge_breaks_segment(selected_tracklets[k], nxt_t, e):
+            between_edges.append(e)
+            segs.append({"tracklets": [nxt_t], "inner_edges": []})
+        else:
+            segs[-1]["inner_edges"].append(e)
+            segs[-1]["tracklets"].append(nxt_t)
+
+    dropped = 0
+    changed = True
+    while changed and len(segs) >= 3:
+        changed = False
+        for k in range(1, len(segs) - 1):
+            seg = segs[k]
+            n_frames = sum(len(t.points) for t in seg["tracklets"])
+            if n_frames >= max_seg_frames:
+                continue
+            prev_last = segs[k - 1]["tracklets"][-1]
+            cur_first = seg["tracklets"][0]
+            cur_last = seg["tracklets"][-1]
+            next_first = segs[k + 1]["tracklets"][0]
+
+            gap_prev = cur_first.f_start - prev_last.f_end
+            gap_next = next_first.f_start - cur_last.f_end
+            if not (0 < gap_prev <= max_gap_frames and 0 < gap_next <= max_gap_frames):
+                continue
+
+            dist_prev = math.hypot(cur_first.w_start[0] - prev_last.w_end[0], cur_first.w_start[1] - prev_last.w_end[1])
+            dist_next = math.hypot(next_first.w_start[0] - cur_last.w_end[0], next_first.w_start[1] - cur_last.w_end[1])
+            if dist_prev > min_jump_px and dist_next > min_jump_px:
+                df_new = next_first.f_start - prev_last.f_end
+                new_edge = eval_edge_fn(prev_last, next_first) if eval_edge_fn is not None else None
+                if new_edge is None:
+                    new_edge = {"type": "BALL_CHANGE", "cost": compute_reacquire_cost(df_new), "df": df_new}
+                segs.pop(k)
+                between_edges[k - 1 : k + 1] = [new_edge]
+                # If the healed bridge is now continuous, merge flanking segments cleanly
+                if not _edge_breaks_segment(prev_last, next_first, new_edge):
+                    segs[k - 1]["inner_edges"].append(new_edge)
+                    segs[k - 1]["inner_edges"].extend(segs[k]["inner_edges"])
+                    segs[k - 1]["tracklets"].extend(segs[k]["tracklets"])
+                    segs.pop(k)
+                    between_edges.pop(k - 1)
+                dropped += 1
+                changed = True
+                break
+
+    out_selected: List[BallTracklet] = []
+    out_edges: List[Dict[str, Any]] = []
+    for idx_s, seg in enumerate(segs):
+        if idx_s > 0:
+            out_edges.append(between_edges[idx_s - 1])
+        out_selected.extend(seg["tracklets"])
+        out_edges.extend(seg["inner_edges"])
+    return out_selected, out_edges, dropped
 
 
 def solve_global_ball_dag(
@@ -852,6 +948,7 @@ def solve_global_ball_dag(
         # NEVER allow a dead-ball reset / re-acquisition to land on a foot_locked cleat or 1-frame noise blip!
         if not b.foot_locked:
             has_restart = any((a.f_end - 45) <= rf <= (b.f_start + 45) for rf in r_frames)
+            is_throw_hands = b.in_throw_hands_ratio >= 0.35
             is_long_break = df > 45
             boundary_exit = _near_boundary(a) and df >= 12
             is_reacquire_midgap = (
@@ -859,8 +956,19 @@ def solve_global_ball_dag(
                 and (len(b.points) >= 3 or (len(b.points) >= 2 and b.open_turf_ratio >= 0.50 and b.mean_conf >= 0.45 and b.median_speed >= 2.5))
                 and (b.open_turf_ratio >= 0.25 or len(b.points) >= 3)
             )
-            if has_restart or boundary_exit or b.in_throw_hands_ratio >= 0.35 or is_long_break or is_reacquire_midgap:
-                if has_restart or b.in_throw_hands_ratio >= 0.35:
+            # Tighten non-restart BALL_CHANGE re-acquisition edges (df >= 8):
+            # short (< 6 detections) or foot-heavy (foot_ratio > 0.5) tracklets can NEVER be entered via > 300px world jump!
+            block_far_noisy_reacquire = (
+                (not has_restart)
+                and (not is_throw_hands)
+                and df >= 8
+                and dist > 300.0
+                and (len(b.points) < 6 or b.foot_ratio > 0.5)
+            )
+            if (not block_far_noisy_reacquire) and (
+                has_restart or boundary_exit or is_throw_hands or is_long_break or is_reacquire_midgap
+            ):
+                if has_restart or is_throw_hands:
                     reset_cost = 42.0
                 else:
                     reset_cost = compute_reacquire_cost(df)
@@ -928,21 +1036,28 @@ def solve_global_ball_dag(
 
     selected = [surviving[i] for i in chain_idx]
     edges: List[Dict[str, Any]] = []
-    parabola_links = 0
-    ball_change_resets = 0
     for k in range(1, len(chain_idx)):
         e = parent_edge[chain_idx[k]]
         assert e is not None
         edges.append(e)
-        if e["type"] == "AERIAL_PARABOLA":
-            parabola_links += 1
-        elif e["type"] == "BALL_CHANGE":
-            ball_change_resets += 1
+
+    selected, edges, boomerang_dropped = filter_boomerang_segments(
+        selected,
+        edges,
+        eval_edge_fn=_eval_edge,
+        max_seg_frames=5,
+        min_jump_px=350.0,
+        max_gap_frames=30,
+    )
+
+    parabola_links = sum(1 for e in edges if e["type"] == "AERIAL_PARABOLA")
+    ball_change_resets = sum(1 for e in edges if e["type"] == "BALL_CHANGE")
 
     return selected, edges, {
         "cleat_tracklets_killed": cleat_tracklets_killed,
         "parabola_links": parabola_links,
         "ball_change_resets": ball_change_resets,
+        "boomerang_segments_dropped": boomerang_dropped,
     }
 
 

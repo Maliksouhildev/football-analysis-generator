@@ -475,16 +475,16 @@ def _rbf_gpr_predict(
 def apply_gsi_interpolation(
     track_history: Dict[int, List[Tuple[int, List[float], str]]],
     stride: int = 2,
-    max_gap_frames: int = 12,
+    max_gap_frames: int = 6,
     tau: float = 6.0,
     min_track_hits: int = 4,
 ) -> Tuple[Dict[int, List[Tuple[int, List[float], str]]], Dict[str, int]]:
     """
     Guard 1 compliant Gaussian-Smoothed Interpolation (GSI) strictly in `video_frame` units:
-      - Fills every missing strided frame inside gaps `stride < (f_b - f_a) <= max_gap_frames`
-        (`<= 12` video frames) using RBF Gaussian Process smoothing with `tau = 6.0` video frames.
+      - Fills every missing strided frame inside short flicker gaps `stride < (f_b - f_a) <= max_gap_frames`
+        (default `<= 6` video frames; longer occlusions/off-screen gaps stay hidden to prevent ghost boxes)
+        using RBF Gaussian Process smoothing with `tau = 6.0` video frames.
       - Prunes transient ghost fragments with fewer than `min_track_hits` detections.
-      - Guarantees `flicker_gaps_after == 0` for all `1..12` video-frame gaps!
     """
     step = max(1, int(stride))
     out: Dict[int, List[Tuple[int, List[float], str]]] = {}
@@ -627,6 +627,7 @@ def stitch_tracklets_osnet(
     min_osnet_cos: float = 0.78,
     unambiguity_radius_px: float = 70.0,
     max_iterations: int = 4,
+    max_fill_gap_frames: int = 6,
 ) -> Tuple[
     Dict[int, List[Tuple[int, List[float], str]]],
     Dict[int, str],
@@ -645,8 +646,9 @@ def stitch_tracklets_osnet(
            - Appearance gate: mean isolated-frame OSNet cosine similarity `>= min_osnet_cos` (`0.78`).
            - Unambiguity gate: rejects stitch if ANY other same-role track `T_c` is active inside the gap
              within `unambiguity_radius_px` (`70px` world) of the interpolated handoff trajectory.
-      3. Bridges stitched gaps (`<= max_gap_frames`) smoothly in pan-compensated world coordinates
-         and re-runs GSI on `<= 12f` micro-gaps for flicker-free boxes.
+      3. Preserves the linked track ID across long `> max_fill_gap_frames` (`> 6f`) gaps WITHOUT filling
+         ghost interpolated bounding boxes (hiding boxes during occlusions/off-screen gaps while filling
+         only short `<= max_fill_gap_frames` flicker seams).
     """
     step = max(1, int(stride))
     in_embs = track_embs or {}
@@ -712,6 +714,7 @@ def stitch_tracklets_osnet(
     # Step 2: Iterative pan-compensated OSNet Hungarian stitching
     stitch_boundaries: Dict[int, set] = {tid: set() for tid in work_hist}
     total_merges = 0
+    unfilled_long_gaps = 0
     rejected_ambiguous = 0
     rejected_osnet = 0
     INF = 1e9
@@ -844,13 +847,16 @@ def stitch_tracklets_osnet(
                 imm_kb = item_a[2]
                 for f_fill, b_fill, _ in work_hist[rb].values():
                     work_hist[ra][f_fill] = (f_fill, b_fill, imm_kb)
-                if item_b[0] - item_a[0] > step and item_b[0] - item_a[0] <= max_gap_frames:
+                # Only fill interpolated boxes for short flicker gaps (<= max_fill_gap_frames, default 6f).
+                # Keep track ID linked across longer 7..36+ frame gaps WITHOUT rendering ghost boxes!
+                gap_stitch = item_b[0] - item_a[0]
+                if step < gap_stitch <= max_fill_gap_frames:
                     ba, bb = item_a[1], item_b[1]
                     wca = (0.5 * (ba[0] + ba[2]) + pxa, 0.5 * (ba[1] + ba[3]) + pya)
                     wcb = (0.5 * (bb[0] + bb[2]) + pxb, 0.5 * (bb[1] + bb[3]) + pyb)
                     wa, ha = ba[2] - ba[0], ba[3] - ba[1]
                     wb, hb = bb[2] - bb[0], bb[3] - bb[1]
-                    span_f = float(max(1, item_b[0] - item_a[0]))
+                    span_f = float(max(1, gap_stitch))
                     for fm in range(item_a[0] + step, item_b[0], step):
                         if fm in work_hist[ra]:
                             continue
@@ -861,6 +867,8 @@ def stitch_tracklets_osnet(
                         wm = wa + al * (wb - wa)
                         hm = ha + al * (hb - ha)
                         work_hist[ra][fm] = (fm, [cxm - 0.5 * wm, cym - 0.5 * hm, cxm + 0.5 * wm, cym + 0.5 * hm], imm_kb)
+                elif gap_stitch > max_fill_gap_frames:
+                    unfilled_long_gaps += 1
                 work_hist.pop(rb, None)
                 work_roles.pop(rb, None)
                 work_embs.setdefault(ra, {}).update(work_embs.pop(rb, {}))
@@ -878,6 +886,7 @@ def stitch_tracklets_osnet(
     return out_hist, work_roles, work_embs, stitch_boundaries, {
         "absorbed_dups": absorbed_dups,
         "osnet_merges": total_merges,
+        "unfilled_long_gaps": unfilled_long_gaps,
         "rejected_ambiguous": rejected_ambiguous,
         "rejected_osnet": rejected_osnet,
     }

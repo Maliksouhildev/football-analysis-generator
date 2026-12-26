@@ -1607,11 +1607,11 @@ def run_full_pipeline(
 
         cap.release()
 
-    # Post-Pass-1 Step A: GSI (Gaussian-Smoothed Interpolation) in video_frame units -> 0 flicker gaps!
+    # Post-Pass-1 Step A: GSI (Gaussian-Smoothed Interpolation) in video_frame units (<=6f flicker gaps only; hide longer gaps!)
     gsi_history, gsi_stats = apply_gsi_interpolation(
         raw_track_history,
         stride=stride,
-        max_gap_frames=12,
+        max_gap_frames=6,
         tau=6.0,
         min_track_hits=4,
     )
@@ -1651,6 +1651,7 @@ def run_full_pipeline(
             min_osnet_cos=0.78,
             unambiguity_radius_px=45.0,
             max_iterations=4,
+            max_fill_gap_frames=6,
         )
     else:
         stitch_max_gap_f = max(1, int(round(1.0 * fps)))
@@ -1665,11 +1666,11 @@ def run_full_pipeline(
             track_embs=None,
             out_merged_embs=stitched_embs,
         )
-    # Re-run GSI once more on stitched tracks so <=12f stitch seams also have zero flicker gaps
+    # Re-run GSI once more on stitched tracks so <=6f stitch seams have zero flicker gaps (keep >6f gaps hidden!)
     stitched_history, post_stitch_gsi = apply_gsi_interpolation(
         stitched_history,
         stride=stride,
-        max_gap_frames=12,
+        max_gap_frames=6,
         tau=6.0,
         min_track_hits=10 if clean_embs else 4,
     )
@@ -2376,7 +2377,7 @@ def run_full_pipeline(
         stitch_boundaries=stitch_boundaries,
         fps=fps,
         track_embs=stitched_embs if use_v9_reid_prop else None,
-        prop_max_gap_sec=1.5 if use_v9_reid_prop else 0.5,
+        prop_max_gap_sec=2.0 if use_v9_reid_prop else 0.5,
         halt_at_stitch_seams=not use_v9_reid_prop,
         crossing_iou_thresh=0.35,
         min_crossing_osnet_cos=0.65,
@@ -2652,6 +2653,7 @@ def run_full_pipeline(
         "dag_selected_tracklets": int(ball_stats.get("dag_selected_tracklets", 0)),
         "parabola_links": int(ball_stats.get("parabola_links", 0)),
         "ball_change_resets": int(ball_stats.get("ball_change_resets", 0)),
+        "boomerang_segments_dropped": int(ball_stats.get("boomerang_segments_dropped", 0)),
         "max_step_world_jump_px": float(ball_stats.get("max_step_world_jump_px", 0.0)),
         "kit_mapping": kit_to_team,
         "kit_mapping_confidence": round(kit_confidence, 3),

@@ -204,6 +204,13 @@ def extract_wasb_json(
     out_json_path.write_text(json.dumps(payload), encoding="utf-8")
     hit_frames = sum(1 for v in frames_out.values() if v)
     print(f"[WASB Colab] Done in {time.time() - t0:.1f}s -> {out_json_path} ({hit_frames}/{inferred} frames w/ >=1 peak)")
+    print(
+        "\n[WASB Colab] Next step — download the JSON and run locally:\n"
+        f"  python vision_pipeline/full_clip_tracker_sync.py "
+        f"--video <raw_clip.mp4> --whoscored <whoscored_raw.json> "
+        f"--start-sec <clip_start_sec> --stride 2 "
+        f"--ball-json {out_json_path.name} --out output/run_wasb"
+    )
     return out_json_path
 
 
