@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+Milestone B5 End-to-End Director v2 Breakdown Renderer + Automated Pre-Flight Audit.
+
+1. Generates `remotion_director_v2_payload.json` + clean speed-ramped sub-clips + sharpest freeze JPGs.
+2. Runs automated pre-flight invariants (`0` truncated audio beats, `0` dead freezes > 4.5s,
+   `0` `"0"` shirt badges, `0` `"units"` jargon, `0` `REF` pressers, all 3 new overlays wired).
+3. Dispatches Remotion `TacticalMasterclass` (`cursor-mikow-remotion:3008`).
+4. Saves `output/<run>/final_breakdown_v2.mp4` AND compresses `breakdown_v2_preview.mp4`
+   (`<= 12 MB`, 720p H.264 `+faststart`, keeping Kokoro `-c:a aac` audio).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.run_tactical_breakdown import _dispatch_and_poll_remotion, ensure_local_docker_services
+from vision_pipeline.director_remotion_builder import build_director_v2_remotion_payload
+from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+logger = logging.getLogger("run_director_v2_breakdown")
+
+
+def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    issues: List[str] = list(payload.get("metadata", {}).get("preflight_issues", []))
+    overlays_seen = {"pass_network": False, "ghost_simulation": False, "stat_and_map_card": False}
+    zero_badges = 0
+    dead_freezes = 0
+
+    for seg in payload.get("segments", []):
+        dd = seg.get("director_data") or {}
+        if dd.get("passNetwork"):
+            overlays_seen["pass_network"] = True
+        if dd.get("ghostSimulation"):
+            overlays_seen["ghost_simulation"] = True
+        if dd.get("statAndMapCard"):
+            overlays_seen["stat_and_map_card"] = True
+        if dd.get("playbackMode") == "freeze":
+            if (dd.get("freezeFrames", 0) > 135) or not dd.get("visualLayers"):
+                dead_freezes += 1
+        for a in dd.get("spotlightActors") or []:
+            if str(a.get("shirtNo")) == "0":
+                zero_badges += 1
+        if dd.get("pressZone"):
+            for d in dd["pressZone"].get("defenders") or []:
+                if str(d.get("shirtNo")) == "0":
+                    zero_badges += 1
+
+    if zero_badges > 0:
+        issues.append(f"Found {zero_badges} '0' shirt badges")
+    if dead_freezes > 0:
+        issues.append(f"Found {dead_freezes} dead/overlong freezes > 4.5s")
+    for k, ok in overlays_seen.items():
+        if not ok:
+            issues.append(f"Missing required overlay: {k}")
+
+    report = {
+        "passed": len(issues) == 0,
+        "issues": issues,
+        "overlays_seen": overlays_seen,
+        "zero_badges": zero_badges,
+        "dead_freezes": dead_freezes,
+        "beats": len(payload.get("segments", [])),
+        "captions": len(payload.get("subtitles", [])),
+    }
+    logger.info("[Preflight] %s", json.dumps(report))
+    return report
+
+
+def export_preview_with_audio(src_mp4: Path, out_mp4: Path, target_max_mb: float = 12.0) -> float:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg missing")
+    for crf in (28, 30, 32, 34):
+        cmd = [
+            ffmpeg, "-y",
+            "-i", str(src_mp4),
+            "-vf", "scale=1280:-2",
+            "-r", "24",
+            "-c:v", "libx264", "-preset", "fast", "-crf", str(crf),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "96k",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Preview export failed: {res.stderr[-300:]}")
+        mb = out_mp4.stat().st_size / (1024 * 1024)
+        logger.info("[Preview] crf=%d -> %.2f MB (%s)", crf, mb, out_mp4.name)
+        if mb <= target_max_mb:
+            return mb
+    return out_mp4.stat().st_size / (1024 * 1024)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Render Milestone B5 final_breakdown_v2.mp4 via Remotion")
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--docker-renders-dir", default=str(DEFAULT_DOCKER_RENDERS_DIR))
+    ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
+    ap.add_argument("--skip-render", action="store_true")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    run_dir = Path(args.run_dir)
+    raw_video = Path(args.video)
+    renders_dir = Path(args.docker_renders_dir)
+
+    ensure_local_docker_services(remotion_url=args.remotion_host)
+
+    payload = build_director_v2_remotion_payload(
+        run_dir=run_dir,
+        raw_video_path=raw_video,
+        docker_renders_dir=renders_dir,
+        extract_media=True,
+    )
+    audit = run_preflight_audit(payload)
+    if not audit["passed"]:
+        logger.error("Preflight audit failed: %s", audit["issues"])
+        return 2
+
+    if args.skip_render:
+        logger.info("Skipping Remotion render (--skip-render).")
+        return 0
+
+    job = _dispatch_and_poll_remotion(payload, remotion_host=args.remotion_host, poll_interval_sec=5.0, timeout_sec=1800.0)
+    out_container = str(job.get("outputPath", ""))
+    # Map container /app/out/... or /tmp/renders/... -> F:\DockerRenders\...
+    host_mp4 = None
+    if out_container.startswith("/app/out/"):
+        host_mp4 = renders_dir / "out" / out_container[len("/app/out/"):]
+    elif out_container.startswith("/tmp/renders/"):
+        host_mp4 = renders_dir / out_container[len("/tmp/renders/"):]
+    elif Path(out_container).is_file():
+        host_mp4 = Path(out_container)
+    if not host_mp4 or not host_mp4.is_file():
+        raise RuntimeError(f"Could not locate rendered MP4 on host from container path: {out_container}")
+
+    final_mp4 = run_dir / "final_breakdown_v2.mp4"
+    shutil.copy2(host_mp4, final_mp4)
+    final_mb = final_mp4.stat().st_size / (1024 * 1024)
+
+    preview_mp4 = run_dir / "breakdown_v2_preview.mp4"
+    prev_mb = export_preview_with_audio(final_mp4, preview_mp4, target_max_mb=12.0)
+
+    logger.info(
+        "[DONE] B5 rendered in %.1fs | final=%.2f MB (%s) | preview=%.2f MB (%s)",
+        time.time() - t0,
+        final_mb,
+        final_mp4,
+        prev_mb,
+        preview_mp4,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

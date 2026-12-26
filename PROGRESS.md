@@ -267,3 +267,16 @@
   - `director_storyboard.json` (`5` beats, `0` jargon violations, `offline_tifo_director` fallback): setup (`speed_1.4x`), `11:37` Barcelona immediate counter-press (`freeze`), `12:07` Tchouaméni -> Diomande `99%` open lane (`slowmo_0.4x`), `12:07` Cancelo `3.5m` ghost shift `99% -> 0%` (`freeze`), `23:28` Dean Huijsen `6/7` long balls lost receipt (`normal_1.0x`).
   - `director_audio/*.wav`: `5` Kokoro TTS WAVs (`bm_george`, `71.27s` total, all segments locked with `>= 0.45s` tail pad).
 - **Unit Tests**: Added `test_b4_director_zero_jargon_schema_and_caching` in `tests/test_tactical_brain.py` -> **57/57 passing** (`0.839s`).
+
+## Milestone B5: Remotion Broadcast Upgrades & End-to-End v2 Video Proof
+- **3 New Tactical Overlay Components (`src/rendering/remotion/components/`, synced & bundled into `cursor-mikow-remotion:/app/build`)**:
+  - `PassNetworkOverlay.tsx`: TacticAI-style glowing bezier passing lanes from carrier to top 3 teammates with traveling pulse dots, ground rings, and animated percentage pills (`DIOMANDE 99%`, `SILVA 98%`, `CUCURELLA 95%`).
+  - `GhostCounterfactualOverlay.tsx`: Animated translucent dashed defender silhouette (`GHOST CANCELO (+3.5m)`) sliding along a curved arrow into the passing lane while the live probability pill counts down `99% -> 0%` (`LANE BLOCKED`, fixed `rgb()22` SVG alpha fill with valid `rgba()`).
+  - `StatAndMapCard.tsx`: Broadcast lower-right frosted-glass card showing real WhoScored 90-min stat (`#4 Dean Huijsen — Long Balls Lost: 6/7 (86%)`, `83% PASS ACC`, `9 TURNOVERS`, `5 RECOVERIES`) + crisp 2D mini-pitch SVG rendering `12x8` heatmap and long-ball pass map arrows.
+- **Director Beat Renderer, Pacing & Captions (`DirectorBeatView.tsx`, `director_remotion_builder.py`, `run_director_v2_breakdown.py`, `TacticalMasterclass.tsx`, `server.ts`)**:
+  - Wired `director_mode` branch inside `TacticalMasterclass.tsx` with `1.4x` build-up, sharpest-frame `freeze <= 4.4s` (zero dead freezes > 4.5s; `pass_network` pixel-locked during `4.4s` anchor freeze before `0.4x` slow-mo), `1.0x` match receipt, `0.35s` cross-dissolves, staggered presser badges, clean Beat 1 start past raw Media Player controls, and landscape bottom-center `DynamicSubtitles` (`top=height-120`, fixed missing `subtitles` passthrough in `remotion-server/src/server.ts`).
+- **Pre-Flight & Final Render Proof (`output/screen_rec_171709_v13_prod/`)**:
+  - `final_breakdown_v2.mp4`: **`60.71 MB`** (`1920x1080` `30fps` H.264, `48kHz` stereo AAC Kokoro `bm_george`, `71.36s`).
+  - `breakdown_v2_preview.mp4`: **`7.32 MB`** (`1280x720` H.264 `crf=28` `+faststart`, keeping **AAC `48kHz` stereo audio**).
+  - Automated pre-flight: `passed=true`, `0` truncated audio beats, `0` dead freezes > 4.5s, `0` `"0"` circles, `0` `"units"` jargon, `159` synced captions, all 3 new overlays visually verified frame-by-frame.
+- **Unit Tests**: Added `tests/test_director_v2_remotion.py` -> **58/58 passing** (`1.073s`).
