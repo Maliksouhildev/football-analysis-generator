@@ -124,6 +124,17 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             f"| {pname:22s} ({team}) | d={dist:4.1f}px c={consec} imp={imp:5.1f} | {fname}"
         )
 
+    # Also extract early-sequence frames (0:00..0:06) to visually verify 0 spare-ball locks & 0 teleport lines
+    early_dir = audit_dir / "early_check"
+    early_dir.mkdir(exist_ok=True)
+    for old_e in early_dir.glob("early_*.jpg"):
+        old_e.unlink()
+    for ef in (10, 30, 50, 70, 90, 110, 140):
+        vid.set(cv2.CAP_PROP_POS_FRAMES, ef)
+        ok_e, fr_e = vid.read()
+        if ok_e:
+            cv2.imwrite(str(early_dir / f"early_f{ef:04d}.jpg"), fr_e)
+
     vid.release()
 
     # Exit Criteria Verification
@@ -149,6 +160,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     off_max = max(offsets) if offsets else 0.0
     off_span = off_max - off_min if offsets else 0.0
 
+    max_step_jump = float(report.get("max_step_world_jump_px", 0.0))
     summary = {
         "audit_dir": str(audit_dir),
         "extracted_screenshots": extracted,
@@ -163,6 +175,14 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             {"event_index": r["event_index"], "clock": r["clock"], "player": r["player"], "status": r["status"], "tid": r.get("tid")}
             for r in gk_records
         ],
+        "ball_physics": {
+            "max_step_world_jump_px": max_step_jump,
+            "apron_rejects": int(report.get("apron_rejects", 0)),
+            "spare_ball_rejects": int(report.get("spare_ball_rejects", 0)),
+            "cleat_tracklets_killed": int(report.get("sock_rejects", 0)),
+            "parabola_links": int(report.get("parabola_links", 0)),
+            "ball_change_resets": int(report.get("ball_change_resets", 0)),
+        },
         "offset_stats": {
             "mean": round(off_mean, 3),
             "std": round(off_std, 3),
@@ -174,6 +194,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             "zero_conflicting_tids": len(conflicting_tids) == 0,
             "zero_zero_impulse_locks": len(zero_impulse_locks) == 0,
             "zero_weak_c1_locks": len(weak_c1_locks) == 0,
+            "no_cross_pitch_teleport": max_step_jump <= 140.0,
         },
     }
     (audit_dir / "audit_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -186,6 +207,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     print(f"2b. c==1 & dist>25px  : {len(weak_c1_locks)} ({'PASS' if not weak_c1_locks else 'FAIL'})")
     print(f"3. GK events          : {summary['gk_events']}")
     print(f"4. Clock offset dt    : mean={off_mean:+.2f}s, std={off_std:.2f}s, range=[{off_min:+.2f}s, {off_max:+.2f}s] (span={off_span:.2f}s)")
+    print(f"5. Ball physics       : max_step_jump={max_step_jump:.1f}px ({'PASS' if max_step_jump <= 140.0 else 'FAIL'}) | apron={summary['ball_physics']['apron_rejects']} spare={summary['ball_physics']['spare_ball_rejects']} cleats_killed={summary['ball_physics']['cleat_tracklets_killed']} parabolas={summary['ball_physics']['parabola_links']} resets={summary['ball_physics']['ball_change_resets']}")
     return summary
 
 

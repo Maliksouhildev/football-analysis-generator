@@ -35,3 +35,34 @@
 | Attack direction (`HomeAttackDir`) | N/A | **`+1`** (dynamic 2-way DP) | PASS |
 | Kit mapping confidence | `62.4%` | **`71.5%`** (`471` votes) | PASS |
 | Visual spot-check (`#06`, `#07`, `#12`, `#13`, `#14`, `#27`, `#28`) | Receiver traps / mislocks | **Passer locked at exact kick frame** (e.g., `#12` Güler @ `11:26.1`, `#28` Cucurella `#17` @ `12:09.0`) | PASS |
+
+---
+
+## 2026-12-26 (v8) — Physics-First Offline Ball Trajectory DAG Solver & Raw-Candidate Cache
+
+### Root Causes Fixed (from Visual Audit of `v7_dp`)
+1. **Sideline Spare Ball on Cone Lock (`0:00–0:03`)**: Greedy Frame-0 Kalman seeding + single-ROI tunnel vision locked onto a motionless spare football on a white cone in the outer touchline apron instead of Cancelo's throw-in.
+2. **700px Boot Teleport & Laser Interpolation Line (`ST14` Pedri -> `ST12` White Cleat)**: `reinit_miss_frames = 6` (`0.20s`) discarded Kalman state during brief player occlusions and linearly interpolated up to `780px` onto a distant white cleat.
+3. **Missing Body-Part Qualifiers & Off-Camera Ballistics**: `ThrowIn`, `Head`, `HeadPass`, `Longball`, `Chipped`, and dead-ball `BALL_CHANGE` boundaries were not modeled.
+
+### Implemented Architecture (All 5 Amendments Applied)
+- **`vision_pipeline/ball_physics_engine.py` [NEW]**:
+  - Strict `video_frame` physics units (`px/video_frame`, `px/video_frame^2`, `df` in video frames).
+  - `compute_pitch_top_profile` + `suppress_static_world_objects`: hard-rejects detections above the saturated green playable pitch mask (unless inside a touchline thrower's upper-body crop `y1 <= top_y - 12px`) and kills persistent world-stationary objects via consecutive frame-to-frame world speed `< 1.5 px/video_frame` (pan-drift immune).
+  - `build_physics_tracklets`: Newton's 1st Law open-turf continuity + `foot_locked` cleat tagging (only isolated `foot_locked` tracklets pruned; connected dribbles kept with negative DAG prior).
+  - `fit_ballistic_parabola`: 2D gravity parabola `g in [0.12, 0.70] px/video_frame^2`, strictly capped at `df <= 45` video frames (`1.5s`); longer off-camera punts break `segment_id` cleanly and render visual cyan dashed arcs (`predicted_only=True`).
+  - `solve_global_ball_dag`: offline Viterbi/DAG solver with 4 legal transitions (`GROUND_ROLL`, `AERIAL_PARABOLA`, `PLAYER_MEDIATED` with `< 35°` launch-angle gate, and `BALL_CHANGE` dead-ball resets that never land on `foot_locked` cleats) + throw-in backward hand-origin reconstruction.
+- **`vision_pipeline/ball_carrier_detector.py`**: Periodic full-frame 1280 sweeps every 8 strided frames + top-2 non-static `320x320` ROI guides + touchline `224x224` throw-in hand crops.
+- **`vision_pipeline/full_clip_tracker_sync.py`**: Verified WhoScored qualifier ingestion (`ThrowIn`, `Head`, `HeadPass`, `Longball`, `Chipped`, restarts), `--reuse-cache` (`pass12_cache.pkl` enables `~1.5s` physics/DP iterations), body-part contact matching (`hands`/`head`/`foot`), segment-safe renderer (zero cross-pitch teleport lines), and raised GK green threshold (`V > 155, G > 155`) above pitch grass brightness.
+
+### Black-Box Verification (`output/screen_rec_171709_v8_final/`, 83.5s El Clasico clip)
+- **Unit tests**: `14/14` passing (`0.034s`) in `tests/test_tracker_upgrades.py`.
+- **Cached physics/DP re-run time**: **`1.5s`** (`--reuse-cache pass12_cache.pkl --skip-video`); full MP4 render + audit: `49.3s`.
+- **Exit Criteria**:
+  - Conflicting track IDs: **0** (PASS)
+  - `impulse == 0.0` (non-dribble) locks: **0** (PASS)
+  - `c == 1 & dist > 25px` locks: **0** (PASS)
+  - `#08` (11:15 Andrii Lunin, off-screen GK): **ABSTAIN** (PASS)
+  - Clock offset `dt`: **`mean = -0.76s, std = 0.22s, [-1.27s, -0.33s]`** (span **`0.93s`**) (PASS)
+  - Ball physics: **`max_step_world_jump = 92.9px`** (`<= 140px` PASS), `142` apron rejects, `142` spare-ball rejects, `28` isolated cleats killed, `11` dead-ball resets, kit confidence **`86.7%`** (`472` votes).
+  - Visual confirmation: `#01` João Cancelo (`ST13` hands @ `f=4`, zero cone spare-ball lock!), `#02` Pedri (`ST14` @ `f=40`, zero 700px boot teleport!), `#07` Huijsen (`ST184`), `#12` Arda Güler (`ST367` @ `11:26.1`), `#28` Marc Cucurella (`ST793` @ `12:09.1`).

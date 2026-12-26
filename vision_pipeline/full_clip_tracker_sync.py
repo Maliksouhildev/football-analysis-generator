@@ -22,10 +22,11 @@ import json
 import logging
 import math
 import os
+import pickle
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -35,6 +36,7 @@ from scipy.optimize import linear_sum_assignment
 from ultralytics import YOLO
 
 from vision_pipeline.ball_carrier_detector import StatefulBallTracker, TiledBallCarrierDetector
+from vision_pipeline.ball_physics_engine import solve_ball_trajectory
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("vision_pipeline.full_clip_tracker_sync")
@@ -113,6 +115,11 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
             tid = int(ev["teamId"]) if ev.get("teamId") is not None else -1
             pid = int(ev["playerId"]) if ev.get("playerId") is not None else None
             pname = pmap.get(pid, "?") if pid is not None else "?"
+            quals = {
+                str(q.get("type", {}).get("displayName", ""))
+                for q in ev.get("qualifiers", [])
+                if isinstance(q, dict)
+            }
             touches.append({
                 "t_sec": t_sec,
                 "clock": f"{m:02d}:{s:02d}",
@@ -122,6 +129,14 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
                 "player_id": pid,
                 "is_gk": bool(pid is not None and pid in gk_player_ids),
                 "type": ev.get("type", {}).get("displayName", ""),
+                "qualifiers": sorted(q for q in quals if q),
+                "is_throw_in": bool(quals & {"ThrowIn", "ThrowinSetPiece"}),
+                "is_hands": bool(quals & {"ThrowIn", "ThrowinSetPiece", "Hands", "KeeperThrow"}),
+                "is_header": bool(quals & {"Head", "HeadPass"}),
+                "is_aerial_long": bool(quals & {"Longball", "Chipped"}),
+                "is_restart": bool(
+                    quals & {"ThrowIn", "ThrowinSetPiece", "GoalKick", "CornerTaken", "FreekickTaken", "IndirectFreekickTaken"}
+                ),
                 "x": ev.get("x"),
                 "y": ev.get("y"),
                 "endX": ev.get("endX"),
@@ -185,10 +200,11 @@ def classify_kit_dynamic(
     ):
         return "REF"
 
-    # Distinct goalkeeper green / neon-green / bright-orange / hot-pink kits
+    # Distinct goalkeeper bright neon-green / bright-orange / hot-pink kits
+    # (threshold V > 155 & G > 155 prevents background pitch grass V~115..135 from triggering GK on thin running players)
     if (
-        (med_g - med_r > 20 and med_g - med_b > 12 and med_g > 110)
-        or (40 <= med_h <= 80 and med_s > 75 and med_v > 115)
+        (med_g - med_r > 24 and med_g - med_b > 16 and med_g > 155 and med_v > 155)
+        or (40 <= med_h <= 80 and med_s > 85 and med_v > 155)
         or (6 <= med_h <= 18 and med_s > 145 and med_v > 165)
         or (142 <= med_h <= 168 and med_s > 120 and med_v > 150)
     ):
@@ -531,7 +547,7 @@ def classify_touch_kinematics(
     """
     b_now = ball_map.get(f_idx)
     feet_map = tid_feet_by_frame.get(tid, {})
-    if b_now is None or f_idx not in feet_map:
+    if b_now is None or b_now.get("predicted_only") or f_idx not in feet_map:
         return {
             "is_kick": False,
             "is_trap": False,
@@ -544,8 +560,18 @@ def classify_touch_kinematics(
             "out_vy": 0.0,
         }
 
-    def ball_world(f: int) -> Optional[Tuple[float, float]]:
+    cur_seg = b_now.get("segment_id")
+
+    def _valid_ball(f: int) -> Optional[Dict[str, Any]]:
         b = ball_map.get(f)
+        if b is None or b.get("predicted_only"):
+            return None
+        if cur_seg is not None and b.get("segment_id") is not None and b.get("segment_id") != cur_seg:
+            return None
+        return b
+
+    def ball_world(f: int) -> Optional[Tuple[float, float]]:
+        b = _valid_ball(f)
         if b is None:
             return None
         px, py = cum_pan.get(f, (0.0, 0.0))
@@ -561,22 +587,22 @@ def classify_touch_kinematics(
     wf_now = foot_world(f_idx, f_idx)
     d_now = math.hypot(wb_now[0] - wf_now[0], wb_now[1] - wf_now[1])
 
-    # Nearest valid ball frame before (2..6 frames back) and after (2..6 frames ahead, plus far 4..10)
+    # Nearest valid ball frame before (2..6 video frames back) and after (2..6 video frames ahead, plus far 4..10)
     f_prev = None
     for df in range(max(1, stride), 7):
-        if ball_map.get(f_idx - df) is not None:
+        if _valid_ball(f_idx - df) is not None:
             f_prev = f_idx - df
             break
 
     f_next = None
     for df in range(max(1, stride), 7):
-        if ball_map.get(f_idx + df) is not None:
+        if _valid_ball(f_idx + df) is not None:
             f_next = f_idx + df
             break
 
     f_far = None
     for df in range(max(4, stride * 2), 11):
-        if ball_map.get(f_idx + df) is not None:
+        if _valid_ball(f_idx + df) is not None:
             f_far = f_idx + df
             break
 
@@ -613,12 +639,12 @@ def classify_touch_kinematics(
     dr_after = d_after - d_now     # positive means ball departed player
     dr_far = d_after_far - d_now
 
-    # Vector impulse scaled by stride (comparable to previous step_impulse threshold)
+    # Vector impulse strictly in world_px / video_frame (Amendment #1)
     impulse = 0.0
     if f_prev is not None and f_next is not None:
-        impulse = math.hypot(out_vx - in_vx, out_vy - in_vy) * float(max(1, stride))
+        impulse = math.hypot(out_vx - in_vx, out_vy - in_vy)
     elif f_next is not None:
-        impulse = v_after * float(max(1, stride))
+        impulse = v_after
 
     # Trap: ball approached from afar and decelerated onto player without launching away
     is_trap = (
@@ -632,8 +658,8 @@ def classify_touch_kinematics(
 
     # Kick/Release: ball clearly moves away after f_idx with outgoing acceleration OR sharp one-touch redirect
     departing = (dr_after > 5.0) or (dr_far > 14.0 and dr_after > 1.0)
-    accelerating_out = (v_after > v_before * 1.15 and v_after >= 3.2)
-    one_touch_redirect = (v_after >= 5.0 and impulse >= 10.0 and dr_far > 14.0)
+    accelerating_out = (v_after > v_before * 1.15 and v_after >= 3.0)
+    one_touch_redirect = (v_after >= 4.5 and impulse >= 5.0 and dr_far > 14.0)
     is_kick = (f_next is not None) and departing and (not is_trap) and (accelerating_out or one_touch_redirect)
 
     return {
@@ -693,7 +719,7 @@ def align_events_monotonic_dp(
     def unary_cost(ev_idx: int, c: Dict[str, Any]) -> float:
         off = cand_offset(ev_idx, c)
         off_pen = 10.0 * abs(off - delta_global)
-        imp_bonus = min(18.0, 0.35 * float(c.get("impulse", 0.0)))
+        imp_bonus = min(18.0, 0.70 * float(c.get("impulse", 0.0)))
         consec_bonus = min(8.0, 3.5 * max(0, int(c.get("consec", 1)) - 1))
         kick_pen = 0.0 if c.get("is_kick") else 14.0
         dir_pen = float(c.get("dir_penalty", 0.0))
@@ -1114,6 +1140,8 @@ def run_full_pipeline(
     stride: int = 2,
     max_seconds: Optional[float] = None,
     tracker_cfg: Optional[Path] = None,
+    reuse_cache: Optional[Path] = None,
+    skip_video: bool = False,
 ) -> Dict[str, Any]:
     t_start = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1136,81 +1164,97 @@ def run_full_pipeline(
     home_short, away_short = ctx["home_short"], ctx["away_short"]
     logger.info(
         f"Loaded dynamic rosters: {rosters['home']['name']} ({len(rosters['home']['active_players'])}) "
-        f"vs {rosters['away']['name']} ({len(rosters['away']['active_players'])}) | {len(touches)} touches"
+        f"vs {rosters['away']['name']} ({len(rosters['away']['active_players'])}) | {len(touches)} touches "
+        f"(throw_ins={sum(1 for t in touches if t['is_throw_in'])}, headers={sum(1 for t in touches if t['is_header'])}, "
+        f"restarts={sum(1 for t in touches if t['is_restart'])})"
     )
 
-    # =========================================================================
-    # PASS 1: Stride=2 BoT-SORT (botsort_football.yaml, conf=0.15) + Pan + Hungarian Stitching
-    # =========================================================================
-    player_model_path = resolve_default_player_model()
-    logger.info(
-        f"Pass 1: Running BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, stride={stride}, conf=0.15) "
-        "+ camera-pan estimation..."
-    )
-    body_model = YOLO(player_model_path, task="detect")
-    raw_track_history: Dict[int, List[Tuple[int, List[float], str]]] = defaultdict(list)
-    raw_track_hists: Dict[int, Dict[int, np.ndarray]] = defaultdict(dict)
-    cum_pan: Dict[int, Tuple[float, float]] = {}
-    prev_small_gray = None
-    pan_x, pan_y = 0.0, 0.0
-    cut_frame = total_frames
-    frame_area = w_img * h_img
+    cache_data: Optional[Dict[str, Any]] = None
+    if reuse_cache is not None and Path(reuse_cache).is_file():
+        logger.info("Loading Pass 1 + Pass 2A raw-candidate cache from %s ...", reuse_cache)
+        with open(reuse_cache, "rb") as fh:
+            cache_data = pickle.load(fh)
+        cap.release()
+        fps = float(cache_data.get("fps", fps))
+        w_img = int(cache_data.get("w_img", w_img))
+        h_img = int(cache_data.get("h_img", h_img))
+        cut_frame = int(cache_data["cut_frame"])
+        raw_track_history = cache_data["raw_track_history"]
+        raw_track_hists = cache_data["raw_track_hists"]
+        cum_pan = cache_data["cum_pan"]
+    else:
+        # =========================================================================
+        # PASS 1: Stride=2 BoT-SORT (botsort_football.yaml, conf=0.15) + Pan + Hungarian Stitching
+        # =========================================================================
+        player_model_path = resolve_default_player_model()
+        logger.info(
+            f"Pass 1: Running BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, stride={stride}, conf=0.15) "
+            "+ camera-pan estimation..."
+        )
+        body_model = YOLO(player_model_path, task="detect")
+        raw_track_history = defaultdict(list)
+        raw_track_hists = defaultdict(dict)
+        cum_pan = {}
+        prev_small_gray = None
+        pan_x, pan_y = 0.0, 0.0
+        cut_frame = total_frames
+        frame_area = w_img * h_img
 
-    for f_idx in range(0, total_frames, stride):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-        ok, frame = cap.read()
-        if not ok:
-            break
-        work = frame.copy()
-        work[:45, :] = 0
-        work[880:, :] = 0
+        for f_idx in range(0, total_frames, stride):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, frame = cap.read()
+            if not ok:
+                break
+            work = frame.copy()
+            work[:45, :] = 0
+            work[880:, :] = 0
 
-        small_gray = cv2.resize(cv2.cvtColor(work[160:860, :], cv2.COLOR_BGR2GRAY), (w_img // 4, 700 // 4))
-        if prev_small_gray is not None:
-            dx, dy = estimate_camera_pan(prev_small_gray, small_gray)
-            pan_x += dx
-            pan_y += dy
-        prev_small_gray = small_gray
-        cum_pan[f_idx] = (pan_x, pan_y)
+            small_gray = cv2.resize(cv2.cvtColor(work[160:860, :], cv2.COLOR_BGR2GRAY), (w_img // 4, 700 // 4))
+            if prev_small_gray is not None:
+                dx, dy = estimate_camera_pan(prev_small_gray, small_gray)
+                pan_x += dx
+                pan_y += dy
+            prev_small_gray = small_gray
+            cum_pan[f_idx] = (pan_x, pan_y)
 
-        hsv_full = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
-        turf_mask = cv2.inRange(hsv_full, (30, 25, 20), (90, 255, 255))
+            hsv_full = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+            turf_mask = cv2.inRange(hsv_full, (30, 25, 20), (90, 255, 255))
 
-        res = body_model.track(
-            work,
-            persist=True,
-            tracker=str(botsort_cfg_path),
-            classes=[0],
-            conf=0.15,
-            imgsz=960,
-            verbose=False,
-        )[0]
+            res = body_model.track(
+                work,
+                persist=True,
+                tracker=str(botsort_cfg_path),
+                classes=[0],
+                conf=0.15,
+                imgsz=960,
+                verbose=False,
+            )[0]
 
-        max_area_ratio = 0.0
-        if res.boxes is not None and len(res.boxes) > 0:
-            boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-            confs = res.boxes.conf.cpu().numpy()
-            tids = res.boxes.id.cpu().numpy().astype(int) if res.boxes.id is not None else [-1] * len(boxes_xyxy)
-            for box, conf, tid in zip(boxes_xyxy, confs, tids):
-                if tid == -1:
-                    continue
-                x1, y1, x2, y2 = map(float, box)
-                if y2 < 65 or y1 > 870:
-                    continue
-                area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
-                max_area_ratio = max(max_area_ratio, area_ratio)
-                kb = classify_kit_dynamic(frame, turf_mask, x1, y1, x2, y2)
-                raw_track_history[int(tid)].append((f_idx, [x1, y1, x2, y2], kb))
-                thist = extract_torso_hsv_hist(frame, x1, y1, x2, y2)
-                if thist is not None:
-                    raw_track_hists[int(tid)][f_idx] = thist
+            max_area_ratio = 0.0
+            if res.boxes is not None and len(res.boxes) > 0:
+                boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                confs = res.boxes.conf.cpu().numpy()
+                tids = res.boxes.id.cpu().numpy().astype(int) if res.boxes.id is not None else [-1] * len(boxes_xyxy)
+                for box, conf, tid in zip(boxes_xyxy, confs, tids):
+                    if tid == -1:
+                        continue
+                    x1, y1, x2, y2 = map(float, box)
+                    if y2 < 65 or y1 > 870:
+                        continue
+                    area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                    max_area_ratio = max(max_area_ratio, area_ratio)
+                    kb = classify_kit_dynamic(frame, turf_mask, x1, y1, x2, y2)
+                    raw_track_history[int(tid)].append((f_idx, [x1, y1, x2, y2], kb))
+                    thist = extract_torso_hsv_hist(frame, x1, y1, x2, y2)
+                    if thist is not None:
+                        raw_track_hists[int(tid)][f_idx] = thist
 
-        if max_area_ratio > 0.08:
-            cut_frame = f_idx
-            logger.info(f"Detected close-up cut at frame {f_idx} ({f_idx/fps:.1f}s)")
-            break
+            if max_area_ratio > 0.08:
+                cut_frame = f_idx
+                logger.info(f"Detected close-up cut at frame {f_idx} ({f_idx/fps:.1f}s)")
+                break
 
-    cap.release()
+        cap.release()
 
     stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
         raw_track_history,
@@ -1234,35 +1278,99 @@ def run_full_pipeline(
     for stid, hist in stitched_history.items():
         kb = stitched_kit[stid]
         for f_idx, bbox, _ in hist:
+            cx_b = (bbox[0] + bbox[2]) / 2.0
+            bh_b = max(1.0, bbox[3] - bbox[1])
             frame_bodies[f_idx].append({
                 "tid": stid,
                 "bbox": bbox,
-                "foot": [(bbox[0] + bbox[2]) / 2.0, bbox[3]],
-                "height": max(1.0, bbox[3] - bbox[1]),
+                "foot": [cx_b, bbox[3]],
+                "head": [cx_b, bbox[1] + 0.12 * bh_b],
+                "hands": [cx_b, bbox[1]],
+                "height": bh_b,
                 "kit_bucket": kb,
             })
 
     # =========================================================================
-    # PASS 2A: Continuous OpenVINO 320x320 ROI + Pan-Compensated Kalman + Bidirectional Ball Tracker
+    # PASS 2A: Hybrid Multi-Hypothesis Detector + Physics-First Offline DAG Solver (with Disk Cache)
     # =========================================================================
     sorted_f_keys = sorted(frame_bodies.keys())
-    ball_det = TiledBallCarrierDetector(ball_conf=0.12)
-    logger.info(
-        f"Pass 2A: Tracking ball continuously across {len(sorted_f_keys)} strided frames "
-        f"using {Path(ball_det.model_path).name} (320x320 ROI + pan-compensated Kalman + backward smoother)..."
-    )
-    ball_cache, ball_stats = ball_det.track_ball_clip_roi(
-        video_path=video_path,
+    restart_frames = [
+        int(round((w["t_sec"] - clip_start_sec) * fps))
+        for w in touches
+        if w.get("is_restart") and 0 <= int(round((w["t_sec"] - clip_start_sec) * fps)) < cut_frame
+    ]
+    throw_in_frames: Set[int] = set()
+    for w in touches:
+        if not w.get("is_throw_in"):
+            continue
+        cf = int(round((w["t_sec"] - clip_start_sec) * fps))
+        lo = max(0, cf - int(round(2.5 * fps)))
+        hi = min(cut_frame - 1, cf + int(round(1.8 * fps)))
+        for f_k in sorted_f_keys:
+            if lo <= f_k <= hi:
+                throw_in_frames.add(f_k)
+
+    if cache_data is not None and "raw_ball_candidates" in cache_data:
+        raw_ball_candidates = cache_data["raw_ball_candidates"]
+        pitch_top_profiles = cache_data.get("pitch_top_profiles", {})
+        ext_stats = cache_data.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img})
+        logger.info("Pass 2A: Reusing cached raw ball candidates (%d frames) -> running offline physics DAG solver...", len(raw_ball_candidates))
+    else:
+        ball_det = TiledBallCarrierDetector(ball_conf=0.12)
+        logger.info(
+            f"Pass 2A: Extracting ball candidates across {len(sorted_f_keys)} strided frames "
+            f"using {Path(ball_det.model_path).name} (periodic full-1280 + top-2 ROI320 + throw-in hand crops)..."
+        )
+        raw_ball_candidates, pitch_top_profiles, ext_stats = ball_det.extract_ball_candidates_clip(
+            video_path=video_path,
+            frame_order=sorted_f_keys,
+            player_data_by_frame=frame_bodies,
+            cum_pan=cum_pan,
+            stride=stride,
+            mask_top=45,
+            mask_bottom=880,
+            reacquire_miss_frames=6,
+            full_sweep_interval=8,
+            restart_frames=restart_frames,
+            throw_in_frames=throw_in_frames,
+        )
+        cache_out = out_dir / "pass12_cache.pkl"
+        with open(cache_out, "wb") as fh:
+            pickle.dump(
+                {
+                    "fps": fps,
+                    "w_img": w_img,
+                    "h_img": h_img,
+                    "stride": stride,
+                    "cut_frame": cut_frame,
+                    "raw_track_history": dict(raw_track_history),
+                    "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
+                    "cum_pan": cum_pan,
+                    "raw_ball_candidates": raw_ball_candidates,
+                    "pitch_top_profiles": pitch_top_profiles,
+                    "ext_stats": ext_stats,
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        logger.info("Saved Pass 1 + Pass 2A raw-candidate cache -> %s", cache_out)
+
+    ball_cache, ball_stats = solve_ball_trajectory(
         frame_order=sorted_f_keys,
+        raw_candidates=raw_ball_candidates,
         player_data_by_frame=frame_bodies,
         cum_pan=cum_pan,
-        stride=stride,
-        mask_top=45,
-        mask_bottom=880,
-        reacquire_miss_frames=5,
+        pitch_top_profiles=pitch_top_profiles,
+        w_img=w_img,
+        h_img=h_img,
+        restart_frames=restart_frames,
+        throw_in_frames=throw_in_frames,
     )
+    ball_stats["roi320_hits"] = ext_stats.get("roi320_hits", 0)
+    ball_stats["full_searches"] = ext_stats.get("full_searches", 0)
+    ball_stats["hand_crops"] = ext_stats.get("hand_crops", 0)
 
-    # Slice continuous ball trajectory into [-1.8s, +1.6s] WhoScored touch windows
+    # Slice continuous ball trajectory into [-1.8s, +1.6s] WhoScored touch windows (ignoring visual-only off-camera arcs)
     window_tracked_balls: List[Tuple[Dict[str, Any], List[int], Dict[int, Optional[Dict[str, Any]]]]] = []
     total_win_frames = 0
     total_win_covered = 0
@@ -1275,26 +1383,30 @@ def run_full_pipeline(
             continue
         win_frames = [f for f in sorted_f_keys if win_start <= f <= win_end]
         if win_frames:
-            win_map = {f: ball_cache.get(f) for f in win_frames}
+            win_map = {
+                f: (ball_cache.get(f) if (ball_cache.get(f) is not None and not ball_cache[f].get("predicted_only")) else None)
+                for f in win_frames
+            }
             window_tracked_balls.append((w, win_frames, win_map))
             total_win_frames += len(win_frames)
             total_win_covered += sum(1 for f in win_frames if win_map[f] is not None)
 
     ball_coverage_pct = round(100.0 * total_win_covered / max(1, total_win_frames), 1)
     total_interpolated = int(ball_stats["interpolated_frames"])
-    total_rejected_teleports = int(ball_stats["rejected_teleports"])
-    total_spike_rejects = int(ball_stats.get("spike_rejects", 0))
-    total_sock_rejects = int(ball_stats["sock_rejects"])
+    total_rejected_teleports = int(ball_stats.get("newton_rejects", ball_stats.get("rejected_teleports", 0)))
+    total_spike_rejects = int(ball_stats.get("static_tracklets_killed", ball_stats.get("spike_rejects", 0)))
+    total_sock_rejects = int(ball_stats.get("cleat_tracklets_killed", ball_stats.get("sock_rejects", 0)))
     total_ref_rejects = int(ball_stats.get("ref_rejects", 0))
     logger.info(
-        f"[Pass 2A Summary] Ball coverage (clip={ball_stats['coverage_pct']:.1f}%, windows={ball_coverage_pct:.1f}%) "
-        f"| ROI320 hits: {ball_stats.get('roi320_hits', 0)} | Full searches: {ball_stats.get('full_searches', 0)} "
-        f"| Interpolated: {total_interpolated} | Teleports: {total_rejected_teleports} | Spikes: {total_spike_rejects} "
-        f"| Cleat rejects: {total_sock_rejects} | Ref upper-body rejects: {total_ref_rejects}"
+        f"[Pass 2A Physics Summary] Coverage (clip={ball_stats['coverage_pct']:.1f}%, windows={ball_coverage_pct:.1f}%) "
+        f"| Tracklets: {ball_stats.get('tracklets_total', 0)} -> DAG selected: {ball_stats.get('dag_selected_tracklets', 0)} "
+        f"| Apron/Spare rejects: {ball_stats.get('apron_rejects', 0)}/{ball_stats.get('spare_ball_rejects', 0)} "
+        f"| Isolated cleats killed: {total_sock_rejects} | Parabolas: {ball_stats.get('parabola_links', 0)} "
+        f"| BallChange resets: {ball_stats.get('ball_change_resets', 0)} | Max step jump: {ball_stats.get('max_step_world_jump_px', 0.0):.1f}px"
     )
 
     # =========================================================================
-    # PASS 2B: Kit Lock -> Signed Radial Kick Kinematics -> Monotonic DP Alignment -> Hard Conflict Quarantine
+    # PASS 2B: Kit Lock -> Qualifier-Aware Body-Part Kick Kinematics -> Monotonic DP Alignment
     # =========================================================================
     unambiguous_votes: List[Tuple[str, str]] = []
     for w, win_frames, tracked_balls in window_tracked_balls:
@@ -1310,6 +1422,10 @@ def run_full_pipeline(
                 if b["kit_bucket"] in ("REF", "GK"):
                     continue
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
+                if w.get("is_throw_in") or w.get("is_hands"):
+                    d_foot = min(d_foot, math.hypot(b["hands"][0] - bx, b["hands"][1] - by))
+                elif w.get("is_header"):
+                    d_foot = min(d_foot, math.hypot(b["head"][0] - bx, b["head"][1] - by))
                 if d_foot <= max(35.0, 0.45 * b["height"]):
                     near_players.append(b)
             if len(near_players) == 1:
@@ -1320,11 +1436,15 @@ def run_full_pipeline(
         stid: kit_to_team.get(kb, kb) for stid, kb in stitched_kit.items()
     }
 
-    # Pre-index player feet by (tid -> {frame: (fx, fy)}) for directional radial kinematics
+    # Pre-index player contact anchors (foot, head, hands) for directional radial kinematics
     tid_feet_by_frame: Dict[int, Dict[int, Tuple[float, float]]] = defaultdict(dict)
+    tid_head_by_frame: Dict[int, Dict[int, Tuple[float, float]]] = defaultdict(dict)
+    tid_hands_by_frame: Dict[int, Dict[int, Tuple[float, float]]] = defaultdict(dict)
     for f_idx, bodies in frame_bodies.items():
         for b in bodies:
             tid_feet_by_frame[b["tid"]][f_idx] = (float(b["foot"][0]), float(b["foot"][1]))
+            tid_head_by_frame[b["tid"]][f_idx] = (float(b["head"][0]), float(b["head"][1]))
+            tid_hands_by_frame[b["tid"]][f_idx] = (float(b["hands"][0]), float(b["hands"][1]))
 
     KICK_REQUIRED_TYPES = {
         "Pass", "Clearance", "Shot", "SavedShot", "MissedShots", "Goal", "CornerAwarded", "Punch", "Cross",
@@ -1333,26 +1453,30 @@ def run_full_pipeline(
 
     def _ball_entered_from_edge(f_idx: int) -> bool:
         b_now = ball_cache.get(f_idx)
-        if b_now is None:
+        if b_now is None or b_now.get("predicted_only"):
             return True
         bx_now = float(b_now["center"][0])
         if bx_now < 0.05 * w_img or bx_now > 0.95 * w_img:
             return True
-        # Check if the ball first appeared near the left/right frame edge within 0.45s before f_idx
         lookback = int(round(0.45 * fps))
-        prior_fs = [f for f in range(max(0, f_idx - lookback), f_idx + 1, stride) if ball_cache.get(f) is not None]
+        prior_fs = [
+            f for f in range(max(0, f_idx - lookback), f_idx + 1, stride)
+            if ball_cache.get(f) is not None and not ball_cache[f].get("predicted_only")
+        ]
         if prior_fs:
             first_f = prior_fs[0]
             first_b = ball_cache.get(first_f)
             if first_b is not None:
                 fx0 = float(first_b["center"][0])
-                # Also check if there was no ball visible right before first_f
-                had_earlier = any(ball_cache.get(f) is not None for f in range(max(0, first_f - stride * 4), first_f, stride))
+                had_earlier = any(
+                    ball_cache.get(f) is not None and not ball_cache[f].get("predicted_only")
+                    for f in range(max(0, first_f - stride * 4), first_f, stride)
+                )
                 if (not had_earlier) and (fx0 < 0.08 * w_img or fx0 > 0.92 * w_img):
                     return True
         return False
 
-    # Step 1: Extract raw kinematically valid candidates per WhoScored event
+    # Step 1: Extract raw kinematically valid candidates per WhoScored event (body-part qualifier aware)
     events_in_clip: List[Dict[str, Any]] = []
     raw_candidates_by_event: List[List[Dict[str, Any]]] = []
 
@@ -1360,6 +1484,8 @@ def run_full_pipeline(
         events_in_clip.append(w)
         ev_type = str(w.get("type", ""))
         is_gk_ev = bool(w.get("is_gk"))
+        is_throw_ev = bool(w.get("is_throw_in") or w.get("is_hands"))
+        is_header_ev = bool(w.get("is_header"))
         require_kick = ev_type in KICK_REQUIRED_TYPES
         allow_zero_imp_dribble = ev_type in DRIBBLE_CARRY_TYPES
 
@@ -1369,7 +1495,7 @@ def run_full_pipeline(
 
         for f_idx in win_frames:
             ball = tracked_balls.get(f_idx)
-            if ball is None:
+            if ball is None or ball.get("predicted_only"):
                 prev_contact_tid = None
                 continue
             bx, by = float(ball["center"][0]), float(ball["center"][1])
@@ -1378,14 +1504,13 @@ def run_full_pipeline(
                 prev_contact_tid = None
                 continue
 
-            frame_matches: List[Tuple[float, Dict[str, Any]]] = []
+            frame_matches: List[Tuple[float, str, Dict[str, Any]]] = []
             for b in frame_bodies.get(f_idx, []):
                 tid = b["tid"]
                 kb = b["kit_bucket"]
                 cx = (b["bbox"][0] + b["bbox"][2]) / 2.0
 
                 if is_gk_ev:
-                    # Off-screen GK gate: require GK kit OR deep penalty-box player (never mid-pitch outfielder)
                     is_gk_kit = (kb == "GK")
                     in_pen_box = (cx < 0.14 * w_img or cx > 0.86 * w_img)
                     if not (is_gk_kit or (in_pen_box and tid_team_short.get(tid) == w["team_short"])):
@@ -1394,65 +1519,95 @@ def run_full_pipeline(
                     if tid_team_short.get(tid) != w["team_short"]:
                         continue
 
-                contact_radius = max(40.0, 0.48 * b["height"])
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
-                # Throw-ins at top touchline (y1 < 230) allow hand contact
-                if (not is_gk_ev) and b["bbox"][1] < 230 and d_foot > contact_radius:
-                    d_hand = math.hypot(cx - bx, b["bbox"][1] - by)
-                    d_foot = min(d_foot, d_hand)
-                if d_foot > contact_radius:
+                d_best = d_foot
+                body_part = "foot"
+                contact_radius = max(44.0, 0.52 * b["height"])
+
+                if is_throw_ev:
+                    d_hands = math.hypot(b["hands"][0] - bx, b["hands"][1] - by)
+                    d_head = math.hypot(b["head"][0] - bx, b["head"][1] - by)
+                    contact_radius = max(58.0, 0.60 * b["height"])
+                    if min(d_hands, d_head) <= d_best:
+                        d_best = min(d_hands, d_head)
+                        body_part = "hands"
+                elif is_header_ev:
+                    d_head = math.hypot(b["head"][0] - bx, b["head"][1] - by)
+                    contact_radius = max(48.0, 0.52 * b["height"])
+                    if d_head < d_best:
+                        d_best = d_head
+                        body_part = "head"
+                elif (not is_gk_ev) and b["bbox"][1] < 260 and d_best > contact_radius:
+                    d_hand = math.hypot(b["hands"][0] - bx, b["hands"][1] - by)
+                    if d_hand < d_best:
+                        d_best = d_hand
+                        body_part = "hands"
+
+                if d_best > contact_radius:
                     continue
-                if is_gk_ev and kb != "GK" and d_foot > 22.0:
+                if is_gk_ev and kb != "GK" and d_best > 22.0:
                     continue
 
-                frame_matches.append((d_foot, b))
+                frame_matches.append((d_best, body_part, b))
 
             if not frame_matches:
                 prev_contact_tid = None
                 continue
 
             frame_matches.sort(key=lambda item: item[0])
-            top_tid = frame_matches[0][1]["tid"]
+            top_tid = frame_matches[0][2]["tid"]
             consec_by_tid[top_tid] = (consec_by_tid[top_tid] + 1) if top_tid == prev_contact_tid else 1
             prev_contact_tid = top_tid
 
-            # Evaluate top-2 nearest same-team players at f_idx with signed radial kinematics
-            for d_foot, b in frame_matches[:2]:
+            for d_contact, body_part, b in frame_matches[:2]:
                 tid = b["tid"]
                 c_count = consec_by_tid[tid] if tid == top_tid else 1
+                anchor_map = (
+                    tid_hands_by_frame if body_part == "hands"
+                    else (tid_head_by_frame if body_part == "head" else tid_feet_by_frame)
+                )
                 kin = classify_touch_kinematics(
                     f_idx=f_idx,
                     tid=tid,
                     ball_map=ball_cache,
-                    tid_feet_by_frame=tid_feet_by_frame,
+                    tid_feet_by_frame=anchor_map,
                     cum_pan=cum_pan,
                     stride=stride,
                 )
 
-                # Strict anchor quality gates (zero impulse=0.0 locks, zero weak/flyby c=1 locks)
-                if kin["impulse"] <= 0.0 and not (allow_zero_imp_dribble and c_count >= 2):
+                # Throw-in release relaxation: ball held/launched from hands onto pitch
+                is_throw_release = (
+                    is_throw_ev
+                    and (kin["dr_after"] > 3.5 or kin.get("dr_far", 0.0) > 10.0)
+                    and kin["v_after"] >= 2.2
+                    and kin["impulse"] >= 0.5
+                )
+                effective_is_kick = bool(kin["is_kick"] or is_throw_release)
+
+                # Strict anchor quality gates (zero impulse < 0.5 locks, zero weak/flyby c=1 locks)
+                if kin["impulse"] < 0.5 and not (allow_zero_imp_dribble and c_count >= 2):
                     continue
-                if c_count == 1 and (d_foot > 16.0 or kin["v_before"] > 14.0):
+                if c_count == 1 and (not is_throw_release) and (d_contact > 16.0 or kin["v_before"] > 14.0):
                     continue
 
-                # Signed kick vs. reception gate: Pass/Clearance/Shot MUST exhibit kick/release kinematics
-                if require_kick and not kin["is_kick"]:
+                if require_kick and not effective_is_kick:
                     continue
-                if (not require_kick) and kin["is_trap"] and not kin["is_kick"]:
+                if (not require_kick) and kin["is_trap"] and not effective_is_kick:
                     continue
-                if is_gk_ev and not kin["is_kick"]:
+                if is_gk_ev and not effective_is_kick:
                     continue
 
                 ev_cands.append({
                     "touch": w,
                     "frame": f_idx,
-                    "dist": float(d_foot),
+                    "dist": float(d_contact),
+                    "body_part": body_part,
                     "tid": tid,
                     "bbox": b["bbox"],
                     "ball": ball,
                     "consec": int(c_count),
                     "impulse": float(kin["impulse"]),
-                    "is_kick": bool(kin["is_kick"]),
+                    "is_kick": effective_is_kick,
                     "is_trap": bool(kin["is_trap"]),
                     "out_vx": float(kin["out_vx"]),
                     "out_vy": float(kin["out_vy"]),
@@ -1496,7 +1651,7 @@ def run_full_pipeline(
             clip_start_sec=clip_start_sec,
             fps=fps,
             max_offset_drift_sec=0.6,
-            max_global_offset_dev_sec=0.85,
+            max_global_offset_dev_sec=1.05,
             skip_cost=68.0,
             return_cost=True,
         )
@@ -1674,90 +1829,117 @@ def run_full_pipeline(
     logger.info(f"Pass 3 complete: Gemini VLM returned {len(gemini_guesses)} player guesses across 3 clip chunks")
 
     # =========================================================================
-    # PASS 4: Render Tracked Video + Screenshots (Interface Preserved)
+    # PASS 4: Render Tracked Video + Screenshots (Segment-Safe Trail + Cyan Ballistic Arcs)
     # =========================================================================
     out_video_path = out_dir / "tracked_el_clasico.mp4"
-    writer = cv2.VideoWriter(str(out_video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w_img, h_img))
-    cap = cv2.VideoCapture(video_path)
+    if not skip_video:
+        writer = cv2.VideoWriter(str(out_video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w_img, h_img))
+        cap = cv2.VideoCapture(video_path)
 
-    shot_frames = [
-        0,
-        int(cut_frame * 0.12),
-        int(cut_frame * 0.25),
-        int(cut_frame * 0.38),
-        int(cut_frame * 0.50),
-        int(cut_frame * 0.65),
-        int(cut_frame * 0.78),
-        min(cut_frame - 1, int(cut_frame * 0.92)),
-    ]
-    shot_set = set(shot_frames)
+        shot_frames = [
+            0,
+            int(cut_frame * 0.12),
+            int(cut_frame * 0.25),
+            int(cut_frame * 0.38),
+            int(cut_frame * 0.50),
+            int(cut_frame * 0.65),
+            int(cut_frame * 0.78),
+            min(cut_frame - 1, int(cut_frame * 0.92)),
+        ]
+        shot_set = set(shot_frames)
 
-    def draw_head_badge(img: np.ndarray, bbox: List[float], text: str, color: Tuple[int, int, int], thick: int = 2):
-        x1, y1, x2, y2 = map(int, bbox)
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, thick)
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 2)
-        ly = max(24, y1 - 6)
-        cv2.rectangle(img, (x1, ly - th - 6), (x1 + tw + 8, ly + 2), color, -1)
-        cv2.putText(img, text, (x1 + 4, ly - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 0, 0), 2)
+        def draw_head_badge(img: np.ndarray, bbox: List[float], text: str, color: Tuple[int, int, int], thick: int = 2):
+            x1, y1, x2, y2 = map(int, bbox)
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, thick)
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 2)
+            ly = max(24, y1 - 6)
+            cv2.rectangle(img, (x1, ly - th - 6), (x1 + tw + 8, ly + 2), color, -1)
+            cv2.putText(img, text, (x1 + 4, ly - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 0, 0), 2)
 
-    recent_ball_pts: List[Tuple[int, int]] = []
-    for f_idx in range(cut_frame):
-        ok, frame = cap.read()
-        if not ok:
-            break
-        nearest_f = min((f_idx // stride) * stride, sorted_f_keys[-1]) if sorted_f_keys else 0
-        bodies = frame_bodies.get(nearest_f, [])
+        recent_ball_pts: List[Tuple[int, int, str]] = []
+        last_ball_seg_id: Optional[int] = None
 
-        for b in bodies:
-            tid = b["tid"]
-            tshort = tid_team_short.get(tid, "REF")
-            if tshort == "REF":
-                draw_head_badge(frame, b["bbox"], "REF", (255, 200, 0), 1)
-            elif tid in certain_tid_info and (
-                certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[0]
-                <= nearest_f
-                <= certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[1]
-            ):
-                info = certain_tid_info[tid]
-                no_str = f" #{info['shirtNo']}" if info.get("shirtNo") else ""
-                draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({info['team_short']})", (0, 230, 0), 3)
-            elif tid in gemini_guesses:
-                g = gemini_guesses[tid]
-                no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
-                draw_head_badge(frame, b["bbox"], f"GUESS: {g['player_name']}{no_str} ({tshort})", (0, 180, 255), 2)
+        for f_idx in range(cut_frame):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            nearest_f = min((f_idx // stride) * stride, sorted_f_keys[-1]) if sorted_f_keys else 0
+            bodies = frame_bodies.get(nearest_f, [])
+
+            for b in bodies:
+                tid = b["tid"]
+                tshort = tid_team_short.get(tid, "REF")
+                if tshort == "REF":
+                    draw_head_badge(frame, b["bbox"], "REF", (255, 200, 0), 1)
+                elif tid in certain_tid_info and (
+                    certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[0]
+                    <= nearest_f
+                    <= certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[1]
+                ):
+                    info = certain_tid_info[tid]
+                    no_str = f" #{info['shirtNo']}" if info.get("shirtNo") else ""
+                    draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({info['team_short']})", (0, 230, 0), 3)
+                elif tid in gemini_guesses:
+                    g = gemini_guesses[tid]
+                    no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
+                    draw_head_badge(frame, b["bbox"], f"GUESS: {g['player_name']}{no_str} ({tshort})", (0, 180, 255), 2)
+                else:
+                    draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (0, 140, 220), 1)
+
+            ball = ball_cache.get(nearest_f)
+            if ball is not None:
+                seg_id = ball.get("segment_id")
+                b_state = str(ball.get("state", "DETECTED"))
+                bx, by = map(int, ball["center"])
+                if seg_id != last_ball_seg_id:
+                    recent_ball_pts.clear()
+                    last_ball_seg_id = seg_id
+
+                if not recent_ball_pts or math.hypot(bx - recent_ball_pts[-1][0], by - recent_ball_pts[-1][1]) <= 140.0:
+                    if not recent_ball_pts or (bx, by) != (recent_ball_pts[-1][0], recent_ball_pts[-1][1]):
+                        recent_ball_pts.append((bx, by, b_state))
+                        if len(recent_ball_pts) > 10:
+                            recent_ball_pts.pop(0)
+                else:
+                    recent_ball_pts = [(bx, by, b_state)]
+
+                for k in range(1, len(recent_ball_pts)):
+                    p0 = (recent_ball_pts[k - 1][0], recent_ball_pts[k - 1][1])
+                    p1 = (recent_ball_pts[k][0], recent_ball_pts[k][1])
+                    st_k = recent_ball_pts[k][2]
+                    if st_k in ("INTERP_PARABOLA", "PREDICTED_OFFCAMERA"):
+                        if k % 2 == 1:
+                            cv2.line(frame, p0, p1, (255, 220, 0), max(1, k // 3))
+                    else:
+                        cv2.line(frame, p0, p1, (0, 220, 255), max(1, k // 3))
+
+                if b_state == "PREDICTED_OFFCAMERA":
+                    # Cyan crosshair marker for predicted ballistic flight
+                    cv2.circle(frame, (bx, by), 10, (255, 220, 0), 1)
+                    cv2.line(frame, (bx - 14, by), (bx + 14, by), (255, 220, 0), 1)
+                    cv2.line(frame, (bx, by - 14), (bx, by + 14), (255, 220, 0), 1)
+                elif b_state == "INTERP_PARABOLA":
+                    cv2.circle(frame, (bx, by), 11, (255, 220, 0), 2)
+                else:
+                    bcol = (0, 200, 255) if ball.get("interpolated") else (0, 255, 255)
+                    cv2.circle(frame, (bx, by), 11, bcol, 2)
             else:
-                draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (0, 140, 220), 1)
+                recent_ball_pts.clear()
+                last_ball_seg_id = None
 
-        ball = ball_cache.get(nearest_f)
-        if ball is not None:
-            bx, by = map(int, ball["center"])
-            if not recent_ball_pts or math.hypot(bx - recent_ball_pts[-1][0], by - recent_ball_pts[-1][1]) <= 160.0:
-                if not recent_ball_pts or (bx, by) != recent_ball_pts[-1]:
-                    recent_ball_pts.append((bx, by))
-                    if len(recent_ball_pts) > 10:
-                        recent_ball_pts.pop(0)
-            else:
-                recent_ball_pts = [(bx, by)]
-            for k in range(1, len(recent_ball_pts)):
-                cv2.line(frame, recent_ball_pts[k - 1], recent_ball_pts[k], (0, 220, 255), max(1, k // 3))
-            bcol = (0, 200, 255) if ball.get("interpolated") else (0, 255, 255)
-            cv2.circle(frame, (bx, by), 11, bcol, 2)
-        else:
-            recent_ball_pts.clear()
+            clk_s = int(clip_start_sec + f_idx / fps)
+            cv2.putText(
+                frame,
+                f"Clock ~{clk_s//60:02d}:{clk_s%60:02d} | CERTAIN={len(certain_tid_info)} | GUESSED={len(gemini_guesses)} | ST={len(stitched_history)} | Splits={conflict_splits}",
+                (28, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
+            )
+            writer.write(frame)
 
-        clk_s = int(clip_start_sec + f_idx / fps)
-        cv2.putText(
-            frame,
-            f"Clock ~{clk_s//60:02d}:{clk_s%60:02d} | CERTAIN={len(certain_tid_info)} | GUESSED={len(gemini_guesses)} | ST={len(stitched_history)} | Splits={conflict_splits}",
-            (28, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
-        )
-        writer.write(frame)
+            if f_idx in shot_set:
+                cv2.imwrite(str(out_dir / f"shot_{f_idx:04d}_{clk_s//60:02d}{clk_s%60:02d}.jpg"), frame)
 
-        if f_idx in shot_set:
-            cv2.imwrite(str(out_dir / f"shot_{f_idx:04d}_{clk_s//60:02d}{clk_s%60:02d}.jpg"), frame)
-
-    cap.release()
-    writer.release()
+        cap.release()
+        writer.release()
 
     report = {
         "elapsed_sec": round(time.time() - t_start, 1),
@@ -1770,11 +1952,19 @@ def run_full_pipeline(
         "ball_clip_coverage_pct": ball_stats.get("coverage_pct", 0.0),
         "roi320_hits": ball_stats.get("roi320_hits", 0),
         "full_searches": ball_stats.get("full_searches", 0),
+        "hand_crops": ball_stats.get("hand_crops", 0),
         "interpolated_ball_frames": total_interpolated,
         "rejected_teleports": total_rejected_teleports,
         "spike_rejects": total_spike_rejects,
         "sock_rejects": total_sock_rejects,
         "ref_rejects": total_ref_rejects,
+        "apron_rejects": int(ball_stats.get("apron_rejects", 0)),
+        "spare_ball_rejects": int(ball_stats.get("spare_ball_rejects", 0)),
+        "tracklets_total": int(ball_stats.get("tracklets_total", 0)),
+        "dag_selected_tracklets": int(ball_stats.get("dag_selected_tracklets", 0)),
+        "parabola_links": int(ball_stats.get("parabola_links", 0)),
+        "ball_change_resets": int(ball_stats.get("ball_change_resets", 0)),
+        "max_step_world_jump_px": float(ball_stats.get("max_step_world_jump_px", 0.0)),
         "kit_mapping": kit_to_team,
         "kit_mapping_confidence": round(kit_confidence, 3),
         "baseline_offset_sec": round(baseline_offset_sec, 3),
@@ -1797,11 +1987,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", required=True)
     parser.add_argument("--whoscored", required=True)
-    parser.add_argument("--out", default="output/screen_rec_171709_v3")
+    parser.add_argument("--out", default="output/screen_rec_171709_v8_physics")
     parser.add_argument("--start-sec", type=float, default=660.0)
     parser.add_argument("--stride", type=int, default=2)
     parser.add_argument("--max-seconds", type=float, default=None)
     parser.add_argument("--tracker-cfg", default=None)
+    parser.add_argument("--reuse-cache", default=None, help="Path to existing pass12_cache.pkl for <3s physics/DP re-runs")
+    parser.add_argument("--skip-video", action="store_true", help="Skip MP4 encoding for rapid tuning iterations")
     args = parser.parse_args()
     run_full_pipeline(
         args.video,
@@ -1811,4 +2003,6 @@ if __name__ == "__main__":
         args.stride,
         args.max_seconds,
         Path(args.tracker_cfg) if args.tracker_cfg else None,
+        Path(args.reuse_cache) if args.reuse_cache else None,
+        args.skip_video,
     )

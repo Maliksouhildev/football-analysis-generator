@@ -20,10 +20,16 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 from ultralytics import YOLO
+
+from vision_pipeline.ball_physics_engine import (
+    compute_pitch_top_profile,
+    pitch_top_y_at,
+    solve_ball_trajectory,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BALL_OV_MODEL = REPO_ROOT / "models" / "yolo-football-ball-detection_openvino_model"
@@ -752,6 +758,225 @@ class TiledBallCarrierDetector:
                 deduped.append(cand)
         return deduped
 
+    def extract_ball_candidates_clip(
+        self,
+        video_path: str,
+        frame_order: List[int],
+        player_data_by_frame: Dict[int, Any],
+        cum_pan: Dict[int, Tuple[float, float]],
+        stride: int = 2,
+        mask_top: int = 45,
+        mask_bottom: int = 880,
+        reacquire_miss_frames: int = 6,
+        full_sweep_interval: int = 8,
+        restart_frames: Optional[List[int]] = None,
+        throw_in_frames: Optional[Set[int]] = None,
+    ) -> Tuple[Dict[int, List[Dict[str, Any]]], Dict[int, Optional[np.ndarray]], Dict[str, Any]]:
+        """
+        Hybrid multi-hypothesis candidate extractor:
+          - Periodic full-frame 1280 sweeps every `full_sweep_interval` strided frames (+ restarts)
+            so a decoy spare ball can NEVER cause ROI tunnel-vision.
+          - Multi-hypothesis non-static 320x320 ROI (up to 2 active guides, dropping guides that stay
+            world-stationary < 1.5 px/video_frame for >= 4 consecutive updates).
+          - Targeted 224x224 native hand crops on touchline players during throw-in windows.
+          - Extracts `pitch_top_profiles` (saturated green playable grass boundary) per frame.
+        """
+        cap = cv2.VideoCapture(video_path)
+        w_img = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
+        h_img = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1040
+        raw_candidates: Dict[int, List[Dict[str, Any]]] = {}
+        pitch_top_profiles: Dict[int, Optional[np.ndarray]] = {}
+
+        roi_hits = 0
+        full_searches = 0
+        hand_crops = 0
+        # Active guides: list of dicts {xy, v, last_f, static_streak}
+        guides: List[Dict[str, Any]] = []
+        cached_pitch_poly: Optional[np.ndarray] = None
+        cached_top_profile: Optional[np.ndarray] = None
+
+        restart_set = set(restart_frames or [])
+        ti_set = set(throw_in_frames or set())
+
+        for idx, f_idx in enumerate(frame_order):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            if cached_pitch_poly is None or (idx % 8 == 0):
+                cached_pitch_poly = compute_pitch_polygon(frame, mask_top=mask_top, mask_bottom=mask_bottom)
+                cached_top_profile = compute_pitch_top_profile(frame, mask_top=mask_top, mask_bottom=mask_bottom)
+            pitch_top_profiles[f_idx] = cached_top_profile
+
+            # Drop stale guides
+            guides = [g for g in guides if (f_idx - g["last_f"]) < reacquire_miss_frames]
+            near_restart = any(abs(f_idx - rf) <= stride * 2 for rf in restart_set)
+            do_periodic_full = (idx == 0) or (idx % max(1, full_sweep_interval) == 0) or near_restart or (len(guides) == 0)
+
+            cands: List[Dict[str, Any]] = []
+
+            if do_periodic_full:
+                full_searches += 1
+                cands.extend(
+                    self.detect_ball_candidates(
+                        frame,
+                        roi_center=None,
+                        pitch_poly=cached_pitch_poly,
+                        mask_top=mask_top,
+                        mask_bottom=mask_bottom,
+                        allow_tiled_fallback=(len(guides) == 0 or near_restart),
+                    )
+                )
+
+            # Always run fast 320x320 native ROI around up to 2 non-static active guides
+            if guides:
+                roi_found = False
+                for g in guides[:2]:
+                    df = max(1, f_idx - g["last_f"])
+                    px0, py0 = cum_pan.get(g["last_f"], (0.0, 0.0))
+                    px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
+                    pred_x = g["xy"][0] + g["v"][0] * df - (px1 - px0)
+                    pred_y = g["xy"][1] + g["v"][1] * df - (py1 - py0)
+                    r_cands = self.detect_ball_candidates(
+                        frame,
+                        roi_center=(pred_x, pred_y),
+                        roi_size=320,
+                        pitch_poly=cached_pitch_poly,
+                        mask_top=mask_top,
+                        mask_bottom=mask_bottom,
+                        allow_tiled_fallback=False,
+                    )
+                    if r_cands:
+                        roi_found = True
+                        cands.extend(r_cands)
+                if roi_found:
+                    roi_hits += 1
+
+            # Fallback full search if ROI missed completely and we didn't already sweep
+            if not cands and not do_periodic_full:
+                full_searches += 1
+                cands.extend(
+                    self.detect_ball_candidates(
+                        frame,
+                        roi_center=None,
+                        pitch_poly=cached_pitch_poly,
+                        mask_top=mask_top,
+                        mask_bottom=mask_bottom,
+                        allow_tiled_fallback=True,
+                    )
+                )
+
+            # Touchline Throw-In 224x224 native hand crops (captures balls held overhead like Cancelo ST13!)
+            if f_idx in ti_set:
+                players = player_data_by_frame.get(f_idx, [])
+                for p in players:
+                    if not isinstance(p, dict) or p.get("kit_bucket") == "REF":
+                        continue
+                    x1, y1, x2, y2 = p["bbox"]
+                    pcx = (x1 + x2) / 2.0
+                    top_y = pitch_top_y_at(cached_top_profile, pcx, w_img) if cached_top_profile is not None else 260.0
+                    if y1 <= top_y + 40.0:
+                        hand_crops += 1
+                        h_cands = self.detect_ball_candidates(
+                            frame,
+                            roi_center=(pcx, max(mask_top + 20.0, y1)),
+                            roi_size=224,
+                            pitch_poly=cached_pitch_poly,
+                            mask_top=mask_top,
+                            mask_bottom=mask_bottom,
+                            allow_tiled_fallback=False,
+                        )
+                        cands.extend(h_cands)
+
+            # Deduplicate combined candidates (< 12px center distance)
+            cands.sort(key=lambda b: float(b["conf"]), reverse=True)
+            deduped: List[Dict[str, Any]] = []
+            for cand in cands:
+                if not any(math.hypot(cand["cx"] - d["cx"], cand["cy"] - d["cy"]) < 12.0 for d in deduped):
+                    deduped.append(cand)
+            raw_candidates[f_idx] = deduped
+
+            # Update up to 2 active ROI guides (ignoring above-pitch apron decoys & world-stationary objects)
+            if deduped:
+                players = player_data_by_frame.get(f_idx, [])
+                valid_for_guide: List[Dict[str, Any]] = []
+                for c in deduped:
+                    cx, cy = float(c["cx"]), float(c["cy"])
+                    top_y = pitch_top_y_at(cached_top_profile, cx, w_img) if cached_top_profile is not None else 0.0
+                    if cached_top_profile is not None and cy < (top_y - 4.0) and f_idx not in ti_set:
+                        continue
+                    in_ref = any(
+                        (p.get("kit_bucket") == "REF" or p.get("team") == "REF")
+                        and StatefulBallTracker._in_upper_body(cx, cy, p["bbox"], 0.70)
+                        for p in players if isinstance(p, dict)
+                    )
+                    if in_ref:
+                        continue
+                    valid_for_guide.append(c)
+
+                used_c: Set[int] = set()
+                new_guides: List[Dict[str, Any]] = []
+                for g in guides:
+                    df = max(1, f_idx - g["last_f"])
+                    px0, py0 = cum_pan.get(g["last_f"], (0.0, 0.0))
+                    px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
+                    exp_x = g["xy"][0] + g["v"][0] * df - (px1 - px0)
+                    exp_y = g["xy"][1] + g["v"][1] * df - (py1 - py0)
+                    best_ci = None
+                    best_d = 55.0 * float(df)
+                    for ci, c in enumerate(valid_for_guide):
+                        if ci in used_c:
+                            continue
+                        d = math.hypot(c["cx"] - exp_x, c["cy"] - exp_y)
+                        if d < best_d:
+                            best_d = d
+                            best_ci = ci
+                    if best_ci is not None:
+                        used_c.add(best_ci)
+                        c = valid_for_guide[best_ci]
+                        nx, ny = float(c["cx"]), float(c["cy"])
+                        w_dx = (nx + px1) - (g["xy"][0] + px0)
+                        w_dy = (ny + py1) - (g["xy"][1] + py0)
+                        w_spd = math.hypot(w_dx, w_dy) / float(df)
+                        static_streak = (g["static_streak"] + 1) if w_spd < 1.5 else 0
+                        # Evict world-stationary decoy guides (spare balls on cones!)
+                        if static_streak >= 4 and f_idx not in ti_set:
+                            continue
+                        nvx = w_dx / float(df)
+                        nvy = w_dy / float(df)
+                        new_guides.append({
+                            "xy": (nx, ny),
+                            "v": (0.5 * nvx + 0.5 * g["v"][0], 0.5 * nvy + 0.5 * g["v"][1]),
+                            "last_f": f_idx,
+                            "static_streak": static_streak,
+                        })
+                    else:
+                        new_guides.append(g)
+
+                # Spawn second hypothesis from highest-confidence unmatched detection on playable pitch
+                for ci, c in enumerate(valid_for_guide):
+                    if len(new_guides) >= 2:
+                        break
+                    if ci in used_c or float(c["conf"]) < 0.22:
+                        continue
+                    new_guides.append({
+                        "xy": (float(c["cx"]), float(c["cy"])),
+                        "v": (0.0, 0.0),
+                        "last_f": f_idx,
+                        "static_streak": 0,
+                    })
+                guides = new_guides[:2]
+
+        cap.release()
+        return raw_candidates, pitch_top_profiles, {
+            "roi320_hits": roi_hits,
+            "full_searches": full_searches,
+            "hand_crops": hand_crops,
+            "w_img": w_img,
+            "h_img": h_img,
+        }
+
     def track_ball_clip_roi(
         self,
         video_path: str,
@@ -761,124 +986,41 @@ class TiledBallCarrierDetector:
         stride: int = 2,
         mask_top: int = 45,
         mask_bottom: int = 880,
-        reacquire_miss_frames: int = 5,
+        reacquire_miss_frames: int = 6,
+        full_sweep_interval: int = 8,
+        restart_frames: Optional[List[int]] = None,
+        throw_in_frames: Optional[Set[int]] = None,
     ) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Dict[str, Any]]:
         """
-        End-to-end fast ROI-driven ball extraction + offline bidirectional Kalman tracking:
-        - Uses native 320x320 ROI around the live pan-compensated prediction whenever locked.
-        - Triggers full-frame/2x2 search only when uninitialized or missing >= 5 frames.
-        - Finishes with StatefulBallTracker's geometric/cleat filters, Kalman gating, backward
-          smoothing (into throw-in hands), and 1-15 frame occlusion interpolation.
+        End-to-end hybrid multi-hypothesis ball extraction + offline physics DAG trajectory solver.
         """
-        cap = cv2.VideoCapture(video_path)
-        raw_candidates: Dict[int, List[Dict[str, Any]]] = {}
-
-        roi_hits = 0
-        full_searches = 0
-        live_xy: Optional[Tuple[float, float]] = None
-        live_v: Tuple[float, float] = (0.0, 0.0)
-        last_seen_f: Optional[int] = None
-        cached_pitch_poly: Optional[np.ndarray] = None
-
-        for idx, f_idx in enumerate(frame_order):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-            ok, frame = cap.read()
-            if not ok:
-                break
-
-            # Recompute pitch polygon every 10 strided frames (handles slow broadcast pan/zoom cheaply)
-            if cached_pitch_poly is None or (idx % 10 == 0):
-                cached_pitch_poly = compute_pitch_polygon(frame, mask_top=mask_top, mask_bottom=mask_bottom)
-
-            use_roi = (
-                live_xy is not None
-                and last_seen_f is not None
-                and (f_idx - last_seen_f) < reacquire_miss_frames
-            )
-
-            cands: List[Dict[str, Any]] = []
-            if use_roi and live_xy is not None and last_seen_f is not None:
-                df = max(1, f_idx - last_seen_f)
-                px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
-                px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
-                pred_x = live_xy[0] + live_v[0] * df - (px1 - px0)
-                pred_y = live_xy[1] + live_v[1] * df - (py1 - py0)
-                cands = self.detect_ball_candidates(
-                    frame,
-                    roi_center=(pred_x, pred_y),
-                    roi_size=320,
-                    pitch_poly=cached_pitch_poly,
-                    mask_top=mask_top,
-                    mask_bottom=mask_bottom,
-                    allow_tiled_fallback=False,
-                )
-                if cands:
-                    roi_hits += 1
-
-            # Trigger full-frame / 2x2 search only when uninitialized, lost >= 5 frames, or ROI missed on last chance
-            if not cands and (not use_roi or (last_seen_f is not None and (f_idx - last_seen_f) >= reacquire_miss_frames - stride)):
-                full_searches += 1
-                cands = self.detect_ball_candidates(
-                    frame,
-                    roi_center=None,
-                    pitch_poly=cached_pitch_poly,
-                    mask_top=mask_top,
-                    mask_bottom=mask_bottom,
-                    allow_tiled_fallback=True,
-                )
-
-            raw_candidates[f_idx] = cands
-
-            # Update lightweight live ROI guide (preferring open-turf non-REF detections so ROI never latches onto boots)
-            if cands:
-                players = player_data_by_frame.get(f_idx, [])
-                best_guide = None
-                for c in cands:
-                    cx, cy = c["cx"], c["cy"]
-                    in_ref = any(
-                        (p.get("kit_bucket") == "REF" or p.get("team") == "REF")
-                        and StatefulBallTracker._in_upper_body(cx, cy, p["bbox"], 0.70)
-                        for p in players if isinstance(p, dict)
-                    )
-                    if in_ref:
-                        continue
-                    if live_xy is not None and last_seen_f is not None:
-                        df = max(1, f_idx - last_seen_f)
-                        px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
-                        px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
-                        dist = math.hypot(cx - (live_xy[0] - (px1 - px0)), cy - (live_xy[1] - (py1 - py0)))
-                        if dist <= 65.0 * df:
-                            best_guide = c
-                            break
-                    elif c["conf"] >= 0.25:
-                        best_guide = c
-                        break
-
-                if best_guide is not None:
-                    nx, ny = float(best_guide["cx"]), float(best_guide["cy"])
-                    if live_xy is not None and last_seen_f is not None and (f_idx - last_seen_f) <= 6:
-                        df = max(1, f_idx - last_seen_f)
-                        px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
-                        px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
-                        nvx = (nx - (live_xy[0] - (px1 - px0))) / df
-                        nvy = (ny - (live_xy[1] - (py1 - py0))) / df
-                        live_v = (0.5 * nvx + 0.5 * live_v[0], 0.5 * nvy + 0.5 * live_v[1])
-                    else:
-                        live_v = (0.0, 0.0)
-                    live_xy = (nx, ny)
-                    last_seen_f = f_idx
-
-        cap.release()
-
-        tracker = StatefulBallTracker(stride=stride, max_jump_per_frame=65.0, max_interp_frames=15)
-        tracked, stats = tracker.track_sequence(
+        raw_candidates, pitch_top_profiles, ext_stats = self.extract_ball_candidates_clip(
+            video_path=video_path,
+            frame_order=frame_order,
+            player_data_by_frame=player_data_by_frame,
+            cum_pan=cum_pan,
+            stride=stride,
+            mask_top=mask_top,
+            mask_bottom=mask_bottom,
+            reacquire_miss_frames=reacquire_miss_frames,
+            full_sweep_interval=full_sweep_interval,
+            restart_frames=restart_frames,
+            throw_in_frames=throw_in_frames,
+        )
+        tracked, stats = solve_ball_trajectory(
             frame_order=frame_order,
             raw_candidates=raw_candidates,
-            player_boxes_by_frame=player_data_by_frame,
+            player_data_by_frame=player_data_by_frame,
             cum_pan=cum_pan,
+            pitch_top_profiles=pitch_top_profiles,
+            w_img=int(ext_stats["w_img"]),
+            h_img=int(ext_stats["h_img"]),
+            restart_frames=restart_frames,
+            throw_in_frames=throw_in_frames,
         )
-        stats["roi320_hits"] = roi_hits
-        stats["full_searches"] = full_searches
+        stats["roi320_hits"] = ext_stats["roi320_hits"]
+        stats["full_searches"] = ext_stats["full_searches"]
+        stats["hand_crops"] = ext_stats["hand_crops"]
         return tracked, stats
 
     def detect(

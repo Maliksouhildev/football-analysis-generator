@@ -1,13 +1,22 @@
+from pathlib import Path
 import unittest
 import numpy as np
 
 from vision_pipeline.ball_carrier_detector import StatefulBallTracker
+from vision_pipeline.ball_physics_engine import (
+    BallTracklet,
+    fit_ballistic_parabola,
+    solve_ball_trajectory,
+    solve_global_ball_dag,
+    suppress_static_world_objects,
+)
 from vision_pipeline.full_clip_tracker_sync import (
     align_events_monotonic_dp,
     classify_touch_kinematics,
     compute_bounded_span,
     estimate_camera_pan,
     infer_team_kit_mapping,
+    load_whoscored_context,
     split_conflicting_tracks,
     stitch_tracklets,
 )
@@ -206,6 +215,208 @@ class TestTrackerUpgrades(unittest.TestCase):
         self.assertEqual(mapping["DARK"], "BAR")
         self.assertEqual(mapping["GK"], "GK")
         self.assertAlmostEqual(conf, 0.8)
+
+    def test_static_spare_ball_and_apron_suppression(self):
+        # Playable pitch top edge is y=270 across width=1920.
+        # 1) Spare ball on cone sits at (600, 250) above pitch -> hard rejected by apron rule.
+        # 2) Motionless pitch object sits at (900, 400) with speed < 1.5 px/video_frame across 10 frames (even with pan drift!) -> suppressed.
+        # 3) Throw-in ball held in Cancelo's hands at (1050, 240) inside throw-in upper-body crop -> PRESERVED.
+        # 4) Moving match ball at x=300..500, y=500 -> PRESERVED.
+        frames = list(range(0, 20, 2))
+        profiles = {f: np.full(32, 270.0, dtype=np.float32) for f in frames}
+        # Simulate steady camera pan +2 px/video_frame
+        cum_pan = {f: (float(f * 2.0), 0.0) for f in frames}
+        players = {
+            f: [{"tid": 13, "bbox": [1030.0, 245.0, 1070.0, 345.0], "kit_bucket": "DARK"}]
+            for f in frames
+        }
+        raw_cands = {}
+        for f in frames:
+            px = cum_pan[f][0]
+            raw_cands[f] = [
+                # Spare ball on cone above touchline
+                {"cx": 600.0 - px, "cy": 250.0, "conf": 0.85, "bbox": [594 - px, 244, 606 - px, 256]},
+                # Static pitch marker (speed = 0.25 px/video_frame < 1.5, plus pan)
+                {"cx": 900.0 + 0.25 * f - px, "cy": 400.0, "conf": 0.70, "bbox": [894 - px, 394, 906 - px, 406]},
+                # Cancelo throw-in ball above head (y=235 < 270, but inside ST13 throw-in upper-body crop!)
+                {"cx": 1050.0, "cy": 235.0, "conf": 0.55, "bbox": [1044, 229, 1056, 241]},
+                # Real moving match ball (+10 px/video_frame)
+                {"cx": 300.0 + 10.0 * f - px, "cy": 500.0, "conf": 0.65, "bbox": [294, 494, 306, 506]},
+            ]
+
+        filtered, stats = suppress_static_world_objects(
+            frame_order=frames,
+            raw_candidates=raw_cands,
+            player_data_by_frame=players,
+            cum_pan=cum_pan,
+            pitch_top_profiles=profiles,
+            w_img=1920,
+            throw_in_frames=set(frames),
+        )
+        self.assertEqual(stats["apron_rejects"], len(frames))
+        self.assertGreaterEqual(stats["spare_ball_rejects"], len(frames))
+        # Remaining detections per frame should ONLY be Cancelo's throw-in ball and the moving match ball
+        for f in frames:
+            ys = [round(c["cy"]) for c in filtered[f]]
+            self.assertIn(235, ys)
+            self.assertIn(500, ys)
+            self.assertNotIn(250, ys)
+            self.assertNotIn(400, ys)
+
+    def test_cleat_tracklet_killer_and_no_700px_teleport(self):
+        # Reproduce Image 2:
+        # Frames 0..10: real ball moves smoothly toward Pedri (ST14 at x=1200, y=300)
+        # Frames 12..20: ball occluded behind Pedri; meanwhile ST12 at (500, 600) has a white cleat 700px away!
+        # Frames 22..32: real ball exits Pedri moving right at +12 px/video_frame
+        frames = list(range(0, 34, 2))
+        cum_pan = {f: (0.0, 0.0) for f in frames}
+        profiles = {f: np.full(32, 200.0, dtype=np.float32) for f in frames}
+        players = {
+            f: [
+                {"tid": 14, "bbox": [1185.0, 220.0, 1215.0, 310.0], "kit_bucket": "DARK"},
+                {"tid": 12, "bbox": [485.0, 510.0, 515.0, 610.0], "kit_bucket": "DARK"},
+            ]
+            for f in frames
+        }
+        raw_cands = {}
+        for f in frames:
+            if f <= 10:
+                bx = 1080.0 + 12.0 * f
+                raw_cands[f] = [{"cx": bx, "cy": 300.0, "conf": 0.7, "bbox": [bx - 6, 294, bx + 6, 306]}]
+            elif f <= 20:
+                # White cleat on ST12 700px away (bottom 30% of ST12 bbox, slight jog jitter)
+                bx = 500.0 + (f - 12) * 1.2
+                raw_cands[f] = [{"cx": bx, "cy": 602.0, "conf": 0.8, "bbox": [bx - 6, 596, bx + 6, 608]}]
+            else:
+                bx = 1220.0 + 12.0 * (f - 22)
+                raw_cands[f] = [{"cx": bx, "cy": 300.0, "conf": 0.7, "bbox": [bx - 6, 294, bx + 6, 306]}]
+
+        tracked, stats = solve_ball_trajectory(
+            frame_order=frames,
+            raw_candidates=raw_cands,
+            player_data_by_frame=players,
+            cum_pan=cum_pan,
+            pitch_top_profiles=profiles,
+            w_img=1920,
+            h_img=1040,
+        )
+        self.assertGreaterEqual(stats["cleat_tracklets_killed"], 1)
+        self.assertLessEqual(stats["max_step_world_jump_px"], 140.0)
+        # Ensure ST12's white cleat at x~500 was NEVER selected!
+        for f in range(12, 22, 2):
+            if tracked[f] is not None:
+                self.assertGreater(tracked[f]["center"][0], 1000.0)
+
+    def test_ballistic_parabola_bridge_and_45f_cap(self):
+        # True 2D parabola with vx=+12 px/f, vy0=-8 px/f, g=0.40 px/f^2 over df=30 frames (<= 45)
+        g_true = 0.40
+        vx_true = 12.0
+        vy0_true = -8.0
+        df = 30
+        w_end = (400.0, 300.0)
+        w_start = (400.0 + vx_true * df, 300.0 + vy0_true * df + 0.5 * g_true * df * df)
+        v_end = (vx_true, vy0_true)
+        v_start = (vx_true, vy0_true + g_true * df)
+
+        ok, g_fit, vx_fit, vy0_fit, _ = fit_ballistic_parabola(w_end, v_end, w_start, v_start, df)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(g_fit, g_true, delta=0.05)
+        self.assertAlmostEqual(vx_fit, vx_true, delta=0.5)
+
+        # Must reject df > 45 (Amendment #4 cap)
+        ok_long, *_ = fit_ballistic_parabola(w_end, v_end, w_start, v_start, df=60)
+        self.assertFalse(ok_long)
+        # Must reject unphysical gravity g > 0.70
+        w_steep = (400.0 + vx_true * 20, 300.0 + vy0_true * 20 + 0.5 * 1.5 * 400)
+        ok_steep, *_ = fit_ballistic_parabola(w_end, v_end, w_steep, (vx_true, vy0_true + 30.0), df=20)
+        self.assertFalse(ok_steep)
+
+    def test_player_mediated_launch_angle_35deg_gate(self):
+        # Player at (500, 500) ends T1 at f=10.
+        # T2_bad at f=20 is 400px away at (900, 500) (direction right: +1, 0),
+        #   but T2_bad's velocity points UP-LEFT (-10, -10) -> angle=135 deg >= 35 deg -> MUST REJECT!
+        # T2_good at f=20 is at (700, 500) with velocity pointing RIGHT (+15, +1) -> angle < 5 deg -> MUST ACCEPT!
+        cum_pan = {f: (0.0, 0.0) for f in range(0, 40)}
+        players = {f: [{"tid": 1, "bbox": [485.0, 420.0, 515.0, 505.0], "kit_bucket": "DARK"}] for f in range(0, 40)}
+
+        t1 = BallTracklet(
+            tid=1,
+            points=[
+                {"frame": 6, "cx": 480.0, "cy": 500.0, "wx": 480.0, "wy": 500.0, "conf": 0.7, "bbox": [474, 494, 486, 506], "open_turf": True},
+                {"frame": 8, "cx": 490.0, "cy": 500.0, "wx": 490.0, "wy": 500.0, "conf": 0.7, "bbox": [484, 494, 496, 506], "open_turf": False},
+                {"frame": 10, "cx": 500.0, "cy": 500.0, "wx": 500.0, "wy": 500.0, "conf": 0.7, "bbox": [494, 494, 506, 506], "open_turf": False},
+            ],
+            f_start=6, f_end=10, w_start=(480.0, 500.0), w_end=(500.0, 500.0),
+            v_start=(5.0, 0.0), v_end=(5.0, 0.0), open_turf_ratio=0.5, mean_conf=0.7,
+        )
+        t2_bad = BallTracklet(
+            tid=2,
+            points=[
+                {"frame": 20, "cx": 900.0, "cy": 500.0, "wx": 900.0, "wy": 500.0, "conf": 0.9, "bbox": [894, 494, 906, 506], "open_turf": True},
+                {"frame": 22, "cx": 880.0, "cy": 480.0, "wx": 880.0, "wy": 480.0, "conf": 0.9, "bbox": [874, 474, 886, 486], "open_turf": True},
+                {"frame": 24, "cx": 860.0, "cy": 460.0, "wx": 860.0, "wy": 460.0, "conf": 0.9, "bbox": [854, 454, 866, 466], "open_turf": True},
+            ],
+            f_start=20, f_end=24, w_start=(900.0, 500.0), w_end=(860.0, 460.0),
+            v_start=(-10.0, -10.0), v_end=(-10.0, -10.0), open_turf_ratio=1.0, mean_conf=0.9,
+        )
+        t2_good = BallTracklet(
+            tid=3,
+            points=[
+                {"frame": 20, "cx": 700.0, "cy": 500.0, "wx": 700.0, "wy": 500.0, "conf": 0.7, "bbox": [694, 494, 706, 506], "open_turf": True},
+                {"frame": 22, "cx": 730.0, "cy": 502.0, "wx": 730.0, "wy": 502.0, "conf": 0.7, "bbox": [724, 496, 736, 508], "open_turf": True},
+                {"frame": 24, "cx": 760.0, "cy": 504.0, "wx": 760.0, "wy": 504.0, "conf": 0.7, "bbox": [754, 498, 766, 510], "open_turf": True},
+            ],
+            f_start=20, f_end=24, w_start=(700.0, 500.0), w_end=(760.0, 504.0),
+            v_start=(15.0, 1.0), v_end=(15.0, 1.0), open_turf_ratio=1.0, mean_conf=0.7,
+        )
+
+        # Only t1 -> t2_good should link via PLAYER_MEDIATED (t2_bad has no valid edge from t1!)
+        sel, edges, _ = solve_global_ball_dag([t1, t2_bad, t2_good], players, cum_pan)
+        self.assertEqual([t.tid for t in sel], [1, 3])
+        self.assertEqual(edges[0]["type"], "PLAYER_MEDIATED")
+
+    def test_dead_ball_change_reset_breaks_segment(self):
+        # Ball #1 exits play at f=10; ThrowIn restart occurs at f=30 -> Ball #2 starts at f=34.
+        # Verify DAG connects via BALL_CHANGE and reconstruct breaks segment_id cleanly (no bridge frames!).
+        frames = list(range(0, 46, 2))
+        cum_pan = {f: (0.0, 0.0) for f in frames}
+        profiles = {f: np.full(32, 200.0, dtype=np.float32) for f in frames}
+        players = {f: [{"tid": 13, "bbox": [1180.0, 210.0, 1220.0, 310.0], "kit_bucket": "DARK"}] for f in frames}
+        raw_cands = {}
+        for f in range(0, 12, 2):
+            bx = 200.0 - 15.0 * f
+            raw_cands[f] = [{"cx": max(20.0, bx), "cy": 400.0, "conf": 0.7, "bbox": [max(14.0, bx - 6), 394, max(26.0, bx + 6), 406]}]
+        for f in range(34, 46, 2):
+            by = 230.0 + 10.0 * (f - 34)
+            raw_cands[f] = [{"cx": 1200.0, "cy": by, "conf": 0.7, "bbox": [1194, by - 6, 1206, by + 6]}]
+
+        tracked, stats = solve_ball_trajectory(
+            frame_order=frames,
+            raw_candidates=raw_cands,
+            player_data_by_frame=players,
+            cum_pan=cum_pan,
+            pitch_top_profiles=profiles,
+            restart_frames=[30],
+            throw_in_frames=set(range(24, 42, 2)),
+        )
+        self.assertGreaterEqual(stats["ball_change_resets"], 1)
+        self.assertIsNotNone(tracked[0])
+        self.assertIsNotNone(tracked[36])
+        self.assertNotEqual(tracked[0]["segment_id"], tracked[36]["segment_id"])
+        # Gap between Ball #1 and Ball #2 must remain empty (zero fake teleport bridge!)
+        self.assertIsNone(tracked[20])
+
+    def test_whoscored_qualifier_parsing(self):
+        ws_path = Path("output/el_clasico_1993934/whoscored_raw_1993934.json")
+        if not ws_path.is_file():
+            self.skipTest("Sample WhoScored JSON not present")
+        ctx = load_whoscored_context(ws_path, 660.0, 744.0)
+        touches = ctx["touches"]
+        self.assertTrue(touches[0]["is_throw_in"])   # #01 11:01 João Cancelo ThrowIn
+        self.assertTrue(touches[0]["is_restart"])
+        self.assertTrue(touches[3]["is_header"])     # #04 11:07 Bernardo Silva HeadPass
+        self.assertTrue(touches[7]["is_gk"])         # #08 11:15 Andrii Lunin GK
+        self.assertTrue(touches[8]["is_header"])     # #09 11:19 Gerard Martín Head Clearance
 
 
 if __name__ == "__main__":
