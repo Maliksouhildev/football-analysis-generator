@@ -1,5 +1,7 @@
 from pathlib import Path
+from unittest import mock
 import json
+import subprocess
 import tempfile
 import unittest
 import numpy as np
@@ -21,6 +23,7 @@ from vision_pipeline.full_clip_tracker_sync import (
     classify_touch_kinematics,
     compute_bounded_span,
     estimate_camera_pan,
+    export_web_preview_mp4,
     infer_team_kit_mapping,
     load_whoscored_context,
     split_conflicting_tracks,
@@ -718,6 +721,65 @@ class TestTrackerUpgrades(unittest.TestCase):
         self.assertLess(compute_tracklet_reward(t_noise), reacq_cost_24)
         self.assertGreater(compute_tracklet_reward(t_363), reacq_cost_60)
         self.assertGreater(compute_tracklet_reward(t_285), reacq_cost_60)
+
+    def test_export_web_preview_mp4_graceful_fallback_and_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            full_mp4 = Path(td) / "tracked_el_clasico.mp4"
+            full_mp4.write_bytes(b"0" * (2 * 1024 * 1024))
+            expected_preview = Path(td) / "tracked_preview_upload.mp4"
+
+            # 1) Missing ffmpeg -> warning logged, returns None without crashing
+            with mock.patch("vision_pipeline.full_clip_tracker_sync.shutil.which", return_value=None):
+                with self.assertLogs("vision_pipeline.full_clip_tracker_sync", level="WARNING") as logs:
+                    res = export_web_preview_mp4(full_mp4)
+            self.assertIsNone(res)
+            self.assertTrue(any("ffmpeg not found" in m for m in logs.output))
+
+            # 2) Valid ffmpeg -> exact flags invoked, MB sizes logged, preview path returned
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"1" * (512 * 1024))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch("vision_pipeline.full_clip_tracker_sync.shutil.which", return_value="ffmpeg"), \
+                 mock.patch("vision_pipeline.full_clip_tracker_sync.subprocess.run", side_effect=fake_run):
+                with self.assertLogs("vision_pipeline.full_clip_tracker_sync", level="INFO") as logs:
+                    res = export_web_preview_mp4(full_mp4)
+
+            self.assertEqual(res, expected_preview)
+            self.assertEqual(
+                captured_cmds[0],
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(full_mp4),
+                    "-vf", "scale=1280:-2",
+                    "-r", "15",
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-crf", "28",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-an",
+                    str(expected_preview),
+                ],
+            )
+            self.assertTrue(
+                any("tracked_el_clasico.mp4 (2.00 MB)" in m and "tracked_preview_upload.mp4 (0.50 MB)" in m for m in logs.output)
+            )
+
+            # 3) Non-zero ffmpeg exit -> warning logged, returns None without crashing
+            expected_preview.unlink()
+            with mock.patch("vision_pipeline.full_clip_tracker_sync.shutil.which", return_value="ffmpeg"), \
+                 mock.patch(
+                     "vision_pipeline.full_clip_tracker_sync.subprocess.run",
+                     return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr="encode error"),
+                 ):
+                with self.assertLogs("vision_pipeline.full_clip_tracker_sync", level="WARNING") as logs:
+                    res_fail = export_web_preview_mp4(full_mp4)
+            self.assertIsNone(res_fail)
+            self.assertTrue(any("exit=1" in m for m in logs.output))
 
 
 if __name__ == "__main__":

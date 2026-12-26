@@ -23,6 +23,8 @@ import logging
 import math
 import os
 import pickle
+import shutil
+import subprocess
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -2496,6 +2498,7 @@ def run_full_pipeline(
     # PASS 4: Render Tracked Video + Screenshots (Segment-Safe Trail + Cyan Ballistic Arcs)
     # =========================================================================
     out_video_path = out_dir / "tracked_el_clasico.mp4"
+    preview_video_path: Optional[Path] = None
     if not skip_video:
         writer = cv2.VideoWriter(str(out_video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w_img, h_img))
         cap = cv2.VideoCapture(video_path)
@@ -2607,6 +2610,7 @@ def run_full_pipeline(
 
         cap.release()
         writer.release()
+        preview_video_path = export_web_preview_mp4(out_video_path)
 
     report = {
         "elapsed_sec": round(time.time() - t_start, 1),
@@ -2661,10 +2665,83 @@ def run_full_pipeline(
         "anchor_events": anchor_events_log,
         "anchor_records": anchor_records,
         "output_video": str(out_video_path),
+        "output_preview_video": str(preview_video_path) if preview_video_path else None,
     }
     (out_dir / "tracking_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     logger.info(f"Pipeline finished in {report['elapsed_sec']}s -> {out_video_path}")
     return report
+
+
+def export_web_preview_mp4(
+    full_video_path: Path,
+    preview_path: Optional[Path] = None,
+) -> Optional[Path]:
+    """Export a lightweight 720p/15fps H.264 web-ready preview copy via ffmpeg."""
+    full_video_path = Path(full_video_path)
+    preview_path = (
+        Path(preview_path)
+        if preview_path is not None
+        else (full_video_path.parent / "tracked_preview_upload.mp4")
+    )
+
+    if not full_video_path.exists():
+        logger.warning(f"[Pass 4] Preview export skipped: source video not found ({full_video_path})")
+        return None
+
+    full_mb = full_video_path.stat().st_size / (1024 * 1024)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        logger.warning(
+            f"[Pass 4] ffmpeg not found in PATH; skipping preview export. "
+            f"{full_video_path.name}={full_mb:.2f} MB"
+        )
+        return None
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(full_video_path),
+        "-vf",
+        "scale=1280:-2",
+        "-r",
+        "15",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-an",
+        str(preview_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except Exception as exc:
+        logger.warning(
+            f"[Pass 4] ffmpeg preview export failed ({exc}); continuing without preview. "
+            f"{full_video_path.name}={full_mb:.2f} MB"
+        )
+        return None
+
+    if proc.returncode != 0 or not preview_path.exists():
+        err_tail = (proc.stderr or "").strip().splitlines()[-3:]
+        logger.warning(
+            f"[Pass 4] ffmpeg preview export failed (exit={proc.returncode}); continuing without preview. "
+            f"{full_video_path.name}={full_mb:.2f} MB | stderr={' | '.join(err_tail)}"
+        )
+        return None
+
+    preview_mb = preview_path.stat().st_size / (1024 * 1024)
+    logger.info(
+        f"[Pass 4] Preview exported: {full_video_path.name} ({full_mb:.2f} MB) -> "
+        f"{preview_path.name} ({preview_mb:.2f} MB)"
+    )
+    return preview_path
 
 
 if __name__ == "__main__":
