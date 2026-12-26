@@ -173,21 +173,24 @@ def suppress_static_world_objects(
     cum_pan: Dict[int, Tuple[float, float]],
     pitch_top_profiles: Optional[Dict[int, Optional[np.ndarray]]] = None,
     w_img: int = 1920,
+    h_img: int = 1040,
     throw_in_frames: Optional[Set[int]] = None,
     static_speed_thresh: float = 1.5,
     min_static_hits: int = 6,
 ) -> Tuple[Dict[int, List[Dict[str, Any]]], Dict[str, int]]:
     """
-    Amendment #2 compliant static world-object & apron suppressor:
+    Amendment #2 + v10 UI-mask compliant static world-object & apron suppressor:
       1. Always rejects top 70% of REF boxes.
-      2. Hard-rejects detections above the playable green-pitch mask (`cy < pitch_top_y(cx) - 4`)
-         UNLESS inside a throw-in player's upper-body/hand crop.
+      2. Hard-rejects detections in top 12% / bottom 12% UI overlay bands OR above the playable
+         green-pitch mask (`cy < pitch_top_y(cx) + 4`) UNLESS inside a throw-in player's hand crop.
       3. Links consecutive detections with small frame-to-frame world speed and suppresses any
          persistent static chain whose median consecutive world speed is `< 1.5 px/video_frame`
          (immune to slow cumulative pan drift!) and does not launch into play from a player.
     """
     profiles = pitch_top_profiles or {}
     ti_frames = throw_in_frames or set()
+    ui_top_y = 0.12 * float(h_img)
+    ui_bot_y = 0.88 * float(h_img)
     ref_rejects = 0
     apron_rejects = 0
     spare_ball_rejects = 0
@@ -208,7 +211,14 @@ def suppress_static_world_objects(
             in_ref = False
             in_throw_hands = False
             in_player_upper = False
+            min_pdist = 1e9
             for p in players:
+                px1, py1, px2, py2 = p["bbox"]
+                pcx_d = max(px1, min(px2, cx))
+                pcy_d = max(py1, min(py2, cy))
+                pd = math.hypot(cx - pcx_d, cy - pcy_d)
+                if pd < min_pdist:
+                    min_pdist = pd
                 is_ref = (p.get("kit_bucket") == "REF") or (p.get("team") == "REF")
                 if is_ref:
                     if _in_upper_body(cx, cy, p["bbox"], top_ratio=0.70):
@@ -224,6 +234,13 @@ def suppress_static_world_objects(
                 ref_rejects += 1
                 continue
 
+            # Hard-reject top 12% / bottom 12% UI overlay zones unless on playable green pitch or throw-in hands
+            in_ui_band = (cy < ui_top_y) or (cy > ui_bot_y)
+            on_playable_pitch = (prof is not None) and (cy >= top_y + 4.0) and (cy <= 0.90 * float(h_img))
+            if in_ui_band and (not on_playable_pitch) and (not in_throw_hands):
+                apron_rejects += 1
+                continue
+
             # Hard-reject above playable green-pitch mask (including muted sideline apron up to touchline)
             # unless directly inside a touchline throw-in player's upper-body/hand crop
             if prof is not None and cy < (top_y + 4.0) and not in_throw_hands:
@@ -236,6 +253,7 @@ def suppress_static_world_objects(
             c_copy["in_throw_hands"] = in_throw_hands
             c_copy["in_upper_body"] = in_player_upper
             c_copy["open_turf"] = _is_open_turf(cx, cy, players, margin=20.0)
+            c_copy["dist_nearest_player"] = float(min_pdist) if min_pdist < 1e8 else 999.0
             c_copy["above_pitch"] = bool(prof is not None and cy < (top_y - 4.0))
             kept.append(c_copy)
 
@@ -392,7 +410,8 @@ def build_physics_tracklets(
     filtered_candidates: Dict[int, List[Dict[str, Any]]],
     player_data_by_frame: Dict[int, Any],
     cum_pan: Dict[int, Tuple[float, float]],
-    max_intra_gap: int = 6,
+    max_intra_gap: int = 8,
+    min_open_turf_single_conf: float = 0.35,
 ) -> Tuple[List[BallTracklet], Dict[str, int]]:
     """
     Stage A/B: Links filtered candidates into physics-strict ball tracklets under Newton's 1st Law
@@ -499,10 +518,12 @@ def build_physics_tracklets(
     next_id = 1
 
     for pts in raw_finished:
-        # Filter ultra-weak 1-frame blips (keep 1-frame points only if open turf & high conf or throw-in hands)
+        # Preserve valid open-turf 1-frame detections (dist_to_nearest_player > 45px, conf >= 0.35)
+        # or throw-in hand hits so sparse open-grass passes aren't wiped out before DAG solving.
         if len(pts) == 1:
             p0 = pts[0]
-            if not (p0.get("in_throw_hands") or (p0.get("open_turf") and float(p0.get("conf", 0.0)) >= 0.42)):
+            far_open = bool(p0.get("open_turf") and float(p0.get("dist_nearest_player", 999.0)) > 45.0)
+            if not (p0.get("in_throw_hands") or (far_open and float(p0.get("conf", 0.0)) >= min_open_turf_single_conf)):
                 continue
 
         speeds: List[float] = []
@@ -657,6 +678,32 @@ def fit_ballistic_parabola(
     return False, 0.0, 0.0, 0.0, 1e9
 
 
+def compute_tracklet_reward(
+    t: BallTracklet,
+    throw_in_frames: Optional[Set[int]] = None,
+) -> float:
+    """Computes the offline DAG node reward for a physics ball tracklet."""
+    ti_frames = throw_in_frames or set()
+    n_pts = len(t.points)
+    r = 14.0 * n_pts
+    r += 16.0 * t.open_turf_ratio * min(n_pts, 12)
+    r += 8.0 * t.mean_conf * min(n_pts, 10)
+    if t.median_speed >= 2.5:
+        r += 12.0
+    # Throw-in bonus when held in hands inside a throw-in window
+    if t.in_throw_hands_ratio >= 0.35 and any(p["frame"] in ti_frames for p in t.points):
+        r += 35.0
+    # Amendment #3: negative DAG node prior on connected foot_locked tracklets
+    if t.foot_locked:
+        r -= 48.0
+    return float(r)
+
+
+def compute_reacquire_cost(df: int) -> float:
+    """Segment-breaking re-acquisition edge cost (`BALL_CHANGE` on df >= 8): always exceeds 1-frame noise reward (<= 38)."""
+    return 58.0 + 0.15 * float(min(max(0, df), 60))
+
+
 def solve_global_ball_dag(
     tracklets: List[BallTracklet],
     player_data_by_frame: Dict[int, Any],
@@ -801,14 +848,22 @@ def solve_global_ball_dag(
                             {"subtype": "launch", "player_tid": p_tid},
                         )
 
-        # 4. BALL_CHANGE / Off-Camera Break (Dead-ball reset OR >45f aerial punt break per Amendment #4)
-        # NEVER allow a dead-ball reset to land directly on a foot_locked cleat tracklet!
+        # 4. BALL_CHANGE / Segment-Breaking Re-acquisition (Zero cross-pitch teleport lines!)
+        # NEVER allow a dead-ball reset / re-acquisition to land on a foot_locked cleat or 1-frame noise blip!
         if not b.foot_locked:
             has_restart = any((a.f_end - 45) <= rf <= (b.f_start + 45) for rf in r_frames)
             is_long_break = df > 45
             boundary_exit = _near_boundary(a) and df >= 12
-            if has_restart or boundary_exit or b.in_throw_hands_ratio >= 0.35 or is_long_break:
-                reset_cost = 42.0 if (has_restart or b.in_throw_hands_ratio >= 0.35) else 62.0
+            is_reacquire_midgap = (
+                df >= 8
+                and (len(b.points) >= 3 or (len(b.points) >= 2 and b.open_turf_ratio >= 0.50 and b.mean_conf >= 0.45 and b.median_speed >= 2.5))
+                and (b.open_turf_ratio >= 0.25 or len(b.points) >= 3)
+            )
+            if has_restart or boundary_exit or b.in_throw_hands_ratio >= 0.35 or is_long_break or is_reacquire_midgap:
+                if has_restart or b.in_throw_hands_ratio >= 0.35:
+                    reset_cost = 42.0
+                else:
+                    reset_cost = compute_reacquire_cost(df)
                 consider("BALL_CHANGE", reset_cost)
 
         return best_edge
@@ -844,21 +899,7 @@ def solve_global_ball_dag(
 
     # Global Offline Viterbi / Longest-Path DP over surviving tracklets
     m = len(surviving)
-    rewards = np.zeros(m, dtype=np.float64)
-    for k, t in enumerate(surviving):
-        n_pts = len(t.points)
-        r = 14.0 * n_pts
-        r += 16.0 * t.open_turf_ratio * min(n_pts, 12)
-        r += 8.0 * t.mean_conf * min(n_pts, 10)
-        if t.median_speed >= 2.5:
-            r += 12.0
-        # Throw-in bonus when held in hands inside a throw-in window
-        if t.in_throw_hands_ratio >= 0.35 and any(p["frame"] in ti_frames for p in t.points):
-            r += 35.0
-        # Amendment #3: negative DAG node prior on connected foot_locked tracklets
-        if t.foot_locked:
-            r -= 48.0
-        rewards[k] = r
+    rewards = np.array([compute_tracklet_reward(t, ti_frames) for t in surviving], dtype=np.float64)
 
     dp = rewards.copy()
     parent: List[Optional[int]] = [None] * m
@@ -1261,6 +1302,7 @@ def solve_ball_trajectory(
         cum_pan=cum_pan,
         pitch_top_profiles=pitch_top_profiles,
         w_img=w_img,
+        h_img=h_img,
         throw_in_frames=throw_in_frames,
     )
 
@@ -1295,9 +1337,14 @@ def solve_ball_trajectory(
     )
 
     covered = sum(1 for f in frame_order if tracked[f] is not None and not tracked[f].get("predicted_only"))
+    raw_covered = sum(1 for f in frame_order if raw_candidates.get(f))
+    cov_pct = round(100.0 * covered / max(1, len(frame_order)), 1)
+    raw_cov_pct = round(100.0 * raw_covered / max(1, len(frame_order)), 1)
     stats: Dict[str, Any] = {
         "total_frames": len(frame_order),
-        "coverage_pct": round(100.0 * covered / max(1, len(frame_order)), 1),
+        "coverage_pct": cov_pct,
+        "ball_detected_frame_pct": cov_pct,
+        "raw_ball_detected_frame_pct": raw_cov_pct,
         "tracklets_total": len(tracklets),
         "dag_selected_tracklets": len(selected),
         # Compatibility keys expected by existing logs/reports

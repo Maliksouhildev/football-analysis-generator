@@ -38,7 +38,12 @@ from ultralytics import YOLO
 from vision_pipeline.ball_carrier_detector import StatefulBallTracker, TiledBallCarrierDetector
 from vision_pipeline.ball_detector_wasb import WASBBallDetector, load_external_ball_json
 from vision_pipeline.ball_physics_engine import compute_pitch_top_profile, solve_ball_trajectory
-from vision_pipeline.player_tracker_boxmot import BoxMOTPlayerTracker, apply_gsi_interpolation
+from vision_pipeline.player_tracker_boxmot import (
+    BoxMOTPlayerTracker,
+    apply_gsi_interpolation,
+    stitch_tracklets_osnet,
+    suppress_duplicate_player_boxes,
+)
 from vision_pipeline.team_kit_classifier import (
     assign_gk_team_roles,
     extract_isolated_torso_obs,
@@ -1287,6 +1292,46 @@ Using visible jersey numbers, hair/skin/build cues, and pitch position relative 
     return {}
 
 
+def check_same_team_cluster_ambiguity(
+    bx: float,
+    by: float,
+    same_team_bodies: List[Dict[str, Any]],
+    body_part: str = "foot",
+    d2_thresh_px: float = 45.0,
+    margin_thresh_px: float = 18.0,
+) -> Tuple[bool, float, float]:
+    """
+    Hard Same-Team Crowded-Cluster Ambiguity Gate (fixes `Mbappé -> Jude Bellingham #5`):
+      - Computes effective distance `min(contact_part_dist, bbox_edge_dist + 10.0)` from ball
+        `(bx, by)` to every active track belonging to the event's `whoscored_team`.
+      - Returns `(is_ambiguous, d1, d2)` where `is_ambiguous = (d2 <= d2_thresh_px and (d2 - d1) < margin_thresh_px)`.
+    """
+    dists: List[float] = []
+    for p in same_team_bodies:
+        x1, y1, x2, y2 = p["bbox"]
+        bh = max(1.0, y2 - y1)
+        cx_b = 0.5 * (x1 + x2)
+        if body_part == "hands":
+            pt = p.get("hands", [cx_b, y1])
+        elif body_part == "head":
+            pt = p.get("head", [cx_b, y1 + 0.12 * bh])
+        else:
+            pt = p.get("foot", [cx_b, y2])
+        d_part = math.hypot(float(pt[0]) - bx, float(pt[1]) - by)
+        cl_x = max(x1, min(x2, bx))
+        cl_y = max(y1, min(y2, by))
+        d_edge = math.hypot(bx - cl_x, by - cl_y)
+        dists.append(min(d_part, d_edge + 10.0))
+
+    if len(dists) < 2:
+        d1_only = dists[0] if dists else 1e9
+        return False, float(d1_only), 1e9
+    dists.sort()
+    d1, d2 = float(dists[0]), float(dists[1])
+    is_ambiguous = (d2 <= float(d2_thresh_px)) and ((d2 - d1) < float(margin_thresh_px))
+    return bool(is_ambiguous), d1, d2
+
+
 def _merge_hybrid_ball_candidates(
     wasb_cands: Dict[int, List[Dict[str, Any]]],
     yolo_cands: Dict[int, List[Dict[str, Any]]],
@@ -1359,6 +1404,8 @@ def run_full_pipeline(
         total_frames = min(total_frames, int(max_seconds * fps))
     w_img = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h_img = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    mask_top = int(round(0.12 * h_img))
+    mask_bottom = int(round(0.88 * h_img))
     clip_end_sec = clip_start_sec + total_frames / fps
 
     ctx = load_whoscored_context(ws_json_path, clip_start_sec, clip_end_sec)
@@ -1402,17 +1449,19 @@ def run_full_pipeline(
         boxmot_inst: Optional[BoxMOTPlayerTracker] = None
         if player_tracker in ("boxmot", "boxmot_botsort", "boxmot_deepocsort"):
             bm_method = "deepocsort" if player_tracker == "boxmot_deepocsort" else "botsort"
-            boxmot_inst = BoxMOTPlayerTracker(stride=stride, method=bm_method, det_thresh=0.15, fps=fps)
+            boxmot_inst = BoxMOTPlayerTracker(
+                stride=stride, method=bm_method, cmc_method="sparseOptFlow", det_thresh=0.15, fps=fps
+            )
             player_tracker_used = f"boxmot_{bm_method}_{boxmot_inst.encoder.backend_name}"
             logger.info(
-                f"Pass 1: Running BoxMOT {bm_method.upper()} + OSNet ({Path(player_model_path).name}, "
-                f"iou=0.72, stride={stride}, max_age={boxmot_inst.max_age}) + pitch-mask + isolated-frame kit sampling..."
+                f"Pass 1: Running BoxMOT {bm_method.upper()} (patched SOF CMC) + OSNet ({Path(player_model_path).name}, "
+                f"iou=0.60, dup_suppress, stride={stride}, max_age={boxmot_inst.max_age}, ui_mask=12%/12%)..."
             )
         else:
             player_tracker_used = "botsort_legacy"
             logger.info(
                 f"Pass 1: Running legacy BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, "
-                f"stride={stride}, conf=0.15, iou=0.72)..."
+                f"stride={stride}, conf=0.15, iou=0.60)..."
             )
 
         raw_track_history = defaultdict(list)
@@ -1433,14 +1482,17 @@ def run_full_pipeline(
                 continue
 
             work = frame.copy()
-            work[:45, :] = 0
-            work[880:, :] = 0
+            # Dynamic 12% top/bottom UI overlay masking (scorebug, DAZN, Media Player controls)
+            work[:mask_top, :] = 0
+            work[mask_bottom:, :] = 0
 
             if cached_p1_top_profile is None or (p1_prof_cnt % 8 == 0):
-                cached_p1_top_profile = compute_pitch_top_profile(frame, mask_top=45, mask_bottom=880)
+                cached_p1_top_profile = compute_pitch_top_profile(frame, mask_top=mask_top, mask_bottom=mask_bottom)
             p1_prof_cnt += 1
 
-            small_gray = cv2.resize(cv2.cvtColor(work[160:860, :], cv2.COLOR_BGR2GRAY), (w_img // 4, 700 // 4))
+            pan_y0 = max(mask_top, int(round(0.15 * h_img)))
+            pan_y1 = min(mask_bottom, int(round(0.85 * h_img)))
+            small_gray = cv2.resize(cv2.cvtColor(work[pan_y0:pan_y1, :], cv2.COLOR_BGR2GRAY), (w_img // 4, max(16, (pan_y1 - pan_y0) // 4)))
             if prev_small_gray is not None:
                 dx, dy = estimate_camera_pan(prev_small_gray, small_gray)
                 pan_x += dx
@@ -1456,10 +1508,17 @@ def run_full_pipeline(
             emb_by_tid: Dict[int, np.ndarray] = {}
 
             def _is_on_pitch_person(x1_p: float, y1_p: float, x2_p: float, y2_p: float) -> bool:
-                if y2_p < 165.0 or y1_p > 870.0:
+                cx_p = 0.5 * (x1_p + x2_p)
+                cy_p = 0.5 * (y1_p + y2_p)
+                # Drop centers in top/bottom 12% UI bands unless explicitly inside green turf_mask
+                if cy_p < float(mask_top) or cy_p > float(mask_bottom):
+                    ix_p = min(w_img - 1, max(0, int(round(cx_p))))
+                    iy_p = min(h_img - 1, max(0, int(round(cy_p))))
+                    if int(turf_mask[iy_p, ix_p]) == 0:
+                        return False
+                if y2_p < float(mask_top) + 30.0 or y1_p > float(mask_bottom) - 10.0:
                     return False
                 if cached_p1_top_profile is not None:
-                    cx_p = 0.5 * (x1_p + x2_p)
                     idx_p = int(round(max(0.0, min(1.0, cx_p / max(1.0, float(w_img)))) * (len(cached_p1_top_profile) - 1)))
                     top_y_p = float(cached_p1_top_profile[idx_p])
                     if y2_p < top_y_p - 12.0:
@@ -1471,7 +1530,7 @@ def run_full_pipeline(
                     work,
                     classes=[0],
                     conf=0.15,
-                    iou=0.72,
+                    iou=0.60,
                     imgsz=960,
                     verbose=False,
                 )[0]
@@ -1481,7 +1540,7 @@ def run_full_pipeline(
                     confs = res.boxes.conf.cpu().numpy()
                     for box, conf in zip(boxes_xyxy, confs):
                         x1, y1, x2, y2 = map(float, box)
-                        if y2 < 65 or y1 > 870:
+                        if y2 < 65 or y1 > 890:
                             continue
                         area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
                         max_area_ratio = max(max_area_ratio, area_ratio)
@@ -1489,6 +1548,7 @@ def run_full_pipeline(
                             continue
                         dets_list.append([x1, y1, x2, y2, float(conf), 0.0])
                 dets_arr = np.asarray(dets_list, dtype=np.float32) if dets_list else np.empty((0, 6), dtype=np.float32)
+                dets_arr = suppress_duplicate_player_boxes(dets_arr)
                 tracked_bodies, emb_by_tid = boxmot_inst.update(dets_arr, frame)
             else:
                 res = body_model.track(
@@ -1497,7 +1557,7 @@ def run_full_pipeline(
                     tracker=str(botsort_cfg_path),
                     classes=[0],
                     conf=0.15,
-                    iou=0.72,
+                    iou=0.60,
                     imgsz=960,
                     verbose=False,
                 )[0]
@@ -1509,14 +1569,18 @@ def run_full_pipeline(
                         if tid == -1:
                             continue
                         x1, y1, x2, y2 = map(float, box)
-                        if y2 < 65 or y1 > 870:
+                        if y2 < 65 or y1 > 890:
                             continue
                         area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
                         max_area_ratio = max(max_area_ratio, area_ratio)
+                        if not _is_on_pitch_person(x1, y1, x2, y2):
+                            continue
                         tracked_bodies.append({"tid": int(tid), "bbox": [x1, y1, x2, y2], "conf": float(conf)})
 
             # Isolated-frame center-torso kit & Lab/HSV histogram extraction (max_peer_iou < 0.10)
-            iso_obs = extract_isolated_torso_obs(frame, turf_mask, tracked_bodies, iou_thresh=0.10)
+            iso_obs = extract_isolated_torso_obs(
+                frame, turf_mask, tracked_bodies, iou_thresh=0.10, pitch_top_profile=cached_p1_top_profile
+            )
             for tb in tracked_bodies:
                 tid = int(tb["tid"])
                 bbox = tb["bbox"]
@@ -1565,28 +1629,47 @@ def run_full_pipeline(
         clean_embs = raw_track_embs
         cross_team_flip_splits = 0
 
-    # Post-Pass-1 Step C: Velocity + Torso + OSNet ReID Gated Hungarian Stitching (Hard Cross-Team Veto)
+    # Post-Pass-1 Step C: Offline Pan-Compensated OSNet ReID Stitcher (when OSNet embeddings available)
+    #                     or tightened velocity+torso stitcher (legacy BoT-SORT fallback).
     stitched_embs: Dict[int, Dict[int, np.ndarray]] = {}
-    stitch_max_gap_f = max(1, int(round((1.5 if clean_embs else 1.0) * fps)))
-    stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
-        clean_history,
-        cum_pan,
-        fps=fps,
-        max_gap_frames=stitch_max_gap_f,
-        max_sprint_px_per_sec=240.0,
-        track_hists=clean_hists,
-        min_torso_cosine=0.75,
-        track_embs=clean_embs if clean_embs else None,
-        min_osnet_cosine=0.60,
-        out_merged_embs=stitched_embs,
-    )
+    osnet_stitch_stats: Dict[str, int] = {"absorbed_dups": 0, "osnet_merges": 0, "rejected_ambiguous": 0, "rejected_osnet": 0}
+    if clean_embs:
+        imm_roles_pre = {
+            tid: Counter(item[2] for item in h).most_common(1)[0][0]
+            for tid, h in clean_history.items() if h
+        }
+        stitched_history, stitched_kit, stitched_embs, stitch_boundaries, osnet_stitch_stats = stitch_tracklets_osnet(
+            track_history=clean_history,
+            track_roles=imm_roles_pre,
+            cum_pan=cum_pan,
+            track_embs=clean_embs,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            stride=stride,
+            max_gap_frames=60,
+            min_osnet_cos=0.78,
+            unambiguity_radius_px=45.0,
+            max_iterations=4,
+        )
+    else:
+        stitch_max_gap_f = max(1, int(round(1.0 * fps)))
+        stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
+            clean_history,
+            cum_pan,
+            fps=fps,
+            max_gap_frames=stitch_max_gap_f,
+            max_sprint_px_per_sec=240.0,
+            track_hists=clean_hists,
+            min_torso_cosine=0.75,
+            track_embs=None,
+            out_merged_embs=stitched_embs,
+        )
     # Re-run GSI once more on stitched tracks so <=12f stitch seams also have zero flicker gaps
     stitched_history, post_stitch_gsi = apply_gsi_interpolation(
         stitched_history,
         stride=stride,
         max_gap_frames=12,
         tau=6.0,
-        min_track_hits=4,
+        min_track_hits=10 if clean_embs else 4,
     )
     # Re-stamp single immutable kit on any newly interpolated stitched boxes
     for stid in list(stitched_history.keys()):
@@ -1602,11 +1685,13 @@ def run_full_pipeline(
         if stitched_history else 0.0
     )
     logger.info(
-        f"[Pass 1 Summary ({player_tracker_used})] Raw tracks: {len(raw_track_history)} -> GSI: {len(gsi_history)} "
-        f"(flicker gaps {gsi_stats['flicker_gaps_before']}->{post_stitch_gsi['flicker_gaps_after']}, "
+        f"[Pass 1 Summary ({player_tracker_used})] Raw: {len(raw_track_history)} -> GSI: {len(gsi_history)} "
+        f"(gaps {gsi_stats['flicker_gaps_before']}->{post_stitch_gsi['flicker_gaps_after']}, "
         f"interp={gsi_stats['gsi_interpolated_boxes'] + post_stitch_gsi['gsi_interpolated_boxes']}) "
-        f"-> FlipSplits: {cross_team_flip_splits} -> Stitched ST<id>: {len(stitched_history)} "
-        f"| Avg dur: {avg_track_duration_sec:.2f}s | TeamFlashes: {per_track_team_flashes} (cut @ f={cut_frame})"
+        f"-> FlipSplits: {cross_team_flip_splits} -> OSNetMerges: {osnet_stitch_stats['osnet_merges']} "
+        f"(dupAbsorb={osnet_stitch_stats['absorbed_dups']}, ambRej={osnet_stitch_stats['rejected_ambiguous']}) "
+        f"-> Stitched ST<id>: {len(stitched_history)} | Avg dur: {avg_track_duration_sec:.2f}s "
+        f"| TeamFlashes: {per_track_team_flashes} (cut @ f={cut_frame})"
     )
 
     frame_bodies: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -1691,7 +1776,7 @@ def run_full_pipeline(
             )
         logger.info("Saved combined v9 Pass 1 + Pass 2A cache -> %s", cache_out)
     elif ball_json is not None and Path(ball_json).is_file():
-        logger.info("Pass 2A: Loading precomputed external ball detections from %s ...", ball_json)
+        logger.info("Pass 2A: Loading precomputed external 3-frame ball detections from %s (bypassing YOLO)...", ball_json)
         raw_ball_candidates = load_external_ball_json(Path(ball_json))
         if cache_data is not None and "pitch_top_profiles" in cache_data:
             pitch_top_profiles = cache_data["pitch_top_profiles"]
@@ -1708,12 +1793,36 @@ def run_full_pipeline(
                     break
                 if fp in target_set_p:
                     if cached_prof is None or (cnt_p % 8 == 0):
-                        cached_prof = compute_pitch_top_profile(fr_p, mask_top=45, mask_bottom=880)
+                        cached_prof = compute_pitch_top_profile(fr_p, mask_top=mask_top, mask_bottom=mask_bottom)
                     pitch_top_profiles[fp] = cached_prof
                     cnt_p += 1
             cap_p.release()
-        ext_stats = {"roi320_hits": 0, "full_searches": len(raw_ball_candidates), "hand_crops": 0, "w_img": w_img, "h_img": h_img, "backend": "external_json"}
-        ball_backend_used = "external_json"
+        ext_stats = {"roi320_hits": 0, "full_searches": len(raw_ball_candidates), "hand_crops": 0, "w_img": w_img, "h_img": h_img, "backend": "external_wasb_json"}
+        ball_backend_used = "external_wasb_json"
+        cache_out = out_dir / "pass12_cache.pkl"
+        with open(cache_out, "wb") as fh:
+            pickle.dump(
+                {
+                    "fps": fps,
+                    "w_img": w_img,
+                    "h_img": h_img,
+                    "stride": stride,
+                    "cut_frame": cut_frame,
+                    "player_tracker": player_tracker_used,
+                    "ball_backend": ball_backend_used,
+                    "raw_track_history": dict(raw_track_history),
+                    "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
+                    "raw_track_embs": {k: dict(v) for k, v in raw_track_embs.items()},
+                    "isolated_obs_by_tid": {k: dict(v) for k, v in isolated_obs_by_tid.items()},
+                    "cum_pan": cum_pan,
+                    "raw_ball_candidates": raw_ball_candidates,
+                    "pitch_top_profiles": pitch_top_profiles,
+                    "ext_stats": ext_stats,
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        logger.info("Saved --ball-json Pass 1 + Pass 2A cache -> %s", cache_out)
     elif cache_data is not None and "raw_ball_candidates" in cache_data:
         raw_ball_candidates = cache_data["raw_ball_candidates"]
         pitch_top_profiles = cache_data.get("pitch_top_profiles", {})
@@ -1945,9 +2054,24 @@ def run_full_pipeline(
                     return True
         return False
 
-    # Step 1: Extract raw kinematically valid candidates per WhoScored event (body-part qualifier aware)
+    # Step 1: Extract raw kinematically valid candidates per WhoScored event (body-part qualifier aware
+    #         + hard same-team crowded-cluster ambiguity gate fixing Mbappé -> Jude Bellingham #5!)
     events_in_clip: List[Dict[str, Any]] = []
     raw_candidates_by_event: List[List[Dict[str, Any]]] = []
+    event_cluster_rejects: List[int] = []
+    event_unambig_total: List[int] = []
+
+    def _ball_after_long_blackout(f_idx: int, blackout_sec: float = 1.0) -> bool:
+        b_now = ball_cache.get(f_idx)
+        if b_now is None:
+            return False
+        cur_seg = b_now.get("segment_id")
+        lb = int(round(blackout_sec * fps))
+        prior_same_seg = sum(
+            1 for f_p in range(max(0, f_idx - lb), f_idx, stride)
+            if ball_cache.get(f_p) is not None and not ball_cache[f_p].get("predicted_only") and ball_cache[f_p].get("segment_id") == cur_seg
+        )
+        return prior_same_seg <= 1
 
     for w, win_frames, tracked_balls in window_tracked_balls:
         events_in_clip.append(w)
@@ -1961,6 +2085,8 @@ def run_full_pipeline(
         consec_by_tid: Dict[int, int] = defaultdict(int)
         prev_contact_tid: Optional[int] = None
         ev_cands: List[Dict[str, Any]] = []
+        cluster_rej_f = 0
+        near_same_team_f = 0
 
         for f_idx in win_frames:
             ball = tracked_balls.get(f_idx)
@@ -1972,6 +2098,11 @@ def run_full_pipeline(
             if is_gk_ev and _ball_entered_from_edge(f_idx):
                 prev_contact_tid = None
                 continue
+
+            same_team_bodies_f = [
+                b for b in frame_bodies.get(f_idx, [])
+                if (b["kit_bucket"] == "GK" if is_gk_ev else tid_team_short.get(b["tid"]) == w["team_short"])
+            ]
 
             frame_matches: List[Tuple[float, str, Dict[str, Any]]] = []
             for b in frame_bodies.get(f_idx, []):
@@ -2023,8 +2154,32 @@ def run_full_pipeline(
                 prev_contact_tid = None
                 continue
 
+            near_same_team_f += 1
             frame_matches.sort(key=lambda item: item[0])
-            top_tid = frame_matches[0][2]["tid"]
+            top_d, top_part, top_b = frame_matches[0]
+            top_tid = top_b["tid"]
+
+            # Hard Same-Team Crowded-Cluster Ambiguity Gate (d2 <= 45px AND d2 - d1 < 18px -> ABSTAIN)
+            if not is_gk_ev and not is_throw_ev:
+                is_ambig, _, _ = check_same_team_cluster_ambiguity(
+                    bx, by, same_team_bodies_f, body_part=top_part, d2_thresh_px=45.0, margin_thresh_px=18.0
+                )
+                # Also guard post-blackout low-conf (<0.25) foot blips inside multi-player clusters (f=554!)
+                n_all_near60 = sum(
+                    1 for p in frame_bodies.get(f_idx, [])
+                    if p.get("kit_bucket") != "REF"
+                    and math.hypot(bx - max(p["bbox"][0], min(p["bbox"][2], bx)), by - max(p["bbox"][1], min(p["bbox"][3], by))) <= 60.0
+                )
+                post_blackout_low_conf = (
+                    float(ball.get("conf", 0.5)) < 0.25
+                    and n_all_near60 >= 2
+                    and _ball_after_long_blackout(f_idx, blackout_sec=1.0)
+                )
+                if is_ambig or post_blackout_low_conf:
+                    cluster_rej_f += 1
+                    prev_contact_tid = None
+                    continue
+
             consec_by_tid[top_tid] = (consec_by_tid[top_tid] + 1) if top_tid == prev_contact_tid else 1
             prev_contact_tid = top_tid
 
@@ -2084,6 +2239,8 @@ def run_full_pipeline(
                 })
 
         raw_candidates_by_event.append(ev_cands)
+        event_cluster_rejects.append(cluster_rej_f)
+        event_unambig_total.append(near_same_team_f - cluster_rej_f)
 
     # Step 2 & 3: Jointly select optimal screen attack direction (+1 vs -1) via Global Monotonic DP cost
     # (100% dynamic for any match/half: picks the attack orientation yielding the globally consistent kick sequence)
@@ -2120,7 +2277,7 @@ def run_full_pipeline(
             clip_start_sec=clip_start_sec,
             fps=fps,
             max_offset_drift_sec=0.6,
-            max_global_offset_dev_sec=1.05,
+            max_global_offset_dev_sec=0.80,
             skip_cost=68.0,
             return_cost=True,
         )
@@ -2151,22 +2308,29 @@ def run_full_pipeline(
     anchor_events_log: List[str] = []
     anchor_records: List[Dict[str, Any]] = []
     abstained_count = 0
+    ambiguous_cluster_abstentions = 0
 
     for ev_idx, (w, chosen) in enumerate(zip(events_in_clip, aligned_choices), 1):
         if chosen is None:
             abstained_count += 1
+            cl_rej = event_cluster_rejects[ev_idx - 1]
+            c_left = len(raw_candidates_by_event[ev_idx - 1])
+            st_label = "AMBIGUOUS_CLUSTER" if (cl_rej > 0 and c_left == 0) else "ABSTAIN"
+            if st_label == "AMBIGUOUS_CLUSTER":
+                ambiguous_cluster_abstentions += 1
             anchor_records.append({
                 "event_index": ev_idx,
-                "status": "ABSTAIN",
+                "status": st_label,
                 "clock": w["clock"],
                 "t_ws": w["t_sec"],
                 "player": w["player"],
                 "team_short": w["team_short"],
                 "is_gk": bool(w.get("is_gk")),
                 "type": w.get("type", ""),
+                "cluster_reject_frames": int(cl_rej),
             })
             anchor_events_log.append(
-                f"{w['clock']} (ABSTAIN) -> NONE: {w['player']} ({w['team_short']}, type={w.get('type','')}, gk={w.get('is_gk', False)})"
+                f"{w['clock']} ({st_label}) -> NONE: {w['player']} ({w['team_short']}, type={w.get('type','')}, gk={w.get('is_gk', False)}, cluster_rej={cl_rej})"
             )
             continue
 
@@ -2236,9 +2400,9 @@ def run_full_pipeline(
                 frame_bodies_tid_lookup[(rec["frame"], rec["player"])] = tid_k
 
     for rec in anchor_records:
-        if rec["status"] == "ABSTAIN":
+        if rec["status"] in ("ABSTAIN", "AMBIGUOUS_CLUSTER"):
             final_anchor_lines.append(
-                f"{rec['clock']} (ABSTAIN) -> NONE: {rec['player']} ({rec['team_short']}, type={rec['type']})"
+                f"{rec['clock']} ({rec['status']}) -> NONE: {rec['player']} ({rec['team_short']}, type={rec['type']})"
             )
             continue
         final_tid = frame_bodies_tid_lookup.get((rec["frame"], rec["player"]))
@@ -2452,11 +2616,12 @@ def run_full_pipeline(
         "ball_backend": ball_backend_used,
         "raw_fragments": len(raw_track_history),
         "stitched_tracks": len(stitched_history),
+        "osnet_stitch_stats": osnet_stitch_stats,
         "gsi_stats": {
             "flicker_gaps_before": int(gsi_stats["flicker_gaps_before"]),
             "flicker_gaps_after": int(post_stitch_gsi["flicker_gaps_after"]),
             "gsi_interpolated_boxes": int(gsi_stats["gsi_interpolated_boxes"] + post_stitch_gsi["gsi_interpolated_boxes"]),
-            "pruned_short_tracks": int(gsi_stats["pruned_short_tracks"]),
+            "pruned_short_tracks": int(gsi_stats["pruned_short_tracks"] + post_stitch_gsi["pruned_short_tracks"]),
         },
         "cross_team_flip_splits": int(cross_team_flip_splits),
         "per_track_team_flashes": int(per_track_team_flashes),
@@ -2465,6 +2630,9 @@ def run_full_pipeline(
         "avg_track_duration_sec": round(avg_track_duration_sec, 2),
         "ball_coverage_pct": ball_coverage_pct,
         "ball_clip_coverage_pct": ball_stats.get("coverage_pct", 0.0),
+        "ball_detected_frame_pct": float(ball_stats.get("ball_detected_frame_pct", ball_stats.get("coverage_pct", 0.0))),
+        "raw_ball_detected_frame_pct": float(ball_stats.get("raw_ball_detected_frame_pct", 0.0)),
+        "ambiguous_cluster_abstentions": int(ambiguous_cluster_abstentions),
         "wasb_triplets": int(ext_stats.get("wasb_triplets", 0)),
         "roi320_hits": ball_stats.get("roi320_hits", 0),
         "full_searches": ball_stats.get("full_searches", 0),

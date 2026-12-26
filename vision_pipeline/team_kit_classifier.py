@@ -41,6 +41,7 @@ def classify_torso_center_crop(
     frame: np.ndarray,
     turf_mask: np.ndarray,
     bbox: List[float],
+    pitch_top_profile: Optional[np.ndarray] = None,
 ) -> Tuple[str, Optional[np.ndarray], Tuple[float, float, float]]:
     """
     Samples strictly the center torso crop (`x: 25%..75%, y: 20%..55%` of bbox), masking out
@@ -118,9 +119,15 @@ def classify_torso_center_crop(
     ):
         return "GK", norm_hist, med_lab
 
-    # Linesman standing on outer apron above pitch grass
+    # Linesman / assistant referee standing along top touchline apron (hugging pitch_top_profile)
     fy = min(h_img - 1, int(y2))
     fx = min(w_img - 1, max(0, int((x1 + x2) / 2.0)))
+    if pitch_top_profile is not None and len(pitch_top_profile) > 0:
+        idx_p = int(round(max(0.0, min(1.0, fx / max(1.0, float(w_img)))) * (len(pitch_top_profile) - 1)))
+        top_y_p = float(pitch_top_profile[idx_p])
+        # Sideline official's feet hug [-18, +16]px of the top playable grass line
+        if (top_y_p - 18.0) <= y2 <= (top_y_p + 16.0) and y1 < (top_y_p - 12.0):
+            return "REF", norm_hist, med_lab
     turf_above = int(np.sum(turf_mask[max(0, int(y1)):fy, max(0, fx - 10):min(w_img, fx + 10)] > 0))
     if y1 < 175 and turf_above < 60:
         return "REF", norm_hist, med_lab
@@ -133,6 +140,7 @@ def extract_isolated_torso_obs(
     turf_mask: np.ndarray,
     tracked_bodies: List[Dict[str, Any]],
     iou_thresh: float = 0.10,
+    pitch_top_profile: Optional[np.ndarray] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """
     Extracts torso kit bucket, histogram, Lab color, and isolation flag (`max_peer_iou < 0.10`)
@@ -151,7 +159,7 @@ def extract_isolated_torso_obs(
             if iou > max_iou:
                 max_iou = iou
         is_iso = max_iou < iou_thresh
-        kb, hist, lab = classify_torso_center_crop(frame, turf_mask, bi)
+        kb, hist, lab = classify_torso_center_crop(frame, turf_mask, bi, pitch_top_profile=pitch_top_profile)
         out[tid] = {
             "kit": kb,
             "hist": hist,

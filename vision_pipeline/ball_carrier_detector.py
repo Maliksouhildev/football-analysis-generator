@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from vision_pipeline.ball_detector_wasb import load_external_ball_json
 from vision_pipeline.ball_physics_engine import (
     compute_pitch_top_profile,
     pitch_top_y_at,

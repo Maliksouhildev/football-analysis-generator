@@ -74,7 +74,8 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
 
     extracted = 0
     locked_records = [r for r in records if r.get("status") == "LOCKED"]
-    abstained_records = [r for r in records if r.get("status") == "ABSTAIN"]
+    abstained_records = [r for r in records if r.get("status") in ("ABSTAIN", "AMBIGUOUS_CLUSTER")]
+    ambig_cluster_records = [r for r in records if r.get("status") == "AMBIGUOUS_CLUSTER"]
     quarantined_records = [r for r in records if r.get("status") == "QUARANTINED"]
 
     for r in records:
@@ -140,7 +141,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     for old_s in spot_dir.glob("spot_*.jpg"):
         old_s.unlink()
     total_v_frames = int(vid.get(cv2.CAP_PROP_FRAME_COUNT))
-    for sf in (356, 360, 364, 368, 374, 384, 1900, 1960, 2020, 2080):
+    for sf in (306, 336, 360, 374, 554, 580, 906, 936, 1230, 1960, 2050, 2100, 2140, 2210):
         if sf < total_v_frames:
             vid.set(cv2.CAP_PROP_POS_FRAMES, sf)
             ok_s, fr_s = vid.read()
@@ -180,6 +181,9 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     cross_team_mismatches = int(report.get("cross_team_certain_mismatches", 0))
     per_track_flashes = int(report.get("per_track_team_flashes", 0))
     gk_tracks = report.get("gk_tracks", [])
+    ball_det_pct = float(report.get("ball_detected_frame_pct", report.get("ball_clip_coverage_pct", 0.0)))
+    raw_ball_det_pct = float(report.get("raw_ball_detected_frame_pct", 0.0))
+    ambig_cluster_cnt = int(report.get("ambiguous_cluster_abstentions", len(ambig_cluster_records)))
     summary = {
         "audit_dir": str(audit_dir),
         "extracted_screenshots": extracted,
@@ -188,9 +192,11 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
         "total_events": len(records),
         "locked_events": len(locked_records),
         "abstained_events": len(abstained_records),
+        "ambiguous_cluster_abstentions": ambig_cluster_cnt,
         "quarantined_events": len(quarantined_records),
         "raw_fragments": int(report.get("raw_fragments", 0)),
         "stitched_tracks": stitched_tracks_cnt,
+        "osnet_stitch_stats": report.get("osnet_stitch_stats", {}),
         "avg_track_duration_sec": float(report.get("avg_track_duration_sec", 0.0)),
         "gsi_flicker_gaps_before": gsi_gaps_before,
         "gsi_flicker_gaps_after": gsi_gaps_after,
@@ -198,6 +204,8 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
         "cross_team_certain_mismatches": cross_team_mismatches,
         "per_track_team_flashes": per_track_flashes,
         "gk_tracks": gk_tracks,
+        "ball_detected_frame_pct": ball_det_pct,
+        "raw_ball_detected_frame_pct": raw_ball_det_pct,
         "conflicting_track_ids": conflicting_tids,
         "zero_impulse_locks": len(zero_impulse_locks),
         "weak_c1_gt25px_locks": len(weak_c1_locks),
@@ -207,6 +215,8 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
         ],
         "ball_physics": {
             "max_step_world_jump_px": max_step_jump,
+            "ball_detected_frame_pct": ball_det_pct,
+            "raw_ball_detected_frame_pct": raw_ball_det_pct,
             "apron_rejects": int(report.get("apron_rejects", 0)),
             "spare_ball_rejects": int(report.get("spare_ball_rejects", 0)),
             "cleat_tracklets_killed": int(report.get("sock_rejects", 0)),
@@ -221,7 +231,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             "span": round(off_span, 3),
         },
         "pass_criteria": {
-            "track_fragmentation_le_200": stitched_tracks_cnt <= 200,
+            "track_fragmentation_le_100": stitched_tracks_cnt <= 100,
             "zero_gsi_flicker_gaps": gsi_gaps_after == 0,
             "zero_cross_team_certain_mismatches": cross_team_mismatches == 0,
             "zero_per_track_team_flashes": per_track_flashes == 0,
@@ -234,19 +244,19 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     }
     (audit_dir / "audit_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    print("\n=== EXIT CRITERIA SUMMARY (v9) ===")
+    print("\n=== EXIT CRITERIA SUMMARY (v10) ===")
     print(f"Backends              : player={summary['player_tracker_backend']} | ball={summary['ball_backend']}")
     print(f"Screenshots extracted : {extracted} -> {audit_dir}")
-    print(f"Events                : {len(locked_records)} locked, {len(abstained_records)} abstained, {len(quarantined_records)} quarantined (total {len(records)})")
-    print(f"V9-1. Track Frag/GSI  : raw={summary['raw_fragments']} -> ST={stitched_tracks_cnt} ({'PASS' if stitched_tracks_cnt <= 200 else 'FAIL'}) | avg_dur={summary['avg_track_duration_sec']:.2f}s | flicker_gaps={gsi_gaps_before}->{gsi_gaps_after} ({'PASS' if gsi_gaps_after == 0 else 'FAIL'})")
-    print(f"V9-2. Cross-Team Swap : mismatches={cross_team_mismatches} ({'PASS' if cross_team_mismatches == 0 else 'FAIL'}) | flip_splits={summary['cross_team_flip_splits']}")
-    print(f"V9-3. Team Flash / GK : per_track_flashes={per_track_flashes} ({'PASS' if per_track_flashes == 0 else 'FAIL'}) | gk_tracks={gk_tracks}")
+    print(f"Events                : {len(locked_records)} locked, {len(abstained_records)} abstained (ambig_cluster={ambig_cluster_cnt}), {len(quarantined_records)} quarantined (total {len(records)})")
+    print(f"V10-1. Track Frag/GSI : raw={summary['raw_fragments']} -> ST={stitched_tracks_cnt} ({'PASS' if stitched_tracks_cnt <= 100 else 'FAIL'}) | osnet={summary['osnet_stitch_stats']} | avg_dur={summary['avg_track_duration_sec']:.2f}s | flicker_gaps={gsi_gaps_before}->{gsi_gaps_after} ({'PASS' if gsi_gaps_after == 0 else 'FAIL'})")
+    print(f"V10-2. Cross-Team Swap: mismatches={cross_team_mismatches} ({'PASS' if cross_team_mismatches == 0 else 'FAIL'}) | flip_splits={summary['cross_team_flip_splits']}")
+    print(f"V10-3. Team Flash / GK: per_track_flashes={per_track_flashes} ({'PASS' if per_track_flashes == 0 else 'FAIL'}) | gk_tracks={gk_tracks}")
     print(f"1. Conflicting ST<id> : {len(conflicting_tids)} ({'PASS' if not conflicting_tids else 'FAIL: ' + str(conflicting_tids)})")
     print(f"2a. Impulse == 0.0    : {len(zero_impulse_locks)} ({'PASS' if not zero_impulse_locks else 'FAIL'})")
     print(f"2b. c==1 & dist>25px  : {len(weak_c1_locks)} ({'PASS' if not weak_c1_locks else 'FAIL'})")
     print(f"3. GK events          : {summary['gk_events']}")
     print(f"4. Clock offset dt    : mean={off_mean:+.2f}s, std={off_std:.2f}s ({'PASS' if off_std <= 0.35 else 'FAIL'}), range=[{off_min:+.2f}s, {off_max:+.2f}s] (span={off_span:.2f}s)")
-    print(f"5. Ball physics       : max_step_jump={max_step_jump:.1f}px ({'PASS' if max_step_jump <= 140.0 else 'FAIL'}) | apron={summary['ball_physics']['apron_rejects']} spare={summary['ball_physics']['spare_ball_rejects']} cleats_killed={summary['ball_physics']['cleat_tracklets_killed']} parabolas={summary['ball_physics']['parabola_links']} resets={summary['ball_physics']['ball_change_resets']}")
+    print(f"5. Ball physics       : detected={ball_det_pct:.1f}% (raw={raw_ball_det_pct:.1f}%) | max_step_jump={max_step_jump:.1f}px ({'PASS' if max_step_jump <= 140.0 else 'FAIL'}) | apron={summary['ball_physics']['apron_rejects']} spare={summary['ball_physics']['spare_ball_rejects']} cleats_killed={summary['ball_physics']['cleat_tracklets_killed']} parabolas={summary['ball_physics']['parabola_links']} resets={summary['ball_physics']['ball_change_resets']}")
     return summary
 
 

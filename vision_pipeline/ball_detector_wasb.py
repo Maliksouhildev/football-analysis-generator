@@ -487,14 +487,22 @@ def decode_wasb_heatmap_peaks(
 
 
 def load_external_ball_json(json_path: Path) -> Dict[int, List[Dict[str, Any]]]:
-    """Loads precomputed ball candidates from `--ball-json` (`{frame_int: [{cx, cy, conf, bbox?}]}`)."""
+    """
+    Loads precomputed 3-frame WASB-SBDT / external ball candidates from `--ball-json`.
+    Supports both the v10 canonical schema:
+      `{"video_fps": 30.0, "frames": {"0": [{"x": 912.4, "y": 410.2, "conf": 0.91}], ...}}`
+    and legacy flat dicts:
+      `{"0": [{"cx": 912.4, "cy": 410.2, "conf": 0.91}], ...}`
+    """
     raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    frames_dict = raw["frames"] if (isinstance(raw, dict) and "frames" in raw and isinstance(raw["frames"], dict)) else raw
     out: Dict[int, List[Dict[str, Any]]] = {}
-    for k, items in raw.items():
+    for k, items in frames_dict.items():
         f_idx = int(k)
         cands = []
         for it in items or []:
-            cx, cy = float(it["cx"]), float(it["cy"])
+            cx = float(it["cx"] if "cx" in it else it["x"])
+            cy = float(it["cy"] if "cy" in it else it["y"])
             conf = float(it.get("conf", 0.5))
             bbox = list(it["bbox"]) if "bbox" in it else [cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0]
             cands.append({
@@ -504,7 +512,7 @@ def load_external_ball_json(json_path: Path) -> Dict[int, List[Dict[str, Any]]]:
                 "bw": float(bbox[2] - bbox[0]),
                 "bh": float(bbox[3] - bbox[1]),
                 "bbox": bbox,
-                "source": str(it.get("source", "external_json")),
+                "source": str(it.get("source", "wasb_json")),
             })
         out[f_idx] = cands
     return out

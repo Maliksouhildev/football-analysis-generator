@@ -8,6 +8,8 @@ from vision_pipeline.ball_carrier_detector import StatefulBallTracker
 from vision_pipeline.ball_detector_wasb import decode_wasb_heatmap_peaks, load_external_ball_json
 from vision_pipeline.ball_physics_engine import (
     BallTracklet,
+    compute_reacquire_cost,
+    compute_tracklet_reward,
     fit_ballistic_parabola,
     solve_ball_trajectory,
     solve_global_ball_dag,
@@ -15,6 +17,7 @@ from vision_pipeline.ball_physics_engine import (
 )
 from vision_pipeline.full_clip_tracker_sync import (
     align_events_monotonic_dp,
+    check_same_team_cluster_ambiguity,
     classify_touch_kinematics,
     compute_bounded_span,
     estimate_camera_pan,
@@ -24,7 +27,11 @@ from vision_pipeline.full_clip_tracker_sync import (
     stitch_tracklets,
     validate_raw_video_input,
 )
-from vision_pipeline.player_tracker_boxmot import apply_gsi_interpolation
+from vision_pipeline.player_tracker_boxmot import (
+    apply_gsi_interpolation,
+    stitch_tracklets_osnet,
+    suppress_duplicate_player_boxes,
+)
 from vision_pipeline.team_kit_classifier import (
     assign_gk_team_roles,
     split_cross_team_flips_and_assign_roles,
@@ -589,6 +596,128 @@ class TestTrackerUpgrades(unittest.TestCase):
             good = Path(td) / "raw_match.mp4"
             good.write_bytes(b"fake")
             validate_raw_video_input(str(good), allow_rendered=False)
+
+    def test_duplicate_box_suppressor(self):
+        # Box 0 (conf=0.90) and Box 1 (conf=0.55) stack on the same player: IoU > 0.55, center_dist < 15px -> drop Box 1!
+        # Box 2 (conf=0.80) is a distinct overlapping duel player shifted +26px right -> MUST keep!
+        dets = np.array([
+            [100.0, 200.0, 140.0, 300.0, 0.90, 0.0],
+            [104.0, 202.0, 142.0, 302.0, 0.55, 0.0],  # duplicate stacked box
+            [126.0, 200.0, 166.0, 300.0, 0.80, 0.0],  # distinct overlapping duel player
+        ], dtype=np.float32)
+        kept = suppress_duplicate_player_boxes(dets, iou_thresh=0.55, center_dist_px=15.0)
+        self.assertEqual(len(kept), 2)
+        confs = sorted(round(float(r[4]), 2) for r in kept)
+        self.assertEqual(confs, [0.80, 0.90])
+
+    def test_offline_osnet_stitcher_pan_and_team_veto(self):
+        # Track 1 (REA, f=0..10) pans fast right (+12 px/frame world? no: camera pans +15 px/frame!).
+        # Track 2 (REA, f=30..40, gap=20f <= 36f) continues smoothly in WORLD coords with OSNet cos=1.0 -> MUST MERGE!
+        # Track 3 (BAR, f=30..40) sits right next to Track 2 with OSNet cos=1.0 -> cross-team veto MUST REJECT!
+        # Track 4 (REA, f=100..110) -> Track 5 (REA, f=130..140) with peer Track 6 (REA) active 30px away during gap -> UNAMBIGUITY VETO MUST REJECT!
+        cum_pan = {f: (float(f * 15.0), 0.0) for f in range(0, 160)}
+        e_same = np.zeros(512, dtype=np.float32)
+        e_same[0] = 1.0
+        e_other = np.zeros(512, dtype=np.float32)
+        e_other[1] = 1.0
+
+        def mk_world_box(wx, wy, px, py):
+            sx, sy = wx - px, wy - py
+            return [sx - 18.0, sy - 45.0, sx + 18.0, sy + 45.0]
+
+        hist = {
+            1: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "LIGHT") for f in range(0, 12, 2)],
+            2: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "LIGHT") for f in range(30, 42, 2)],
+            3: [(f, mk_world_box(500.0 + f * 3.0, 400.0, *cum_pan[f]), "DARK") for f in range(30, 42, 2)],
+            # Ambiguous crowded duel pair
+            4: [(f, mk_world_box(900.0, 500.0, *cum_pan[f]), "LIGHT") for f in range(100, 112, 2)],
+            5: [(f, mk_world_box(900.0, 500.0, *cum_pan[f]), "LIGHT") for f in range(130, 142, 2)],
+            6: [(f, mk_world_box(930.0, 500.0, *cum_pan[f]), "LIGHT") for f in range(108, 134, 2)],
+        }
+        roles = {1: "REA", 2: "REA", 3: "BAR", 4: "REA", 5: "REA", 6: "REA"}
+        embs = {
+            1: {f: e_same for f in range(0, 12, 2)},
+            2: {f: e_same for f in range(30, 42, 2)},
+            3: {f: e_same for f in range(30, 42, 2)},
+            4: {f: e_same for f in range(100, 112, 2)},
+            5: {f: e_same for f in range(130, 142, 2)},
+            6: {f: e_other for f in range(108, 134, 2)},
+        }
+        iso = {tid: {f: {"is_isolated": True} for f, _, _ in h} for tid, h in hist.items()}
+
+        out_hist, out_roles, _, _, stats = stitch_tracklets_osnet(
+            hist, roles, cum_pan, track_embs=embs, isolated_obs_by_tid=iso,
+            stride=2, max_gap_frames=36, min_osnet_cos=0.78, unambiguity_radius_px=70.0,
+        )
+        self.assertIn(1, out_hist)
+        self.assertNotIn(2, out_hist)       # 1 + 2 merged cleanly!
+        self.assertEqual(out_hist[1][-1][0], 40)
+        self.assertIn(3, out_hist)          # BAR kept strictly separate!
+        self.assertIn(4, out_hist)          # 4 & 5 NOT merged due to peer 6 inside 70px!
+        self.assertIn(5, out_hist)
+        self.assertEqual(stats["osnet_merges"], 1)
+        self.assertGreaterEqual(stats["rejected_ambiguous"], 1)
+
+    def test_same_team_ambiguity_gate(self):
+        # Two teammates bunched around ball at (500, 400): d1=12px, d2=24px -> d2<=45 & (d2-d1)=12<18 -> AMBIGUOUS!
+        crowded = [
+            {"tid": 1, "bbox": [485.0, 310.0, 515.0, 390.0], "foot": [500.0, 390.0]},
+            {"tid": 2, "bbox": [508.0, 310.0, 538.0, 390.0], "foot": [523.0, 390.0]},
+        ]
+        is_ambig, d1, d2 = check_same_team_cluster_ambiguity(500.0, 400.0, crowded, body_part="foot")
+        self.assertTrue(is_ambig)
+        self.assertLessEqual(d2, 45.0)
+        self.assertLess(d2 - d1, 18.0)
+
+        # Unambiguous isolated touch: teammate is 120px away -> NOT ambiguous!
+        clear = [
+            {"tid": 1, "bbox": [485.0, 310.0, 515.0, 390.0], "foot": [500.0, 390.0]},
+            {"tid": 2, "bbox": [610.0, 310.0, 640.0, 390.0], "foot": [625.0, 390.0]},
+        ]
+        is_ambig_clear, _, d2_clear = check_same_team_cluster_ambiguity(500.0, 400.0, clear, body_part="foot")
+        self.assertFalse(is_ambig_clear)
+        self.assertGreater(d2_clear, 45.0)
+
+    def test_wasb_ball_json_loader_and_dag_reacquire_reward_vs_cost(self):
+        # 1) Canonical v10 wasb_ball.json schema (`{"video_fps": 30.0, "frames": {"0": [{"x": ..., "y": ..., "conf": ...}]}}`)
+        frames = list(range(0, 82, 2))
+        payload_frames = {}
+        # Segment A: f=0..10 moving right
+        for f in range(0, 12, 2):
+            payload_frames[str(f)] = [{"x": 300.0 + f * 8.0, "y": 420.0, "conf": 0.85}]
+        # Gap f=12..34 (24f <= 45f) with a 1-frame noise blip at f=22 (must NOT attract bounce!)
+        payload_frames["22"] = [{"x": 1500.0, "y": 700.0, "conf": 0.40}]
+        # Segment B: T363-like real mid-gap tracklet f=36..70 (18 frames @ 0.91 conf)
+        for f in range(36, 72, 2):
+            payload_frames[str(f)] = [{"x": 800.0 + (f - 36) * 5.0, "y": 550.0, "conf": 0.91}]
+
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "wasb_ball.json"
+            jp.write_text(json.dumps({"video_fps": 30.0, "frames": payload_frames}), encoding="utf-8")
+            loaded = load_external_ball_json(jp)
+            self.assertIn(0, loaded)
+            self.assertAlmostEqual(loaded[0][0]["cx"], 300.0)
+            self.assertAlmostEqual(loaded[0][0]["cy"], 420.0)
+
+            cum_pan = {f: (0.0, 0.0) for f in frames}
+            profiles = {f: np.full(32, 200.0, dtype=np.float32) for f in frames}
+            tracked, stats = solve_ball_trajectory(frames, loaded, {}, cum_pan, profiles, w_img=1920, h_img=1040)
+            self.assertGreater(stats["ball_detected_frame_pct"], 55.0)
+            # Segment B (f=36..70) MUST be recovered, 1-frame blip (f=22) MUST NOT be selected, and segment_id MUST break!
+            self.assertIsNotNone(tracked[40])
+            self.assertIsNone(tracked[22])
+            self.assertNotEqual(tracked[6]["segment_id"], tracked[40]["segment_id"])
+
+        # 2) Explicit DAG reward vs re-acquisition cost invariant check:
+        #    T363 (18f @ 0.91 conf) & T285 (23f @ 0.77 conf) >> reacquire_cost, while 1-frame blip << reacquire_cost!
+        reacq_cost_24 = compute_reacquire_cost(24)
+        reacq_cost_60 = compute_reacquire_cost(60)
+        t_noise = BallTracklet(tid=1, points=[{"frame": 22}], f_start=22, f_end=22, open_turf_ratio=1.0, mean_conf=1.0)
+        t_363 = BallTracklet(tid=2, points=[{"frame": f} for f in range(36, 72, 2)], f_start=36, f_end=70, open_turf_ratio=0.5, mean_conf=0.91, median_speed=4.4)
+        t_285 = BallTracklet(tid=3, points=[{"frame": f} for f in range(0, 46, 2)], f_start=0, f_end=44, open_turf_ratio=0.5, mean_conf=0.77, median_speed=1.5)
+        self.assertLess(compute_tracklet_reward(t_noise), reacq_cost_24)
+        self.assertGreater(compute_tracklet_reward(t_363), reacq_cost_60)
+        self.assertGreater(compute_tracklet_reward(t_285), reacq_cost_60)
 
 
 if __name__ == "__main__":

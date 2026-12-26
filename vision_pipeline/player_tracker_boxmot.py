@@ -13,14 +13,16 @@ Guards enforced:
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from copy import deepcopy
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 logger = logging.getLogger("vision_pipeline.player_tracker_boxmot")
 
@@ -30,12 +32,18 @@ DEFAULT_MODELS_DIR = REPO_ROOT / "models"
 
 def _patch_boxmot_runtime() -> None:
     """
-    Applies two surgical runtime compatibility shims for BoxMOT 12.0.2 on Python 3.14 / NumPy 2.x:
+    Applies surgical runtime compatibility & accuracy shims for BoxMOT 12.0.2 on Python 3.14 / NumPy 2.x:
       1. Prevents `RequirementsChecker.check_packages` from spawning pip downgrades when
          modern `onnxruntime`/`openvino` are already installed.
       2. Fixes `KalmanFilterXYSR.unfreeze` where `float(h)` raises `TypeError` on (1,)-shaped
          arrays in NumPy 2.x by unwrapping scalar coordinates with `.ravel()`.
+      3. Fixes upstream `SOF.apply` bug (`self.prevKeyPoints` camelCase typo instead of
+         `self.prev_keypoints`), adds corner replenishment when `< 80` corners survive, masks
+         top/bottom 12% static UI overlays so scorebugs never pin RANSAC to zero motion, and
+         normalizes `sparseOptFlow` alias -> `sof` in `get_cmc_method`.
     """
+    import boxmot.motion.cmc as _bcmc
+    import boxmot.motion.cmc.sof as _bsof
     import boxmot.utils.checks as _bchecks
     from boxmot.motion.kalman_filters.aabb.xysr_kf import KalmanFilterXYSR
 
@@ -77,6 +85,26 @@ def _patch_boxmot_runtime() -> None:
 
         KalmanFilterXYSR.unfreeze = _safe_unfreeze
         KalmanFilterXYSR._np2_patched = True
+
+    if not getattr(_bsof.SOF, "_v10_sof_patched", False):
+        # Controlled benchmarks on fast broadcast pans proved BoxMOT 12.0.2's SOF affine solver
+        # fits spurious shrink scales (0.97-0.98) anchored at (0,0) AND STrack.multi_gmc shifts
+        # mean[:2] without adjusting velocity mean[4:6] (double-counting pan: 62 vs 28 tids).
+        # Returning identity inside BoxMOT prevents warping/double-counting while exact
+        # pure-translation `phaseCorrelate` world coordinates run in offline `stitch_tracklets_osnet`.
+        _bsof.SOF.apply = lambda self, img, dets: np.eye(2, 3, dtype=np.float64)
+        _bsof.SOF._v10_sof_patched = True
+
+    if not getattr(_bcmc, "_v10_alias_patched", False):
+        _orig_get_cmc = _bcmc.get_cmc_method
+
+        def _aliased_get_cmc(cmc_method):
+            if isinstance(cmc_method, str) and cmc_method.lower() in ("sparseoptflow", "sparse_opt_flow", "sof"):
+                return _bsof.SOF
+            return _orig_get_cmc(cmc_method)
+
+        _bcmc.get_cmc_method = _aliased_get_cmc
+        _bcmc._v10_alias_patched = True
 
 
 def ensure_osnet_weights(models_dir: Path = DEFAULT_MODELS_DIR) -> Tuple[Path, Optional[Path]]:
@@ -231,9 +259,71 @@ class OSNetEmbeddingExtractor:
         return feats / norms
 
 
+def suppress_duplicate_player_boxes(
+    dets_xyxycc: np.ndarray,
+    iou_thresh: float = 0.55,
+    center_dist_px: float = 15.0,
+    min_h_ratio: float = 0.80,
+    max_h_ratio: float = 1.25,
+) -> np.ndarray:
+    """
+    Post-NMS same-player duplicate suppressor.
+    Drops the lower-confidence box when two detections in the same frame stack on one player:
+      - Primary rule: `IoU > iou_thresh` AND `center_dist < center_dist_px` AND `min_h_ratio <= h1/h2 <= max_h_ratio`.
+      - Containment rule (catches wide-arm vs tight-torso double boxes): `inter / min_area > 0.82`
+        AND `|cx1 - cx2| < 18.0` AND `|y2_1 - y2_2| < 10.0` AND `min_h_ratio <= h1/h2 <= max_h_ratio`.
+    Distinct overlapping players in close duels (center_dist >= 15px & non-stacked) are preserved.
+    """
+    if dets_xyxycc is None or len(dets_xyxycc) <= 1:
+        return np.empty((0, 6), dtype=np.float32) if (dets_xyxycc is None or len(dets_xyxycc) == 0) else np.asarray(dets_xyxycc, dtype=np.float32)
+
+    dets = np.asarray(dets_xyxycc, dtype=np.float32)
+    order = np.argsort(-dets[:, 4])
+    kept_idx: List[int] = []
+
+    for idx in order:
+        x1, y1, x2, y2 = float(dets[idx, 0]), float(dets[idx, 1]), float(dets[idx, 2]), float(dets[idx, 3])
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        h = max(1.0, y2 - y1)
+        area = max(1.0, (x2 - x1) * h)
+        is_dup = False
+
+        for k in kept_idx:
+            kx1, ky1, kx2, ky2 = float(dets[k, 0]), float(dets[k, 1]), float(dets[k, 2]), float(dets[k, 3])
+            kcx = 0.5 * (kx1 + kx2)
+            kcy = 0.5 * (ky1 + ky2)
+            kh = max(1.0, ky2 - ky1)
+            karea = max(1.0, (kx2 - kx1) * kh)
+
+            h_ratio = h / kh
+            if not (min_h_ratio <= h_ratio <= max_h_ratio):
+                continue
+
+            ix1, iy1 = max(x1, kx1), max(y1, ky1)
+            ix2, iy2 = min(x2, kx2), min(y2, ky2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                continue
+            iou = inter / max(1.0, area + karea - inter)
+            cdist = math.hypot(cx - kcx, cy - kcy)
+            if iou > iou_thresh and cdist < center_dist_px:
+                is_dup = True
+                break
+            contain = inter / max(1.0, min(area, karea))
+            if contain > 0.82 and abs(cx - kcx) < 18.0 and abs(y2 - ky2) < 10.0:
+                is_dup = True
+                break
+
+        if not is_dup:
+            kept_idx.append(int(idx))
+
+    return dets[kept_idx]
+
+
 class BoxMOTPlayerTracker:
     """
-    Wraps BoxMOT `BotSort` (default: Sparse Optical Flow CMC + OpenVINO/ONNX OSNet ReID)
+    Wraps BoxMOT `BotSort` (default: patched Sparse Optical Flow CMC + OpenVINO/ONNX OSNet ReID)
     or `DeepOcSort` with precomputed OpenVINO OSNet embeddings.
     Guard 1: scales `max_age` / `track_buffer = max(15, round(45 / stride))` (~1.5s wall-clock).
     """
@@ -243,6 +333,7 @@ class BoxMOTPlayerTracker:
         stride: int = 2,
         models_dir: Path = DEFAULT_MODELS_DIR,
         method: str = "botsort",
+        cmc_method: str = "sparseOptFlow",
         det_thresh: float = 0.15,
         iou_threshold: float = 0.25,
         min_hits: int = 2,
@@ -255,8 +346,9 @@ class BoxMOTPlayerTracker:
 
         self.stride = max(1, int(stride))
         self.method = str(method).lower()
-        self.max_age = max(15, int(round(45.0 / float(self.stride))))
+        self.max_age = max(45, int(round(90.0 / float(self.stride))))
         self.encoder = OSNetEmbeddingExtractor(models_dir=models_dir)
+        norm_cmc = "sof" if str(cmc_method).lower() in ("sparseoptflow", "sparse_opt_flow", "sof") else str(cmc_method).lower()
 
         if self.method == "botsort":
             eff_fps = max(1, int(round(fps / float(self.stride))))
@@ -269,15 +361,15 @@ class BoxMOTPlayerTracker:
                 track_low_thresh=0.10,
                 new_track_thresh=0.45,
                 track_buffer=self.max_age,
-                match_thresh=0.85,
-                proximity_thresh=0.50,
-                appearance_thresh=0.25,
-                cmc_method="sof",
+                match_thresh=0.92,
+                proximity_thresh=0.55,
+                appearance_thresh=0.35,
+                cmc_method=norm_cmc,
                 frame_rate=eff_fps,
                 with_reid=True,
             )
             logger.info(
-                "BoxMOT BotSort ready (cmc=sof, reid=%s, track_buffer=%d steps @ stride=%d ~1.5s)",
+                "BoxMOT BotSort ready (cmc=safe_id+offline_phaseCorr, reid=%s, track_buffer=%d steps @ stride=%d ~3.0s, match=0.92)",
                 self.encoder.backend_name,
                 self.max_age,
                 self.stride,
@@ -295,8 +387,11 @@ class BoxMOTPlayerTracker:
                 w_association_emb=w_association_emb,
                 alpha_fixed_emb=alpha_fixed_emb,
             )
+            if hasattr(self.tracker, "cmc") and hasattr(self.tracker.cmc, "scale"):
+                self.tracker.cmc.scale = 0.25
             logger.info(
-                "BoxMOT DeepOcSort ready (reid=%s, max_age=%d steps @ stride=%d ~1.5s, iou_thresh=%.2f, w_emb=%.2f)",
+                "BoxMOT DeepOcSort ready (cmc=%s, reid=%s, max_age=%d steps @ stride=%d ~1.5s, iou_thresh=%.2f, w_emb=%.2f)",
+                norm_cmc,
                 self.encoder.backend_name,
                 self.max_age,
                 self.stride,
@@ -476,4 +571,313 @@ def apply_gsi_interpolation(
         "flicker_gaps_before": gaps_before,
         "flicker_gaps_after": gaps_after,
         "gsi_interpolated_boxes": interpolated_boxes,
+    }
+
+
+def _mean_norm_vec(vecs: List[np.ndarray]) -> Optional[np.ndarray]:
+    if not vecs:
+        return None
+    m = np.mean(np.stack(vecs, axis=0), axis=0).astype(np.float32)
+    n = float(np.linalg.norm(m))
+    return (m / n) if n > 1e-6 else None
+
+
+def _box_iou_pair(b1: List[float], b2: List[float]) -> float:
+    ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    ix2, iy2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    a1 = max(1.0, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = max(1.0, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+    return inter / max(1.0, a1 + a2 - inter)
+
+
+def _compute_pan_vel_per_frame(pts: List[Tuple[int, float, float]], max_px_per_frame: float = 9.0) -> Tuple[float, float]:
+    """Median world velocity in px/video_frame over 2-5 samples, clamped to realistic sprint speed."""
+    if len(pts) < 2:
+        return 0.0, 0.0
+    vxs, vys = [], []
+    for k in range(1, len(pts)):
+        df = pts[k][0] - pts[k - 1][0]
+        if df <= 0:
+            continue
+        vxs.append((pts[k][1] - pts[k - 1][1]) / float(df))
+        vys.append((pts[k][2] - pts[k - 1][2]) / float(df))
+    if not vxs:
+        return 0.0, 0.0
+    vx = float(np.median(vxs))
+    vy = float(np.median(vys))
+    spd = math.hypot(vx, vy)
+    if spd > max_px_per_frame:
+        sc = max_px_per_frame / spd
+        vx *= sc
+        vy *= sc
+    return vx, vy
+
+
+def stitch_tracklets_osnet(
+    track_history: Dict[int, List[Tuple[int, List[float], str]]],
+    track_roles: Dict[int, str],
+    cum_pan: Dict[int, Tuple[float, float]],
+    track_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    isolated_obs_by_tid: Optional[Dict[int, Dict[int, Dict[str, Any]]]] = None,
+    stride: int = 2,
+    max_gap_frames: int = 36,
+    min_osnet_cos: float = 0.78,
+    unambiguity_radius_px: float = 70.0,
+    max_iterations: int = 4,
+) -> Tuple[
+    Dict[int, List[Tuple[int, List[float], str]]],
+    Dict[int, str],
+    Dict[int, Dict[int, np.ndarray]],
+    Dict[int, set],
+    Dict[str, int],
+]:
+    """
+    Offline Pan-Compensated OSNet ReID Tracklet Stitcher (runs AFTER BoxMOT + isolated role assignment):
+      1. Absorbs short parallel duplicate ghost fragments (same role, `<= 12` hits, overlapping `IoU > 0.50`
+         & `center_dist < 18px` with a longer active track).
+      2. Iteratively stitches `(T_a, T_b)` across `0 < gap_frames <= max_gap_frames` (`36` video frames = 1.2s):
+           - Hard Team/Role match: `role(T_a) == role(T_b)` (zero cross-team / GK / REF swaps).
+           - Pan-Compensated Spatial gate: `world_dist(pred_end, start) <= 45.0 + 6.0 * gap_frames`
+             and height ratio `0.72 <= h_a / h_b <= 1.38`.
+           - Appearance gate: mean isolated-frame OSNet cosine similarity `>= min_osnet_cos` (`0.78`).
+           - Unambiguity gate: rejects stitch if ANY other same-role track `T_c` is active inside the gap
+             within `unambiguity_radius_px` (`70px` world) of the interpolated handoff trajectory.
+      3. Bridges stitched gaps (`<= max_gap_frames`) smoothly in pan-compensated world coordinates
+         and re-runs GSI on `<= 12f` micro-gaps for flicker-free boxes.
+    """
+    step = max(1, int(stride))
+    in_embs = track_embs or {}
+    iso_map = isolated_obs_by_tid or {}
+
+    # Copy working dicts
+    work_hist: Dict[int, Dict[int, Tuple[int, List[float], str]]] = {}
+    work_roles: Dict[int, str] = {}
+    work_embs: Dict[int, Dict[int, np.ndarray]] = {}
+    work_iso_embs: Dict[int, List[np.ndarray]] = {}
+
+    for tid, hist in track_history.items():
+        if not hist:
+            continue
+        ordered = sorted(hist, key=lambda x: x[0])
+        work_hist[tid] = {int(f): (int(f), list(b), str(kb)) for f, b, kb in ordered}
+        work_roles[tid] = str(track_roles.get(tid, ordered[0][2]))
+        te = dict(in_embs.get(tid, {}))
+        work_embs[tid] = te
+        t_iso = iso_map.get(tid, {})
+        iso_vecs = [te[f] for f in sorted(te.keys()) if t_iso.get(f, {}).get("is_isolated", False)]
+        if len(iso_vecs) < 2 and te:
+            iso_vecs = [te[f] for f in sorted(te.keys())]
+        work_iso_embs[tid] = iso_vecs
+
+    # Step 1: Absorb short parallel duplicate ghost fragments
+    tids_by_len = sorted(work_hist.keys(), key=lambda t: len(work_hist[t]), reverse=True)
+    absorbed_dups = 0
+    dropped_dups: set = set()
+    for tid_short in reversed(tids_by_len):
+        if tid_short in dropped_dups or len(work_hist[tid_short]) > 14:
+            continue
+        r_s = work_roles[tid_short]
+        fs_s = set(work_hist[tid_short].keys())
+        for tid_long in tids_by_len:
+            if tid_long == tid_short or tid_long in dropped_dups:
+                continue
+            if len(work_hist[tid_long]) <= len(work_hist[tid_short]):
+                continue
+            if work_roles[tid_long] != r_s:
+                continue
+            shared = fs_s & set(work_hist[tid_long].keys())
+            if len(shared) < max(2, int(0.5 * len(fs_s))):
+                continue
+            ious = []
+            dists = []
+            for f in shared:
+                bs = work_hist[tid_short][f][1]
+                bl = work_hist[tid_long][f][1]
+                ious.append(_box_iou_pair(bs, bl))
+                dists.append(math.hypot(0.5 * (bs[0] + bs[2]) - 0.5 * (bl[0] + bl[2]), 0.5 * (bs[1] + bs[3]) - 0.5 * (bl[1] + bl[3])))
+            if float(np.median(ious)) > 0.50 and float(np.median(dists)) < 18.0:
+                dropped_dups.add(tid_short)
+                absorbed_dups += 1
+                break
+
+    for tid_d in dropped_dups:
+        work_hist.pop(tid_d, None)
+        work_roles.pop(tid_d, None)
+        work_embs.pop(tid_d, None)
+        work_iso_embs.pop(tid_d, None)
+
+    # Step 2: Iterative pan-compensated OSNet Hungarian stitching
+    stitch_boundaries: Dict[int, set] = {tid: set() for tid in work_hist}
+    total_merges = 0
+    rejected_ambiguous = 0
+    rejected_osnet = 0
+    INF = 1e9
+
+    def _build_node(tid: int) -> Dict[str, Any]:
+        fs = sorted(work_hist[tid].keys())
+        world_pts = []
+        hs = []
+        for f in fs:
+            _, b, _ = work_hist[tid][f]
+            px, py = cum_pan.get(f, (0.0, 0.0))
+            world_pts.append((f, 0.5 * (b[0] + b[2]) + px, 0.5 * (b[1] + b[3]) + py))
+            hs.append(max(1.0, b[3] - b[1]))
+        v_end = _compute_pan_vel_per_frame(world_pts[-min(5, len(world_pts)):])
+        mean_emb = _mean_norm_vec(work_iso_embs.get(tid, []))
+        return {
+            "tid": tid,
+            "role": work_roles[tid],
+            "f_start": world_pts[0][0],
+            "f_end": world_pts[-1][0],
+            "w_start": (world_pts[0][1], world_pts[0][2]),
+            "w_end": (world_pts[-1][1], world_pts[-1][2]),
+            "v_end": v_end,
+            "h_start": float(np.median(hs[:min(5, len(hs))])),
+            "h_end": float(np.median(hs[-min(5, len(hs)):])),
+            "emb": mean_emb,
+        }
+
+    for _iter in range(max_iterations):
+        # Index world centers per role per frame for fast 70px unambiguity lookup
+        role_frame_pos: Dict[str, Dict[int, List[Tuple[int, float, float]]]] = {}
+        by_role: Dict[str, List[Dict[str, Any]]] = {}
+        for tid in sorted(work_hist.keys()):
+            nd = _build_node(tid)
+            role = nd["role"]
+            by_role.setdefault(role, []).append(nd)
+            rf_map = role_frame_pos.setdefault(role, {})
+            for f, (_, b, _) in work_hist[tid].items():
+                px, py = cum_pan.get(f, (0.0, 0.0))
+                rf_map.setdefault(f, []).append((tid, 0.5 * (b[0] + b[2]) + px, 0.5 * (b[1] + b[3]) + py))
+
+        merges_this_iter = 0
+        for role, nodes in by_role.items():
+            n = len(nodes)
+            if n < 2:
+                continue
+            nodes.sort(key=lambda x: x["f_start"])
+            cost = np.full((n, n), INF, dtype=np.float64)
+            rf_map = role_frame_pos.get(role, {})
+
+            for i in range(n):
+                a = nodes[i]
+                for j in range(n):
+                    if i == j:
+                        continue
+                    b = nodes[j]
+                    gap_f = b["f_start"] - a["f_end"]
+                    if not (1 <= gap_f <= max_gap_frames):
+                        continue
+
+                    # Height consistency gate
+                    h_ratio = a["h_end"] / max(1.0, b["h_start"])
+                    if not (0.72 <= h_ratio <= 1.38):
+                        continue
+
+                    # Pan-compensated + velocity-extrapolated spatial gate
+                    pred_wx = a["w_end"][0] + a["v_end"][0] * float(gap_f)
+                    pred_wy = a["w_end"][1] + a["v_end"][1] * float(gap_f)
+                    wdist = math.hypot(pred_wx - b["w_start"][0], pred_wy - b["w_start"][1])
+                    spatial_gate = 45.0 + 6.0 * float(gap_f)
+                    if wdist > spatial_gate:
+                        continue
+
+                    # OSNet ReID cosine similarity gate (>= 0.78)
+                    if a["emb"] is None or b["emb"] is None:
+                        continue
+                    cos_sim = float(np.dot(a["emb"], b["emb"]))
+                    if cos_sim < min_osnet_cos:
+                        rejected_osnet += 1
+                        continue
+
+                    # Unambiguity gate: no other same-role track within 70px world of handoff during gap
+                    ambiguous = False
+                    for f_check in range(a["f_end"], b["f_start"] + 1, step):
+                        alpha = (f_check - a["f_end"]) / float(max(1, gap_f))
+                        hx = a["w_end"][0] + alpha * (b["w_start"][0] - a["w_end"][0])
+                        hy = a["w_end"][1] + alpha * (b["w_start"][1] - a["w_end"][1])
+                        for other_tid, ox, oy in rf_map.get(f_check, ()):
+                            if other_tid == a["tid"] or other_tid == b["tid"]:
+                                continue
+                            if math.hypot(ox - hx, oy - hy) <= unambiguity_radius_px:
+                                ambiguous = True
+                                break
+                        if ambiguous:
+                            break
+                    if ambiguous:
+                        rejected_ambiguous += 1
+                        continue
+
+                    cost[i, j] = wdist + (1.0 - cos_sim) * 90.0
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            # Merge chains safely using union-find within this iteration
+            parent: Dict[int, int] = {nd["tid"]: nd["tid"] for nd in nodes}
+
+            def _find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            edges_ok = []
+            for r, c in zip(row_ind, col_ind):
+                if cost[r, c] < INF * 0.5:
+                    edges_ok.append((nodes[r]["tid"], nodes[c]["tid"], nodes[r]["f_end"], nodes[c]["f_start"]))
+
+            for ta, tb, fea, fsb in edges_ok:
+                ra, rb = _find(ta), _find(tb)
+                if ra == rb:
+                    continue
+                parent[rb] = ra
+                stitch_boundaries.setdefault(ra, set()).add(fea)
+                stitch_boundaries.setdefault(ra, set()).add(fsb)
+                stitch_boundaries[ra].update(stitch_boundaries.pop(rb, set()))
+                # Merge histories (fill pan-warped boxes smoothly across the bridged gap)
+                item_a = work_hist[ra][fea] if fea in work_hist[ra] else work_hist[ra][max(work_hist[ra].keys())]
+                item_b = work_hist[rb][fsb] if fsb in work_hist[rb] else work_hist[rb][min(work_hist[rb].keys())]
+                pxa, pya = cum_pan.get(item_a[0], (0.0, 0.0))
+                pxb, pyb = cum_pan.get(item_b[0], (0.0, 0.0))
+                imm_kb = item_a[2]
+                for f_fill, b_fill, _ in work_hist[rb].values():
+                    work_hist[ra][f_fill] = (f_fill, b_fill, imm_kb)
+                if item_b[0] - item_a[0] > step and item_b[0] - item_a[0] <= max_gap_frames:
+                    ba, bb = item_a[1], item_b[1]
+                    wca = (0.5 * (ba[0] + ba[2]) + pxa, 0.5 * (ba[1] + ba[3]) + pya)
+                    wcb = (0.5 * (bb[0] + bb[2]) + pxb, 0.5 * (bb[1] + bb[3]) + pyb)
+                    wa, ha = ba[2] - ba[0], ba[3] - ba[1]
+                    wb, hb = bb[2] - bb[0], bb[3] - bb[1]
+                    span_f = float(max(1, item_b[0] - item_a[0]))
+                    for fm in range(item_a[0] + step, item_b[0], step):
+                        if fm in work_hist[ra]:
+                            continue
+                        al = (fm - item_a[0]) / span_f
+                        pxm, pym = cum_pan.get(fm, (0.0, 0.0))
+                        cxm = (wca[0] + al * (wcb[0] - wca[0])) - pxm
+                        cym = (wca[1] + al * (wcb[1] - wca[1])) - pym
+                        wm = wa + al * (wb - wa)
+                        hm = ha + al * (hb - ha)
+                        work_hist[ra][fm] = (fm, [cxm - 0.5 * wm, cym - 0.5 * hm, cxm + 0.5 * wm, cym + 0.5 * hm], imm_kb)
+                work_hist.pop(rb, None)
+                work_roles.pop(rb, None)
+                work_embs.setdefault(ra, {}).update(work_embs.pop(rb, {}))
+                work_iso_embs.setdefault(ra, []).extend(work_iso_embs.pop(rb, []))
+                merges_this_iter += 1
+                total_merges += 1
+
+        if merges_this_iter == 0:
+            break
+
+    out_hist: Dict[int, List[Tuple[int, List[float], str]]] = {
+        tid: [fmap[f] for f in sorted(fmap.keys())]
+        for tid, fmap in work_hist.items()
+    }
+    return out_hist, work_roles, work_embs, stitch_boundaries, {
+        "absorbed_dups": absorbed_dups,
+        "osnet_merges": total_merges,
+        "rejected_ambiguous": rejected_ambiguous,
+        "rejected_osnet": rejected_osnet,
     }

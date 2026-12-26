@@ -97,3 +97,31 @@
 | Clock offset `dt` (`std <= 0.35s`) | `std=0.22s` | **`mean=-0.95s, std=0.30s`** (`17/31` locked) | **PASS** |
 | Ball physics (`max_step_jump <= 140px`) | `92.9px` | **`92.9px`** (`78.9%` window cov, `27` cleats killed) | **PASS** |
 | Unit tests (`tests/test_tracker_upgrades.py`) | `14/14` | **`20/20` OK (`0.056s`)** | **PASS** |
+
+---
+
+## 2026-12-26 (v10) — Fast-Pan OSNet Stitching (`ST=98`), Duplicate Suppression, Cluster Ambiguity Gate & `--ball-json` Recall Fix
+
+### Forensic Root Causes Found & Fixed
+1. **BoxMOT 12.0.2 `SOF` Shrink-Scale & `multi_gmc` Velocity Double-Counting**:
+   - `get_cmc_method("sparseOptFlow")` returned `None`, `SOF.apply` had a `self.prevKeyPoints` camelCase typo, patching `SOF` produced spurious `sc=0.971..0.984` shrink warps (`raw=903`), and `STrack.multi_gmc` shifted `mean[:2]` without adjusting velocity `mean[4:6]` (controlled benchmark on `f=280..380`: `pc_pos=51`, `pc_delta=62`, `pc_neg=88` vs `safe_id+buf45=28` with `20/20` continuous tracks).
+   - Fixed by keeping BoxMOT's internal CMC as identity (`track_buffer=45`, `match_thresh=0.92`, `appearance_thresh=0.35`, `iou=0.60`, `suppress_duplicate_player_boxes`) while performing exact pure-translation `phaseCorrelate` world-coordinate stitching offline in `stitch_tracklets_osnet` (`gap <= 60f`, `OSNet cos >= 0.78`, `unambiguity_radius=45px`, parallel duplicate absorption).
+2. **Stacked Double-Boxing (`00:12`, `00:41`, `01:10`)**: Lowered YOLO person NMS `0.72 -> 0.60` + added `suppress_duplicate_player_boxes` (`IoU > 0.55 & center_dist < 15px` + containment rule).
+3. **Same-Team Crowded Misnaming (`00:18.5 Mbappé -> Jude Bellingham #5`)**: Added `check_same_team_cluster_ambiguity` (`d2 <= 45px & d2 - d1 < 18px` -> `AMBIGUOUS_CLUSTER` abstain) + post-blackout low-conf (`< 0.25`) cluster guard.
+4. **Open-Grass Ball Blackouts (`00:54–00:58`, `01:08–01:13`)**: Fixed DAG `df <= 45` `BALL_CHANGE` vaulting bug so segment-breaking re-acquisition recovers real mid-gap tracklets (`T363`, `T285`) while rejecting 1-frame noise blips (`node_reward <= 38 < reacquire_cost >= 59.2`); lowered open-turf node survival to `conf >= 0.35` (`max_intra_gap=8`); added dynamic `12%/12%` UI overlay masks.
+5. **External 3-Frame `WASB-SBDT` JSON Ingestion & Colab T4 Script**: Upgraded `load_external_ball_json` to canonical `{"video_fps": 30.0, "frames": {"0": [{"x", "y", "conf"}]}}` (persisted in `pass12_cache.pkl` — verified `2.2s` end-to-end) and added self-contained `scripts/colab_extract_wasb.py`.
+6. **Top-Touchline Assistant Referee Classification (`ST650`)**: Passed `pitch_top_profile` to `extract_isolated_torso_obs` so sideline officials hugging the top grass line are classified `REF`, never `BAR`.
+
+### Black-Box Verification (`output/screen_rec_171709_v10_final/`, 83.5s El Clasico clip)
+| Exit Criterion | `v9_final` | `v10_final` | Status |
+| :--- | :--- | :--- | :---: |
+| Track fragmentation (`ST <= 100`) | `189` (`8.26s` avg) | **`98`** (`-48.1%` vs v9, **`-88.9%`** vs `~883`, **`15.38s` avg**) | **PASS** |
+| GSI 1–12f flicker gaps | `0` | **`0`** (`180 -> 0`) | **PASS** |
+| Double-boxes (`00:12`, `00:41`, `01:10`) | Stacked dups | **`0` double-boxes** (`suppress_duplicate_player_boxes`) | **PASS** |
+| `00:18.5` `Mbappé -> Bellingham #5` | Mislocked | **`AMBIGUOUS_CLUSTER` (ABSTAIN)** | **PASS** |
+| Ball recall (`ball_detected_frame_pct`) | `73.5%` (`00:54–58`: `6.6%`, `01:08–13`: `63.2%`) | **`75.9%`** (`windows=80.4%`, `00:54–58`: `44.3%`, `01:08–13`: `80.3%`, `max_step=92.7px`) | **PASS** |
+| Cross-team swaps / team flashes / conflicts | `0 / 0 / 0` | **`0 / 0 / 0`** (`GK_BAR` `ST376` + sideline `REF` clean) | **PASS** |
+| `#08` Lunin / `impulse==0` / weak `c=1` | `ABSTAIN / 0 / 0` | **`ABSTAIN / 0 / 0`** | **PASS** |
+| Clock offset `dt` (`std <= 0.35s`) | `std=0.30s` | **`mean=-0.13s, std=0.32s`** (`span=1.00s`) | **PASS** |
+| `--ball-json` end-to-end check | N/A | **`2.2s`** (`75.9%` cov, `92.6px` max step, cached) | **PASS** |
+| Unit tests (`tests/test_tracker_upgrades.py`) | `20/20` | **`24/24` OK (`0.059s`)** | **PASS** |
