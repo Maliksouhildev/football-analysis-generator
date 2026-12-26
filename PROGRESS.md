@@ -125,3 +125,28 @@
 | Clock offset `dt` (`std <= 0.35s`) | `std=0.30s` | **`mean=-0.13s, std=0.32s`** (`span=1.00s`) | **PASS** |
 | `--ball-json` end-to-end check | N/A | **`2.2s`** (`75.9%` cov, `92.6px` max step, cached) | **PASS** |
 | Unit tests (`tests/test_tracker_upgrades.py`) | `20/20` | **`24/24` OK (`0.059s`)** | **PASS** |
+
+---
+
+## 2026-12-26 (v11 & v12 Milestone M1) — Opponent-Crossing Stitching, WASB Ball Physics Polish & Auto Preview Export
+
+### Root Causes Fixed
+1. **Ghost Interpolated Boxes (`00:14–00:15` Valverde floating on empty grass)**:
+   - Restricted box interpolation in `stitch_tracklets_osnet` (`max_fill_gap_frames=6`) and pre/post-stitch `apply_gsi_interpolation` (`max_gap_frames=6`) strictly to `<= 6`-frame micro-flickers while keeping stitched IDs linked across longer occlusion gaps (`unfilled_long_gaps=71`).
+2. **Opponent-Crossing Track Breaks (`01:12–01:19` Yan Diomande #25 `ST290 -> ST392 -> ST396`)**:
+   - Upgraded `stitch_tracklets_osnet` so the unambiguity radius check (`36px`) checks **same-team/same-role tracks only** (`>= 8` hits, ignoring transient `< 8`-hit ghosts and never blocking on crossing opponent defenders), uses `min(wdist_pred, wdist_raw)` to survive sharp turns/tackles, adds a **ball-carrier continuity boost** (`<= 40px` of active ball across `<= 24f`, same role, `OSNet cos >= 0.70`), and extends ReID propagation (`prop_max_gap_sec=2.5`) across unfilled stitched gaps.
+3. **WASB-SBDT Physics Mode & Ball Polish (`00:04` bottom-UI blip, `00:11` boomerang jump, `00:49` stray dot, `01:11–01:13` dribble drop)**:
+   - Added `source="wasb"` mode to `ball_physics_engine.py`: disables YOLO `cleat_tracklet_killer` and `foot_ratio > 0.5` re-acquisition block (preserving real dribbles), uses green `pitch_top_profile` (`cy >= top_y`) on top while strictly enforcing the bottom `12%` UI bar mask (`>= 0.88*h`, plus low-conf `< 0.35` bottom-edge bleed `>= 0.865*h`), adds a 1-frame `> 120px` stray-outlier suppressor, keeps sideline spare-ball suppression and `filter_boomerang_segments` active, adds `df == 0` close-boundary DAG handoff (`<= 65px`), and bridges short WASB dribble/possession occlusions with smooth damped cubic Hermite interpolation.
+   - Prioritized `--ball-json` above cached YOLO ball detections in `full_clip_tracker_sync.py` with fallback-only `±1f` frame alignment + `512x288` auto-rescale guard in `load_external_ball_json`, and added automatic `ffmpeg` `tracked_preview_upload.mp4` export at the end of Pass 4.
+
+### Black-Box Verification (`output/screen_rec_171709_v12_final/`, 83.5s El Clasico clip w/ `output/wasb_ball.json`)
+| Exit Criterion | `v10_final` / `v11` | `v12_final` | Status |
+| :--- | :--- | :--- | :---: |
+| Track fragmentation (`ST <= 80`) | `98` (`v10`) / `94` (`v11`) | **`79`** (`77` pre-split, avg dur **`19.85s`**) | **PASS** |
+| Yan Diomande #25 (`01:12–01:23` lock) | Broken (`01:19+` only) | **`ST290` continuous `[1138, 2500]` (`00:38–01:23`)** | **PASS** |
+| Ball recall (`ball_detected_frame_pct >= 85%`) | `75.9%` (`v10`) / `74.8%` (`v11`) | **`87.5%`** (`windows=86.3%`, `cleat_kill=0`, `boom_drop=0`) | **PASS** |
+| `max_step_world_jump_px <= 140px` | `92.7px` | **`78.3px`** | **PASS** |
+| Bottom 12% UI bar blips (`00:04` & clip) | Present (`f=124..128`) | **`0`** | **PASS** |
+| Cross-team swaps / team flashes / ghost boxes | `0 / 0` / ghost boxes | **`0 / 0 / 0`** (`71` long gaps hidden cleanly) | **PASS** |
+| Auto preview export (`tracked_preview_upload.mp4`) | N/A | **`130.90 MB -> 10.28 MB`** (`1280×694`, `15fps`, `h264`) | **PASS** |
+| Unit tests (`tests/test_tracker_upgrades.py`) | `24/24` | **`30/30` OK (`0.070s`)** | **PASS** |

@@ -1647,10 +1647,10 @@ def run_full_pipeline(
             track_embs=clean_embs,
             isolated_obs_by_tid=isolated_obs_by_tid,
             stride=stride,
-            max_gap_frames=60,
-            min_osnet_cos=0.78,
-            unambiguity_radius_px=45.0,
-            max_iterations=4,
+            max_gap_frames=75,
+            min_osnet_cos=0.76,
+            unambiguity_radius_px=36.0,
+            max_iterations=5,
             max_fill_gap_frames=6,
         )
     else:
@@ -1957,6 +1957,69 @@ def run_full_pipeline(
     ball_stats["roi320_hits"] = ext_stats.get("roi320_hits", 0)
     ball_stats["full_searches"] = ext_stats.get("full_searches", 0)
     ball_stats["hand_crops"] = ext_stats.get("hand_crops", 0)
+
+    # v12 Post-Pass-2A Ball-Carrier Continuity Stitch Pass:
+    # Links opponent-crossed ball carriers (e.g. Yan Diomande ST290 -> ST392) when both endpoints sit within
+    # 40px of the active ball across <=24f, same team/role, OSNet cos >= 0.70 (without filling >6f ghost boxes!).
+    if stitched_embs and ball_cache:
+        stitched_history, stitched_kit, stitched_embs, post_ball_seams, ball_stitch_stats = stitch_tracklets_osnet(
+            track_history=stitched_history,
+            track_roles=stitched_kit,
+            cum_pan=cum_pan,
+            track_embs=stitched_embs,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            stride=stride,
+            max_gap_frames=75,
+            min_osnet_cos=0.76,
+            unambiguity_radius_px=36.0,
+            max_iterations=3,
+            max_fill_gap_frames=6,
+            ball_positions=ball_cache,
+            ball_boost_radius_px=40.0,
+            ball_boost_max_gap=24,
+            ball_boost_min_cos=0.70,
+        )
+        if ball_stitch_stats.get("osnet_merges", 0) > 0:
+            for tid_s, s_set in post_ball_seams.items():
+                stitch_boundaries.setdefault(tid_s, set()).update(s_set)
+            osnet_stitch_stats["osnet_merges"] = int(osnet_stitch_stats.get("osnet_merges", 0)) + int(ball_stitch_stats["osnet_merges"])
+            osnet_stitch_stats["ball_boost_merges"] = int(ball_stitch_stats.get("ball_boost_merges", 0))
+            osnet_stitch_stats["unfilled_long_gaps"] = int(osnet_stitch_stats.get("unfilled_long_gaps", 0)) + int(ball_stitch_stats.get("unfilled_long_gaps", 0))
+            stitched_history, extra_gsi = apply_gsi_interpolation(
+                stitched_history, stride=stride, max_gap_frames=6, tau=6.0, min_track_hits=10
+            )
+            post_stitch_gsi["gsi_interpolated_boxes"] += int(extra_gsi["gsi_interpolated_boxes"])
+            for stid in list(stitched_history.keys()):
+                imm_kb = stitched_kit.get(stid, "DARK")
+                stitched_history[stid] = [(f, bbox, imm_kb) for f, bbox, _ in stitched_history[stid]]
+            stitched_kit = {stid: stitched_kit[stid] for stid in stitched_history.keys()}
+            avg_track_duration_sec = (
+                float(np.mean([(hist[-1][0] - hist[0][0]) / fps for hist in stitched_history.values() if hist]))
+                if stitched_history else 0.0
+            )
+            frame_bodies = defaultdict(list)
+            for stid, hist in stitched_history.items():
+                kb = stitched_kit[stid]
+                for f_idx, bbox, _ in hist:
+                    cx_b = (bbox[0] + bbox[2]) / 2.0
+                    bh_b = max(1.0, bbox[3] - bbox[1])
+                    frame_bodies[f_idx].append({
+                        "tid": stid,
+                        "bbox": bbox,
+                        "foot": [cx_b, bbox[3]],
+                        "head": [cx_b, bbox[1] + 0.12 * bh_b],
+                        "hands": [cx_b, bbox[1]],
+                        "height": bh_b,
+                        "kit_bucket": kb,
+                    })
+            sorted_f_keys = sorted(frame_bodies.keys())
+            logger.info(
+                "[v12 Ball-Carrier Stitch] +%d merges (ball_boost=%d) -> Stitched ST<id>: %d | Avg dur: %.2fs",
+                ball_stitch_stats["osnet_merges"],
+                ball_stitch_stats.get("ball_boost_merges", 0),
+                len(stitched_history),
+                avg_track_duration_sec,
+            )
 
     # Slice continuous ball trajectory into [-1.8s, +1.6s] WhoScored touch windows (ignoring visual-only off-camera arcs)
     window_tracked_balls: List[Tuple[Dict[str, Any], List[int], Dict[int, Optional[Dict[str, Any]]]]] = []
@@ -2384,7 +2447,7 @@ def run_full_pipeline(
         stitch_boundaries=stitch_boundaries,
         fps=fps,
         track_embs=stitched_embs if use_v9_reid_prop else None,
-        prop_max_gap_sec=2.0 if use_v9_reid_prop else 0.5,
+        prop_max_gap_sec=2.5 if use_v9_reid_prop else 0.5,
         halt_at_stitch_seams=not use_v9_reid_prop,
         crossing_iou_thresh=0.35,
         min_crossing_osnet_cos=0.65,

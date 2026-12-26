@@ -924,6 +924,86 @@ class TestTrackerUpgrades(unittest.TestCase):
         self.assertGreater(stats_wasb["apron_rejects"], 0)
         self.assertAlmostEqual(tracked_wasb[10]["center"][1], 112.0, delta=2.0)
 
+    def test_opponent_crossing_stitch_and_ball_carrier_boost(self):
+        # REA attacker Track 1 (f=0..16) -> Track 2 (f=24..40, gap=8f) while BAR opponent Track 99 crosses
+        # directly across the exact handoff coordinate (dist=5px!) during f=14..28.
+        # Same-team-only unambiguity MUST NOT block Track 1 -> Track 2!
+        # Plus: Track 1 -> Track 2 has OSNet cos=0.72 (<0.78 default, >=0.70 ball boost) and both endpoints
+        # sit within 40px of the active ball -> ball-carrier continuity boost MUST stitch them!
+        cum_pan = {f: (0.0, 0.0) for f in range(0, 50)}
+        e_a = np.zeros(512, dtype=np.float32)
+        e_a[0] = 1.0
+        e_b = np.zeros(512, dtype=np.float32)
+        e_b[0] = 0.72
+        e_b[1] = float(np.sqrt(1.0 - 0.72 * 0.72))  # cos(e_a, e_b) = 0.72
+        e_opp = np.zeros(512, dtype=np.float32)
+        e_opp[2] = 1.0
+
+        hist = {
+            1: [(f, [485.0 + f * 3.0, 310.0, 515.0 + f * 3.0, 400.0], "LIGHT") for f in range(0, 18, 2)],
+            2: [(f, [560.0 + (f - 24) * 3.0, 310.0, 590.0 + (f - 24) * 3.0, 400.0], "LIGHT") for f in range(24, 42, 2)],
+            99: [(f, [540.0, 310.0, 570.0, 400.0], "DARK") for f in range(10, 32, 2)],  # BAR opponent right on handoff!
+        }
+        roles = {1: "REA", 2: "REA", 99: "BAR"}
+        embs = {
+            1: {f: e_a for f in range(0, 18, 2)},
+            2: {f: e_b for f in range(24, 42, 2)},
+            99: {f: e_opp for f in range(10, 32, 2)},
+        }
+        iso = {tid: {f: {"is_isolated": True} for f, _, _ in h} for tid, h in hist.items()}
+        ball_pos = {
+            16: {"center": [552.0, 395.0], "predicted_only": False},
+            24: {"center": [576.0, 395.0], "predicted_only": False},
+        }
+
+        out_hist, _, _, _, stats = stitch_tracklets_osnet(
+            hist, roles, cum_pan, track_embs=embs, isolated_obs_by_tid=iso,
+            stride=2, max_gap_frames=36, min_osnet_cos=0.78, unambiguity_radius_px=45.0,
+            max_fill_gap_frames=6, ball_positions=ball_pos, ball_boost_radius_px=40.0,
+            ball_boost_max_gap=24, ball_boost_min_cos=0.70,
+        )
+        self.assertIn(1, out_hist)
+        self.assertNotIn(2, out_hist)  # Merged cleanly despite BAR opponent Track 99 sitting 5px away!
+        self.assertIn(99, out_hist)    # BAR opponent kept strictly separate!
+        self.assertEqual(stats["ball_boost_merges"], 1)
+        # Gap=8f > 6f -> zero ghost boxes inside f=18..22!
+        fs_1 = {f for f, _, _ in out_hist[1]}
+        self.assertNotIn(20, fs_1)
+
+    def test_wasb_bottom_12pct_mask_stray_outlier_and_10f_damped_interp(self):
+        # 1) Bottom 12% UI bar (y >= 0.88 * 1040 = 915.2) and low-conf bottom-edge bleed (y=905, conf=0.20)
+        #    MUST be rejected in source="wasb" mode!
+        # 2) Isolated 1-frame stray dot jumping >120px away at f=16 with no neighbor within <=4f MUST be dropped!
+        # 3) Short <=10f dribble occlusion (f=10 -> f=20, 10f gap, 110px) MUST be smoothly damped-interpolated!
+        frames = list(range(0, 32, 2))
+        cum_pan = {f: (0.0, 0.0) for f in frames}
+        profiles = {f: np.full(32, 200.0, dtype=np.float32) for f in frames}
+        players = {f: [] for f in frames}
+        raw_cands = {}
+        for f in (0, 2, 4, 6, 8, 10):
+            raw_cands[f] = [
+                {"cx": 400.0 + f * 10.0, "cy": 500.0, "conf": 0.80, "bbox": [393 + f * 10, 493, 407 + f * 10, 507]},
+                {"cx": 990.0, "cy": 920.0, "conf": 0.90, "bbox": [983, 913, 997, 927]},   # inside bottom 12% UI bar!
+                {"cx": 985.0, "cy": 905.0, "conf": 0.21, "bbox": [978, 898, 992, 912]},   # low-conf 00:04 UI bleed!
+            ]
+        # Stray 1-frame empty-grass dot at f=16 sitting 500px away with no confirming neighbor
+        raw_cands[16] = [{"cx": 1200.0, "cy": 320.0, "conf": 0.65, "bbox": [1193, 313, 1207, 327]}]
+        for f in (20, 22, 24, 26, 28, 30):
+            raw_cands[f] = [
+                {"cx": 610.0 + (f - 20) * 10.0, "cy": 510.0, "conf": 0.80, "bbox": [603 + (f - 20) * 10, 503, 617 + (f - 20) * 10, 517]}
+            ]
+
+        tracked, stats = solve_ball_trajectory(frames, raw_cands, players, cum_pan, profiles, w_img=1920, h_img=1040, source="wasb")
+        # Zero blips in bottom 12% UI bar
+        for f, b in tracked.items():
+            if b is not None:
+                self.assertLess(b["center"][1], 0.88 * 1040.0)
+        # Stray 1-frame dot at f=16 rejected (not jumping to x=1200!), and f=12..18 smoothly bridged!
+        self.assertGreaterEqual(stats["stray_outlier_rejects"], 1)
+        self.assertIsNotNone(tracked[16])
+        self.assertLess(abs(tracked[16]["center"][0] - 566.0), 40.0)
+        self.assertEqual(stats["ball_detected_frame_pct"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()

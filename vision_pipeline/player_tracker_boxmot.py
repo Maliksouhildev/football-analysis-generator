@@ -628,6 +628,10 @@ def stitch_tracklets_osnet(
     unambiguity_radius_px: float = 70.0,
     max_iterations: int = 4,
     max_fill_gap_frames: int = 6,
+    ball_positions: Optional[Dict[int, Optional[Dict[str, Any]]]] = None,
+    ball_boost_radius_px: float = 40.0,
+    ball_boost_max_gap: int = 24,
+    ball_boost_min_cos: float = 0.70,
 ) -> Tuple[
     Dict[int, List[Tuple[int, List[float], str]]],
     Dict[int, str],
@@ -637,15 +641,19 @@ def stitch_tracklets_osnet(
 ]:
     """
     Offline Pan-Compensated OSNet ReID Tracklet Stitcher (runs AFTER BoxMOT + isolated role assignment):
-      1. Absorbs short parallel duplicate ghost fragments (same role, `<= 12` hits, overlapping `IoU > 0.50`
+      1. Absorbs short parallel duplicate ghost fragments (same role, `<= 14` hits, overlapping `IoU > 0.50`
          & `center_dist < 18px` with a longer active track).
-      2. Iteratively stitches `(T_a, T_b)` across `0 < gap_frames <= max_gap_frames` (`36` video frames = 1.2s):
+      2. Iteratively stitches `(T_a, T_b)` across `0 < gap_frames <= max_gap_frames`:
            - Hard Team/Role match: `role(T_a) == role(T_b)` (zero cross-team / GK / REF swaps).
-           - Pan-Compensated Spatial gate: `world_dist(pred_end, start) <= 45.0 + 6.0 * gap_frames`
+           - Pan-Compensated Spatial gate: `min(wdist_pred, wdist_raw) <= 45.0 + 6.0 * gap_frames`
+             (or expanded to `135.0 + 6.0 * gap_frames` under the ball-carrier continuity boost)
              and height ratio `0.72 <= h_a / h_b <= 1.38`.
-           - Appearance gate: mean isolated-frame OSNet cosine similarity `>= min_osnet_cos` (`0.78`).
-           - Unambiguity gate: rejects stitch if ANY other same-role track `T_c` is active inside the gap
-             within `unambiguity_radius_px` (`70px` world) of the interpolated handoff trajectory.
+           - Appearance gate: mean isolated-frame OSNet cosine similarity `>= min_osnet_cos` (`0.78`),
+             or `>= ball_boost_min_cos` (`0.70`) when BOTH endpoints are within `ball_boost_radius_px`
+             (`40px`) of the active ball across a short occlusion (`<= 24` video frames).
+           - Same-Team-Only Unambiguity gate: ONLY blocks a stitch if another **same-team/same-role**
+             track (with `>= 8` hits, ignoring transient ghosts) is within `unambiguity_radius_px` of
+             the handoff trajectory — NEVER blocks because an **opponent** defender crossed in front!
       3. Preserves the linked track ID across long `> max_fill_gap_frames` (`> 6f`) gaps WITHOUT filling
          ghost interpolated bounding boxes (hiding boxes during occlusions/off-screen gaps while filling
          only short `<= max_fill_gap_frames` flicker seams).
@@ -714,10 +722,35 @@ def stitch_tracklets_osnet(
     # Step 2: Iterative pan-compensated OSNet Hungarian stitching
     stitch_boundaries: Dict[int, set] = {tid: set() for tid in work_hist}
     total_merges = 0
+    ball_boost_merges = 0
     unfilled_long_gaps = 0
     rejected_ambiguous = 0
     rejected_osnet = 0
     INF = 1e9
+    bpos_map = ball_positions or {}
+
+    def _dist_to_active_ball(f_q: int, bbox_q: List[float]) -> float:
+        best_d = 1e9
+        cx_q = 0.5 * (bbox_q[0] + bbox_q[2])
+        cy_q = 0.5 * (bbox_q[1] + bbox_q[3])
+        fy_q = float(bbox_q[3])
+        for df_b in (0, -step, step, -2 * step, 2 * step):
+            b_rec = bpos_map.get(f_q + df_b)
+            if b_rec is None or b_rec.get("predicted_only"):
+                continue
+            bc = b_rec.get("center")
+            if bc is None:
+                continue
+            bx_q, by_q = float(bc[0]), float(bc[1])
+            d_foot = math.hypot(cx_q - bx_q, fy_q - by_q)
+            d_box = math.hypot(
+                max(bbox_q[0], min(bbox_q[2], bx_q)) - bx_q,
+                max(bbox_q[1], min(bbox_q[3], by_q)) - by_q,
+            )
+            d_cand = min(d_foot, d_box, math.hypot(cx_q - bx_q, cy_q - by_q))
+            if d_cand < best_d:
+                best_d = d_cand
+        return best_d
 
     def _build_node(tid: int) -> Dict[str, Any]:
         fs = sorted(work_hist[tid].keys())
@@ -730,9 +763,12 @@ def stitch_tracklets_osnet(
             hs.append(max(1.0, b[3] - b[1]))
         v_end = _compute_pan_vel_per_frame(world_pts[-min(5, len(world_pts)):])
         mean_emb = _mean_norm_vec(work_iso_embs.get(tid, []))
+        b_start = work_hist[tid][fs[0]][1]
+        b_end = work_hist[tid][fs[-1]][1]
         return {
             "tid": tid,
             "role": work_roles[tid],
+            "n_hits": len(fs),
             "f_start": world_pts[0][0],
             "f_end": world_pts[-1][0],
             "w_start": (world_pts[0][1], world_pts[0][2]),
@@ -741,20 +777,24 @@ def stitch_tracklets_osnet(
             "h_start": float(np.median(hs[:min(5, len(hs))])),
             "h_end": float(np.median(hs[-min(5, len(hs)):])),
             "emb": mean_emb,
+            "ball_dist_start": _dist_to_active_ball(fs[0], b_start) if bpos_map else 1e9,
+            "ball_dist_end": _dist_to_active_ball(fs[-1], b_end) if bpos_map else 1e9,
         }
 
     for _iter in range(max_iterations):
-        # Index world centers per role per frame for fast 70px unambiguity lookup
+        # Index world centers per role per frame for SAME-TEAM-ONLY unambiguity lookup
+        # (never includes opponents; excludes tiny transient <8-hit ghost fragments from blocking real merges)
         role_frame_pos: Dict[str, Dict[int, List[Tuple[int, float, float]]]] = {}
         by_role: Dict[str, List[Dict[str, Any]]] = {}
         for tid in sorted(work_hist.keys()):
             nd = _build_node(tid)
             role = nd["role"]
             by_role.setdefault(role, []).append(nd)
-            rf_map = role_frame_pos.setdefault(role, {})
-            for f, (_, b, _) in work_hist[tid].items():
-                px, py = cum_pan.get(f, (0.0, 0.0))
-                rf_map.setdefault(f, []).append((tid, 0.5 * (b[0] + b[2]) + px, 0.5 * (b[1] + b[3]) + py))
+            if nd["n_hits"] >= 8:
+                rf_map = role_frame_pos.setdefault(role, {})
+                for f, (_, b, _) in work_hist[tid].items():
+                    px, py = cum_pan.get(f, (0.0, 0.0))
+                    rf_map.setdefault(f, []).append((tid, 0.5 * (b[0] + b[2]) + px, 0.5 * (b[1] + b[3]) + py))
 
         merges_this_iter = 0
         for role, nodes in by_role.items():
@@ -763,6 +803,7 @@ def stitch_tracklets_osnet(
                 continue
             nodes.sort(key=lambda x: x["f_start"])
             cost = np.full((n, n), INF, dtype=np.float64)
+            is_ball_boost_pair = np.zeros((n, n), dtype=bool)
             rf_map = role_frame_pos.get(role, {})
 
             for i in range(n):
@@ -780,23 +821,40 @@ def stitch_tracklets_osnet(
                     if not (0.72 <= h_ratio <= 1.38):
                         continue
 
-                    # Pan-compensated + velocity-extrapolated spatial gate
-                    pred_wx = a["w_end"][0] + a["v_end"][0] * float(gap_f)
-                    pred_wy = a["w_end"][1] + a["v_end"][1] * float(gap_f)
-                    wdist = math.hypot(pred_wx - b["w_start"][0], pred_wy - b["w_start"][1])
-                    spatial_gate = 45.0 + 6.0 * float(gap_f)
-                    if wdist > spatial_gate:
-                        continue
+                    # Check ball-carrier continuity boost (both endpoints within 40px of active ball across <=24f)
+                    ball_boost = (
+                        gap_f <= ball_boost_max_gap
+                        and a["ball_dist_end"] <= ball_boost_radius_px
+                        and b["ball_dist_start"] <= ball_boost_radius_px
+                    )
 
-                    # OSNet ReID cosine similarity gate (>= 0.78)
+                    # OSNet ReID cosine similarity gate
                     if a["emb"] is None or b["emb"] is None:
                         continue
                     cos_sim = float(np.dot(a["emb"], b["emb"]))
-                    if cos_sim < min_osnet_cos:
+                    req_cos = ball_boost_min_cos if ball_boost else min_osnet_cos
+                    if cos_sim < req_cos:
                         rejected_osnet += 1
                         continue
 
-                    # Unambiguity gate: no other same-role track within 70px world of handoff during gap
+                    # Pan-compensated spatial gate (use min of velocity-extrapolated & raw world distance
+                    # so sharp turns/tackles right before occlusion don't falsely reject the true player!)
+                    pred_wx = a["w_end"][0] + a["v_end"][0] * float(gap_f)
+                    pred_wy = a["w_end"][1] + a["v_end"][1] * float(gap_f)
+                    wdist_pred = math.hypot(pred_wx - b["w_start"][0], pred_wy - b["w_start"][1])
+                    wdist_raw = math.hypot(a["w_end"][0] - b["w_start"][0], a["w_end"][1] - b["w_start"][1])
+                    wdist = min(wdist_pred, wdist_raw)
+                    if ball_boost:
+                        spatial_gate = 135.0 + 6.0 * float(gap_f)
+                    elif cos_sim >= 0.88 and gap_f <= 16:
+                        spatial_gate = 95.0 + 6.0 * float(gap_f)
+                    else:
+                        spatial_gate = 45.0 + 6.0 * float(gap_f)
+                    if wdist > spatial_gate:
+                        continue
+
+                    # SAME-TEAM-ONLY Unambiguity gate: ONLY checks `rf_map` for `role` (same team/role).
+                    # Opponent crossings NEVER block stitching!
                     ambiguous = False
                     for f_check in range(a["f_end"], b["f_start"] + 1, step):
                         alpha = (f_check - a["f_end"]) / float(max(1, gap_f))
@@ -814,7 +872,9 @@ def stitch_tracklets_osnet(
                         rejected_ambiguous += 1
                         continue
 
-                    cost[i, j] = wdist + (1.0 - cos_sim) * 90.0
+                    boost_discount = -25.0 if ball_boost else 0.0
+                    cost[i, j] = max(0.0, wdist + (1.0 - cos_sim) * 90.0 + boost_discount)
+                    is_ball_boost_pair[i, j] = ball_boost
 
             row_ind, col_ind = linear_sum_assignment(cost)
             # Merge chains safely using union-find within this iteration
@@ -829,13 +889,15 @@ def stitch_tracklets_osnet(
             edges_ok = []
             for r, c in zip(row_ind, col_ind):
                 if cost[r, c] < INF * 0.5:
-                    edges_ok.append((nodes[r]["tid"], nodes[c]["tid"], nodes[r]["f_end"], nodes[c]["f_start"]))
+                    edges_ok.append((nodes[r]["tid"], nodes[c]["tid"], nodes[r]["f_end"], nodes[c]["f_start"], bool(is_ball_boost_pair[r, c])))
 
-            for ta, tb, fea, fsb in edges_ok:
+            for ta, tb, fea, fsb, was_boost in edges_ok:
                 ra, rb = _find(ta), _find(tb)
                 if ra == rb:
                     continue
                 parent[rb] = ra
+                if was_boost:
+                    ball_boost_merges += 1
                 stitch_boundaries.setdefault(ra, set()).add(fea)
                 stitch_boundaries.setdefault(ra, set()).add(fsb)
                 stitch_boundaries[ra].update(stitch_boundaries.pop(rb, set()))
@@ -886,6 +948,7 @@ def stitch_tracklets_osnet(
     return out_hist, work_roles, work_embs, stitch_boundaries, {
         "absorbed_dups": absorbed_dups,
         "osnet_merges": total_merges,
+        "ball_boost_merges": ball_boost_merges,
         "unfilled_long_gaps": unfilled_long_gaps,
         "rejected_ambiguous": rejected_ambiguous,
         "rejected_osnet": rejected_osnet,

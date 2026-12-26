@@ -240,15 +240,22 @@ def suppress_static_world_objects(
                 continue
 
             if is_wasb:
-                # WASB mode: use green pitch_top_profile (`cy >= top_y`) instead of a blunt 12% top crop
-                # so top-touchline play is never clipped, while still rejecting ad-board/crowd peaks above
-                # the green turf line and bottom UI chrome (`> 0.91 * h_img`).
+                # WASB mode:
+                # - Top edge: use green pitch_top_profile (`cy >= top_y`) instead of a blunt 12% top crop
+                #   so far top-touchline play is never clipped while ad-board/crowd peaks stay blocked.
+                # - Bottom edge: strictly enforce bottom 12% UI bar mask (`cy >= 0.88 * h_img`), plus
+                #   suppress low-conf (`< 0.35`) WASB bottom-edge bleed (`cy >= 0.865 * h_img`, kills 00:04 UI blip).
+                c_conf = float(c.get("conf", 0.5))
+                in_bottom_ui = (cy >= ui_bot_y) or (cy >= 0.865 * float(h_img) and c_conf < 0.35)
+                if in_bottom_ui and not in_throw_hands:
+                    apron_rejects += 1
+                    continue
                 if prof is not None:
-                    if (cy < top_y or cy > 0.91 * float(h_img)) and not in_throw_hands:
+                    if cy < top_y and not in_throw_hands:
                         apron_rejects += 1
                         continue
                 else:
-                    if (cy < 0.08 * float(h_img) or cy > 0.91 * float(h_img)) and not in_throw_hands:
+                    if cy < 0.08 * float(h_img) and not in_throw_hands:
                         apron_rejects += 1
                         continue
             else:
@@ -378,6 +385,7 @@ def suppress_static_world_objects(
         static_zones.append((ch[0][0] - 20, ch[-1][0] + 20, float(np.median([x[2] for x in ch])), float(np.median([x[3] for x in ch]))))
 
     filtered: Dict[int, List[Dict[str, Any]]] = {}
+    stray_outlier_rejects = 0
     for f_idx in frame_order:
         kept: List[Dict[str, Any]] = []
         for ci, c in enumerate(stage1.get(f_idx, [])):
@@ -394,10 +402,46 @@ def suppress_static_world_objects(
             kept.append(c)
         filtered[f_idx] = kept
 
+    # v12 WASB 1-frame stray-outlier suppressor:
+    # Reject isolated 1-frame detections jumping > 120px off the local trajectory with no confirming
+    # detection within <= 4 video frames (allowing realistic <= 150px fast-shot displacement over 4f,
+    # while eliminating empty-grass stray dots like 00:49).
+    if is_wasb:
+        cleaned_wasb: Dict[int, List[Dict[str, Any]]] = {}
+        for f_idx in frame_order:
+            cands_f = filtered.get(f_idx, [])
+            if not cands_f:
+                cleaned_wasb[f_idx] = []
+                continue
+            kept_w: List[Dict[str, Any]] = []
+            for c in cands_f:
+                if c.get("in_throw_hands"):
+                    kept_w.append(c)
+                    continue
+                wx_c, wy_c = float(c["wx"]), float(c["wy"])
+                has_confirm = False
+                for df_n in range(-4, 5):
+                    if df_n == 0:
+                        continue
+                    gate_n = 120.0 if abs(df_n) <= 2 else 155.0
+                    for nc in filtered.get(f_idx + df_n, []):
+                        if math.hypot(float(nc["wx"]) - wx_c, float(nc["wy"]) - wy_c) <= gate_n:
+                            has_confirm = True
+                            break
+                    if has_confirm:
+                        break
+                if has_confirm:
+                    kept_w.append(c)
+                else:
+                    stray_outlier_rejects += 1
+            cleaned_wasb[f_idx] = kept_w
+        filtered = cleaned_wasb
+
     return filtered, {
         "ref_rejects": ref_rejects,
         "apron_rejects": apron_rejects,
         "spare_ball_rejects": spare_ball_rejects,
+        "stray_outlier_rejects": stray_outlier_rejects,
     }
 
 
@@ -935,6 +979,16 @@ def solve_global_ball_dag(
                     consider("GROUND_ROLL", 4.0 + 0.55 * pred_err + 0.5 * df)
             elif df <= 8 and dist <= 40.0 + 12.0 * df:
                 consider("GROUND_ROLL", 12.0 + 0.65 * dist)
+            # v12 WASB short dribble/possession occlusion bridge:
+            # - <= 12 video frames (<= 185px, <= 24 px/f): smoothly bridges short dribble/pass occlusions
+            # - 13..24 video frames (<= 150px, <= 12 px/f): bridges tight low-speed possession occlusions
+            if is_wasb and 1 <= df <= 12 and dist <= 185.0 and avg_spd <= 24.0:
+                consider("GROUND_ROLL", 10.0 + 0.22 * dist + 0.35 * df, {"damped_occ": True})
+            elif is_wasb and 13 <= df <= 24 and dist <= 150.0 and avg_spd <= 12.0:
+                consider("GROUND_ROLL", 14.0 + 0.22 * dist + 0.35 * df, {"damped_occ": True})
+        elif is_wasb and 25 <= df <= 36 and dist <= 120.0 and avg_spd <= 4.5:
+            # Stationary/slow-shielding player occlusion (<= 9px per strided step -> zero teleports!)
+            consider("GROUND_ROLL", 16.0 + 0.22 * dist + 0.35 * df, {"damped_occ": True})
 
         # 2. AERIAL_PARABOLA (Amendment #4: strictly df <= 45 video frames, g in [0.12, 0.70])
         if 4 <= df <= 45:
@@ -1253,14 +1307,28 @@ def reconstruct_physics_trajectory(
         bw = ((pa["bbox"][2] - pa["bbox"][0]) + (pb["bbox"][2] - pb["bbox"][0])) * 0.5
         bh = ((pa["bbox"][3] - pa["bbox"][1]) + (pb["bbox"][3] - pb["bbox"][1])) * 0.5
 
-        if etype == "GROUND_ROLL" and gap <= 24:
+        if etype == "GROUND_ROLL" and (gap <= 24 or (bool(edge.get("damped_occ")) and gap <= 36)):
+            # Smooth damped Hermite blend for short <=10f dribble occlusions, linear drag for longer rolls
+            use_damped = bool(edge.get("damped_occ")) or (gap <= 10 and len(tr.points) >= 2 and len(nxt.points) >= 2)
             for fm in range(fa + 1, fb):
                 if fm not in frame_set or tracked[fm] is not None:
                     continue
                 alpha = (fm - fa) / float(gap)
                 pxm, pym = cum_pan.get(fm, (0.0, 0.0))
-                mx = (pa["wx"] + alpha * (pb["wx"] - pa["wx"])) - pxm
-                my = (pa["wy"] + alpha * (pb["wy"] - pa["wy"])) - pym
+                if use_damped:
+                    # Cubic Hermite with 0.5x damped endpoint tangents -> smooth curve, zero overshoot!
+                    h00 = 2.0 * alpha**3 - 3.0 * alpha**2 + 1.0
+                    h10 = alpha**3 - 2.0 * alpha**2 + alpha
+                    h01 = -2.0 * alpha**3 + 3.0 * alpha**2
+                    h11 = alpha**3 - alpha**2
+                    m0x, m0y = tr.v_end[0] * gap * 0.5, tr.v_end[1] * gap * 0.5
+                    m1x, m1y = nxt.v_start[0] * gap * 0.5, nxt.v_start[1] * gap * 0.5
+                    wx_m = h00 * pa["wx"] + h10 * m0x + h01 * pb["wx"] + h11 * m1x
+                    wy_m = h00 * pa["wy"] + h10 * m0y + h01 * pb["wy"] + h11 * m1y
+                    mx, my = wx_m - pxm, wy_m - pym
+                else:
+                    mx = (pa["wx"] + alpha * (pb["wx"] - pa["wx"])) - pxm
+                    my = (pa["wy"] + alpha * (pb["wy"] - pa["wy"])) - pym
                 tracked[fm] = {
                     "center": [float(mx), float(my)],
                     "conf": float(min(pa.get("conf", 0.4), pb.get("conf", 0.4)) * 0.75),
@@ -1303,7 +1371,7 @@ def reconstruct_physics_trajectory(
             # Verified <35 deg launch or short carry: preserve continuous segment across brief motion-blur kick
             # (strictly <= 26f AND avg speed <= 48 px/video_frame -> max step <= 96px @ stride=2, zero teleports!)
             avg_step_spd = dist_w / float(max(1, gap))
-            max_gap_fill = (30 if dist_w <= 120.0 else 16) if edge.get("subtype") == "carry" else 26
+            max_gap_fill = (36 if dist_w <= 120.0 else 16) if edge.get("subtype") == "carry" else 26
             if gap <= max_gap_fill and avg_step_spd <= 48.0 and dist_w <= 540.0:
                 st_label = "CARRIER_OCCLUDED" if edge.get("subtype") == "carry" else "INTERP_LAUNCH"
                 for fm in range(fa + 1, fb):
