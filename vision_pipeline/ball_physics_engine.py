@@ -177,18 +177,23 @@ def suppress_static_world_objects(
     throw_in_frames: Optional[Set[int]] = None,
     static_speed_thresh: float = 1.5,
     min_static_hits: int = 6,
+    source: str = "yolo",
 ) -> Tuple[Dict[int, List[Dict[str, Any]]], Dict[str, int]]:
     """
-    Amendment #2 + v10 UI-mask compliant static world-object & apron suppressor:
+    Amendment #2 + v10/v11 static world-object & apron suppressor:
       1. Always rejects top 70% of REF boxes.
-      2. Hard-rejects detections in top 12% / bottom 12% UI overlay bands OR above the playable
-         green-pitch mask (`cy < pitch_top_y(cx) + 4`) UNLESS inside a throw-in player's hand crop.
+      2. In `source="yolo"` mode: hard-rejects top/bottom 12% UI overlay bands OR above
+         `pitch_top_y(cx) + 4` unless in throw-in hands.
+         In `source="wasb"` mode: relies on green `pitch_top_profile` (`cy < top_y - 10`) instead of
+         a blunt 12% top crop so far top-touchline play is never clipped, while still filtering crowd /
+         ad-board false peaks and bottom media chrome (`cy > 0.91 * h_img`).
       3. Links consecutive detections with small frame-to-frame world speed and suppresses any
          persistent static chain whose median consecutive world speed is `< 1.5 px/video_frame`
-         (immune to slow cumulative pan drift!) and does not launch into play from a player.
+         (preserving balls held at a player's feet on playable pitch in `source="wasb"` mode).
     """
     profiles = pitch_top_profiles or {}
     ti_frames = throw_in_frames or set()
+    is_wasb = str(source).lower() == "wasb"
     ui_top_y = 0.12 * float(h_img)
     ui_bot_y = 0.88 * float(h_img)
     ref_rejects = 0
@@ -234,18 +239,31 @@ def suppress_static_world_objects(
                 ref_rejects += 1
                 continue
 
-            # Hard-reject top 12% / bottom 12% UI overlay zones unless on playable green pitch or throw-in hands
-            in_ui_band = (cy < ui_top_y) or (cy > ui_bot_y)
-            on_playable_pitch = (prof is not None) and (cy >= top_y + 4.0) and (cy <= 0.90 * float(h_img))
-            if in_ui_band and (not on_playable_pitch) and (not in_throw_hands):
-                apron_rejects += 1
-                continue
+            if is_wasb:
+                # WASB mode: use green pitch_top_profile (`cy >= top_y`) instead of a blunt 12% top crop
+                # so top-touchline play is never clipped, while still rejecting ad-board/crowd peaks above
+                # the green turf line and bottom UI chrome (`> 0.91 * h_img`).
+                if prof is not None:
+                    if (cy < top_y or cy > 0.91 * float(h_img)) and not in_throw_hands:
+                        apron_rejects += 1
+                        continue
+                else:
+                    if (cy < 0.08 * float(h_img) or cy > 0.91 * float(h_img)) and not in_throw_hands:
+                        apron_rejects += 1
+                        continue
+            else:
+                # Hard-reject top 12% / bottom 12% UI overlay zones unless on playable green pitch or throw-in hands
+                in_ui_band = (cy < ui_top_y) or (cy > ui_bot_y)
+                on_playable_pitch = (prof is not None) and (cy >= top_y + 4.0) and (cy <= 0.90 * float(h_img))
+                if in_ui_band and (not on_playable_pitch) and (not in_throw_hands):
+                    apron_rejects += 1
+                    continue
 
-            # Hard-reject above playable green-pitch mask (including muted sideline apron up to touchline)
-            # unless directly inside a touchline throw-in player's upper-body/hand crop
-            if prof is not None and cy < (top_y + 4.0) and not in_throw_hands:
-                apron_rejects += 1
-                continue
+                # Hard-reject above playable green-pitch mask (including muted sideline apron up to touchline)
+                # unless directly inside a touchline throw-in player's upper-body/hand crop
+                if prof is not None and cy < (top_y + 4.0) and not in_throw_hands:
+                    apron_rejects += 1
+                    continue
 
             c_copy = dict(c)
             c_copy["wx"] = cx + px
@@ -342,6 +360,19 @@ def suppress_static_world_objects(
         if player_kicking_away:
             continue
 
+        # In WASB mode, preserve a live ball held stationary at an outfield player's feet well inside
+        # playable turf (spare balls sit on the sideline apron away from players).
+        if is_wasb:
+            near_feet_on_pitch = 0
+            for f_c, ci_c, _, _, _, _ in ch:
+                cand_c = stage1[f_c][ci_c]
+                prof_c = profiles.get(f_c)
+                ty_c = pitch_top_y_at(prof_c, cand_c["cx"], w_img) if prof_c is not None else 0.0
+                if cand_c.get("dist_nearest_player", 999.0) <= 38.0 and (prof_c is None or cand_c["cy"] >= ty_c + 14.0):
+                    near_feet_on_pitch += 1
+            if near_feet_on_pitch >= 0.5 * len(ch):
+                continue
+
         for item in ch:
             suppressed_keys.add((item[0], item[1]))
         static_zones.append((ch[0][0] - 20, ch[-1][0] + 20, float(np.median([x[2] for x in ch])), float(np.median([x[3] for x in ch]))))
@@ -413,6 +444,7 @@ def build_physics_tracklets(
     cum_pan: Dict[int, Tuple[float, float]],
     max_intra_gap: int = 8,
     min_open_turf_single_conf: float = 0.35,
+    source: str = "yolo",
 ) -> Tuple[List[BallTracklet], Dict[str, int]]:
     """
     Stage A/B: Links filtered candidates into physics-strict ball tracklets under Newton's 1st Law
@@ -573,7 +605,7 @@ def build_physics_tracklets(
 
         foot_locked = False
         foot_lock_pid: Optional[int] = None
-        if foot_hits_by_pid and len(pts) >= 2:
+        if str(source).lower() != "wasb" and foot_hits_by_pid and len(pts) >= 2:
             top_pid, top_cnt = max(foot_hits_by_pid.items(), key=lambda kv: kv[1])
             foot_frac = top_cnt / float(len(pts))
             med_rel_spd = float(np.median(rel_speeds)) if rel_speeds else 0.0
@@ -809,6 +841,7 @@ def solve_global_ball_dag(
     h_img: int = 1040,
     restart_frames: Optional[List[int]] = None,
     throw_in_frames: Optional[Set[int]] = None,
+    source: str = "yolo",
 ) -> Tuple[List[BallTracklet], List[Dict[str, Any]], Dict[str, int]]:
     """
     Global offline Viterbi / DAG solver over physics tracklets with 4 legal transition types:
@@ -824,6 +857,7 @@ def solve_global_ball_dag(
     profiles = pitch_top_profiles or {}
     r_frames = restart_frames or []
     ti_frames = throw_in_frames or set()
+    is_wasb = str(source).lower() == "wasb"
 
     def _players_near_world(f_idx: int, wx: float, wy: float, radius: float = 60.0) -> List[Tuple[int, float, float, float]]:
         px, py = cum_pan.get(f_idx, (0.0, 0.0))
@@ -855,7 +889,15 @@ def solve_global_ball_dag(
 
     def _eval_edge(a: BallTracklet, b: BallTracklet) -> Optional[Dict[str, Any]]:
         df = b.f_start - a.f_end
-        if df <= 0:
+        if df < 0:
+            return None
+        # Allow a 0-frame boundary handoff (a.f_end == b.f_start) when a sharp kick/turn split two tracklets
+        # on the exact same frame within 65px (e.g., Diomande dribble -> shot at f=2178).
+        if df == 0:
+            if len(a.points) >= 2 and len(b.points) >= 2:
+                d0 = math.hypot(b.w_start[0] - a.w_end[0], b.w_start[1] - a.w_end[1])
+                if d0 <= 65.0:
+                    return {"type": "GROUND_ROLL", "cost": float(4.0 + 0.35 * d0), "df": 0}
             return None
 
         dx = b.w_start[0] - a.w_end[0]
@@ -915,8 +957,8 @@ def solve_global_ball_dag(
                 near_start = _players_near_world(b.f_start, b.w_start[0], b.w_start[1], radius=62.0)
                 end_tids = {h[0] for h in near_end}
                 shared_tids = [h for h in near_start if h[0] in end_tids]
-                # 3a. Same-player carry / occlusion
-                if shared_tids and avg_spd <= 16.0:
+                # 3a. Same-player carry / occlusion (allow stride-width foot-to-foot shift on short df!)
+                if shared_tids and (avg_spd <= 16.0 or (df <= 6 and dist <= 65.0)):
                     consider("PLAYER_MEDIATED", 8.0 + 0.35 * dist + 0.6 * df, {"subtype": "carry", "player_tid": shared_tids[0][0]})
                 # 3b. Player kick / throw launch into T_j
                 elif avg_spd <= 52.0:
@@ -957,13 +999,16 @@ def solve_global_ball_dag(
                 and (b.open_turf_ratio >= 0.25 or len(b.points) >= 3)
             )
             # Tighten non-restart BALL_CHANGE re-acquisition edges (df >= 8):
-            # short (< 6 detections) or foot-heavy (foot_ratio > 0.5) tracklets can NEVER be entered via > 300px world jump!
+            # short (< 6 detections) or (in YOLO mode) foot-heavy (foot_ratio > 0.5) tracklets
+            # can NEVER be entered via > 300px world jump! (In WASB mode, 3-frame temporal model
+            # already distinguishes moving balls from cleats, so do NOT block real dribbles on foot_ratio.)
+            noisy_target = (len(b.points) < 6) if is_wasb else (len(b.points) < 6 or b.foot_ratio > 0.5)
             block_far_noisy_reacquire = (
                 (not has_restart)
                 and (not is_throw_hands)
                 and df >= 8
                 and dist > 300.0
-                and (len(b.points) < 6 or b.foot_ratio > 0.5)
+                and noisy_target
             )
             if (not block_far_noisy_reacquire) and (
                 has_restart or boundary_exit or is_throw_hands or is_long_break or is_reacquire_midgap
@@ -983,7 +1028,7 @@ def solve_global_ball_dag(
 
     for i in range(n_all):
         for j in range(i + 1, n_all):
-            if tracklets[j].f_start <= tracklets[i].f_end:
+            if tracklets[j].f_start < tracklets[i].f_end:
                 continue
             edge = _eval_edge(tracklets[i], tracklets[j])
             if edge is None or edge["type"] == "BALL_CHANGE":
@@ -996,8 +1041,8 @@ def solve_global_ball_dag(
     surviving: List[BallTracklet] = []
     cleat_tracklets_killed = 0
     for idx_t, t in enumerate(tracklets):
-        # Amendment #3: delete ONLY isolated foot_locked tracklets (no open-turf in AND no open-turf out)
-        if t.foot_locked and (not has_open_in[idx_t]) and (not has_open_out[idx_t]):
+        # Amendment #3: delete ONLY isolated foot_locked tracklets in YOLO mode (disabled in WASB mode!)
+        if (not is_wasb) and t.foot_locked and (not has_open_in[idx_t]) and (not has_open_out[idx_t]):
             cleat_tracklets_killed += 1
             continue
         surviving.append(t)
@@ -1015,7 +1060,7 @@ def solve_global_ball_dag(
 
     for j in range(m):
         for i in range(j):
-            if surviving[j].f_start <= surviving[i].f_end:
+            if surviving[j].f_start < surviving[i].f_end:
                 continue
             edge = _eval_edge(surviving[i], surviving[j])
             if edge is None:
@@ -1258,7 +1303,7 @@ def reconstruct_physics_trajectory(
             # Verified <35 deg launch or short carry: preserve continuous segment across brief motion-blur kick
             # (strictly <= 26f AND avg speed <= 48 px/video_frame -> max step <= 96px @ stride=2, zero teleports!)
             avg_step_spd = dist_w / float(max(1, gap))
-            max_gap_fill = 16 if edge.get("subtype") == "carry" else 26
+            max_gap_fill = (30 if dist_w <= 120.0 else 16) if edge.get("subtype") == "carry" else 26
             if gap <= max_gap_fill and avg_step_spd <= 48.0 and dist_w <= 540.0:
                 st_label = "CARRIER_OCCLUDED" if edge.get("subtype") == "carry" else "INTERP_LAUNCH"
                 for fm in range(fa + 1, fb):
@@ -1395,6 +1440,7 @@ def solve_ball_trajectory(
     h_img: int = 1040,
     restart_frames: Optional[List[int]] = None,
     throw_in_frames: Optional[Set[int]] = None,
+    source: str = "yolo",
 ) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Dict[str, Any]]:
     """Top-level entry point running all 4 offline physics stages."""
     if not frame_order:
@@ -1408,6 +1454,7 @@ def solve_ball_trajectory(
             "ref_rejects": 0,
             "cleat_tracklets_killed": 0,
             "max_step_world_jump_px": 0.0,
+            "ball_physics_source": source,
         }
 
     filtered, sup_stats = suppress_static_world_objects(
@@ -1419,6 +1466,7 @@ def solve_ball_trajectory(
         w_img=w_img,
         h_img=h_img,
         throw_in_frames=throw_in_frames,
+        source=source,
     )
 
     tracklets, tr_stats = build_physics_tracklets(
@@ -1426,6 +1474,7 @@ def solve_ball_trajectory(
         filtered_candidates=filtered,
         player_data_by_frame=player_data_by_frame,
         cum_pan=cum_pan,
+        source=source,
     )
 
     selected, edges, dag_stats = solve_global_ball_dag(
@@ -1437,6 +1486,7 @@ def solve_ball_trajectory(
         h_img=h_img,
         restart_frames=restart_frames,
         throw_in_frames=throw_in_frames,
+        source=source,
     )
 
     tracked, rec_stats = reconstruct_physics_trajectory(

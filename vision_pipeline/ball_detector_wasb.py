@@ -486,23 +486,40 @@ def decode_wasb_heatmap_peaks(
     return peaks[:max_peaks]
 
 
-def load_external_ball_json(json_path: Path) -> Dict[int, List[Dict[str, Any]]]:
+def load_external_ball_json(
+    json_path: Path,
+    video_w: Optional[int] = None,
+    video_h: Optional[int] = None,
+    frame_order: Optional[List[int]] = None,
+    max_cands_per_frame: int = 8,
+) -> Dict[int, List[Dict[str, Any]]]:
     """
     Loads precomputed 3-frame WASB-SBDT / external ball candidates from `--ball-json`.
     Supports both the v10 canonical schema:
       `{"video_fps": 30.0, "frames": {"0": [{"x": 912.4, "y": 410.2, "conf": 0.91}], ...}}`
     and legacy flat dicts:
       `{"0": [{"cx": 912.4, "cy": 410.2, "conf": 0.91}], ...}`
+
+    Also enforces:
+      - Auto-rescaling if raw `512x288` heatmap coordinates are detected for a `>= 1000px` video.
+      - Nearest `±1`-frame alignment when `frame_order` is strided (e.g. `stride=2`), recovering
+        1-frame misses on odd frames and `f=0` (when JSON starts at `f=1`).
     """
     raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
     frames_dict = raw["frames"] if (isinstance(raw, dict) and "frames" in raw and isinstance(raw["frames"], dict)) else raw
     out: Dict[int, List[Dict[str, Any]]] = {}
+    all_xs: List[float] = []
+    all_ys: List[float] = []
     for k, items in frames_dict.items():
+        if not str(k).lstrip("-").isdigit():
+            continue
         f_idx = int(k)
         cands = []
         for it in items or []:
             cx = float(it["cx"] if "cx" in it else it["x"])
             cy = float(it["cy"] if "cy" in it else it["y"])
+            all_xs.append(cx)
+            all_ys.append(cy)
             conf = float(it.get("conf", 0.5))
             bbox = list(it["bbox"]) if "bbox" in it else [cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0]
             cands.append({
@@ -515,6 +532,53 @@ def load_external_ball_json(json_path: Path) -> Dict[int, List[Dict[str, Any]]]:
                 "source": str(it.get("source", "wasb_json")),
             })
         out[f_idx] = cands
+
+    # Auto-rescale guard: detect unscaled 512x288 heatmap coords and rescale to (video_w, video_h)
+    if (
+        video_w is not None
+        and video_h is not None
+        and video_w >= 1000
+        and video_h >= 600
+        and len(all_xs) >= 5
+        and max(all_xs) <= 520.0
+        and max(all_ys) <= 296.0
+    ):
+        sx = float(video_w) / 512.0
+        sy = float(video_h) / 288.0
+        logger.warning(
+            "Detected unscaled 512x288 coordinates in %s (max=%.1fx%.1f) -> rescaling by (%.3f, %.3f) to %dx%d",
+            json_path, max(all_xs), max(all_ys), sx, sy, video_w, video_h,
+        )
+        for cands in out.values():
+            for c in cands:
+                c["cx"] *= sx
+                c["cy"] *= sy
+                c["bbox"] = [c["cx"] - 7.0, c["cy"] - 7.0, c["cx"] + 7.0, c["cy"] + 7.0]
+                c["bw"] = 14.0
+                c["bh"] = 14.0
+
+    # Nearest +-1 frame fallback alignment for strided pipelines (only when target frame has no detections,
+    # e.g. f=0 when JSON starts at f=1 or isolated 1-frame dropouts — never pollutes exact-frame detections!)
+    if frame_order is not None:
+        aligned: Dict[int, List[Dict[str, Any]]] = {}
+        for f in frame_order:
+            fi = int(f)
+            exact = out.get(fi, [])
+            if exact:
+                aligned[fi] = [dict(c) for c in exact[:max_cands_per_frame]]
+                continue
+            merged: List[Dict[str, Any]] = []
+            for nf in (fi - 1, fi + 1):
+                for nc in out.get(nf, []):
+                    if any(((nc["cx"] - mc["cx"]) ** 2 + (nc["cy"] - mc["cy"]) ** 2) ** 0.5 <= 16.0 for mc in merged):
+                        continue
+                    nc_copy = dict(nc)
+                    nc_copy["conf"] = float(nc["conf"]) * 0.95
+                    merged.append(nc_copy)
+            merged.sort(key=lambda d: float(d.get("conf", 0.0)), reverse=True)
+            aligned[fi] = merged[:max_cands_per_frame]
+        return aligned
+
     return out
 
 

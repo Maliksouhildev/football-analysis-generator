@@ -880,6 +880,50 @@ class TestTrackerUpgrades(unittest.TestCase):
         self.assertEqual(dropped2, 0)
         self.assertEqual([t.tid for t in out_sel2], [10, 13, 12])
 
+    def test_wasb_source_mode_keeps_dribbles_and_aligns_pm1_frames(self):
+        # 1) load_external_ball_json auto-rescales 512x288 coords & aligns odd +-1 frames onto strided even frame_order
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "unscaled_wasb.json"
+            payload = {
+                "video_fps": 30.0,
+                "frames": {
+                    str(f): [{"x": 256.0 + f, "y": 144.0, "conf": 0.85}]
+                    for f in (1, 3, 5, 7, 9)
+                },
+            }
+            jp.write_text(json.dumps(payload), encoding="utf-8")
+            aligned = load_external_ball_json(jp, video_w=1920, video_h=1040, frame_order=[0, 2, 4, 6, 8])
+            self.assertTrue(len(aligned[0]) >= 1)
+            self.assertAlmostEqual(aligned[0][0]["cx"], (257.0 * 1920.0 / 512.0), delta=2.0)
+            self.assertAlmostEqual(aligned[0][0]["cy"], (144.0 * 1040.0 / 288.0), delta=2.0)
+
+        # 2) source="wasb" preserves a real foot-zone dribble (foot_ratio=1.0) AND top-touchline play inside top 12%
+        #    (y=112 >= top_y=110, which YOLO's 12% top mask at 124.8px + top_y+4 rejects!) while STILL suppressing
+        #    sideline spare balls above top_y!
+        frames = list(range(0, 26, 2))
+        cum_pan = {f: (0.0, 0.0) for f in frames}
+        profiles = {f: np.full(32, 110.0, dtype=np.float32) for f in frames}  # pitch top inside top 12% (< 124.8px)!
+        players = {
+            f: [{"tid": 25, "bbox": [500.0 + f * 4.0 - 15.0, 25.0, 500.0 + f * 4.0 + 15.0, 114.0], "kit_bucket": "LIGHT"}]
+            for f in frames
+        }
+        raw_cands = {
+            f: [
+                # Real ball right at player's feet at y=112 (top_y + 2px, inside top 12% < 124.8px!)
+                {"cx": 500.0 + f * 4.0, "cy": 112.0, "conf": 0.72, "bbox": [493 + f * 4, 105, 507 + f * 4, 119]},
+                # Sideline spare ball sitting static at y=70 (well above top_y) -> MUST be suppressed!
+                {"cx": 200.0, "cy": 70.0, "conf": 0.90, "bbox": [193, 63, 207, 77]},
+            ]
+            for f in frames
+        }
+        tracked_yolo, stats_yolo = solve_ball_trajectory(frames, raw_cands, players, cum_pan, profiles, w_img=1920, h_img=1040, source="yolo")
+        tracked_wasb, stats_wasb = solve_ball_trajectory(frames, raw_cands, players, cum_pan, profiles, w_img=1920, h_img=1040, source="wasb")
+        self.assertEqual(stats_yolo["coverage_pct"], 0.0)
+        self.assertGreaterEqual(stats_wasb["coverage_pct"], 90.0)
+        self.assertEqual(stats_wasb["cleat_tracklets_killed"], 0)
+        self.assertGreater(stats_wasb["apron_rejects"], 0)
+        self.assertAlmostEqual(tracked_wasb[10]["center"][1], 112.0, delta=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

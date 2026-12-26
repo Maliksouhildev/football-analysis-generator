@@ -1734,53 +1734,14 @@ def run_full_pipeline(
                 throw_in_frames.add(f_k)
 
     ball_backend_used = ball_backend
-    if reuse_ball_cache is not None and Path(reuse_ball_cache).is_file():
-        logger.info("Pass 2A: Reusing precomputed ball candidates from %s ...", reuse_ball_cache)
-        with open(reuse_ball_cache, "rb") as fh_b:
-            b_cache = pickle.load(fh_b)
-        raw_ball_candidates = b_cache["raw_ball_candidates"]
-        pitch_top_profiles = b_cache.get("pitch_top_profiles", {})
-        ext_stats = dict(b_cache.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img}))
-        ball_backend_used = str(ext_stats.get("backend", b_cache.get("ball_backend", ball_backend)))
-        if fuse_ball_cache is not None and Path(fuse_ball_cache).is_file():
-            logger.info("Pass 2A: Fusing secondary ball cache %s -> HYBRID (WASB + YOLO)...", fuse_ball_cache)
-            with open(fuse_ball_cache, "rb") as fh_f:
-                f_cache = pickle.load(fh_f)
-            raw_ball_candidates = _merge_hybrid_ball_candidates(
-                raw_ball_candidates, f_cache["raw_ball_candidates"], sorted_f_keys
-            )
-            if not pitch_top_profiles:
-                pitch_top_profiles = f_cache.get("pitch_top_profiles", {})
-            ext_stats["backend"] = f"hybrid_{ball_backend_used}_yolo"
-            ball_backend_used = ext_stats["backend"]
-        # Save combined v9 cache to out_dir for <3s future tuning
-        cache_out = out_dir / "pass12_cache.pkl"
-        with open(cache_out, "wb") as fh:
-            pickle.dump(
-                {
-                    "fps": fps,
-                    "w_img": w_img,
-                    "h_img": h_img,
-                    "stride": stride,
-                    "cut_frame": cut_frame,
-                    "player_tracker": player_tracker_used,
-                    "ball_backend": ball_backend_used,
-                    "raw_track_history": dict(raw_track_history),
-                    "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
-                    "raw_track_embs": {k: dict(v) for k, v in raw_track_embs.items()},
-                    "isolated_obs_by_tid": {k: dict(v) for k, v in isolated_obs_by_tid.items()},
-                    "cum_pan": cum_pan,
-                    "raw_ball_candidates": raw_ball_candidates,
-                    "pitch_top_profiles": pitch_top_profiles,
-                    "ext_stats": ext_stats,
-                },
-                fh,
-                protocol=pickle.HIGHEST_PROTOCOL,
-            )
-        logger.info("Saved combined v9 Pass 1 + Pass 2A cache -> %s", cache_out)
-    elif ball_json is not None and Path(ball_json).is_file():
-        logger.info("Pass 2A: Loading precomputed external 3-frame ball detections from %s (bypassing YOLO)...", ball_json)
-        raw_ball_candidates = load_external_ball_json(Path(ball_json))
+    if ball_json is not None and Path(ball_json).is_file():
+        logger.info("Pass 2A: Force-loading external 3-frame WASB ball detections from %s (overriding cached ball detections, aligning +-1f)...", ball_json)
+        raw_ball_candidates = load_external_ball_json(
+            Path(ball_json),
+            video_w=w_img,
+            video_h=h_img,
+            frame_order=sorted_f_keys,
+        )
         if cache_data is not None and "pitch_top_profiles" in cache_data:
             pitch_top_profiles = cache_data["pitch_top_profiles"]
         else:
@@ -1826,6 +1787,50 @@ def run_full_pipeline(
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
         logger.info("Saved --ball-json Pass 1 + Pass 2A cache -> %s", cache_out)
+    elif reuse_ball_cache is not None and Path(reuse_ball_cache).is_file():
+        logger.info("Pass 2A: Reusing precomputed ball candidates from %s ...", reuse_ball_cache)
+        with open(reuse_ball_cache, "rb") as fh_b:
+            b_cache = pickle.load(fh_b)
+        raw_ball_candidates = b_cache["raw_ball_candidates"]
+        pitch_top_profiles = b_cache.get("pitch_top_profiles", {})
+        ext_stats = dict(b_cache.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img}))
+        ball_backend_used = str(ext_stats.get("backend", b_cache.get("ball_backend", ball_backend)))
+        if fuse_ball_cache is not None and Path(fuse_ball_cache).is_file():
+            logger.info("Pass 2A: Fusing secondary ball cache %s -> HYBRID (WASB + YOLO)...", fuse_ball_cache)
+            with open(fuse_ball_cache, "rb") as fh_f:
+                f_cache = pickle.load(fh_f)
+            raw_ball_candidates = _merge_hybrid_ball_candidates(
+                raw_ball_candidates, f_cache["raw_ball_candidates"], sorted_f_keys
+            )
+            if not pitch_top_profiles:
+                pitch_top_profiles = f_cache.get("pitch_top_profiles", {})
+            ext_stats["backend"] = f"hybrid_{ball_backend_used}_yolo"
+            ball_backend_used = ext_stats["backend"]
+        # Save combined v9 cache to out_dir for <3s future tuning
+        cache_out = out_dir / "pass12_cache.pkl"
+        with open(cache_out, "wb") as fh:
+            pickle.dump(
+                {
+                    "fps": fps,
+                    "w_img": w_img,
+                    "h_img": h_img,
+                    "stride": stride,
+                    "cut_frame": cut_frame,
+                    "player_tracker": player_tracker_used,
+                    "ball_backend": ball_backend_used,
+                    "raw_track_history": dict(raw_track_history),
+                    "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
+                    "raw_track_embs": {k: dict(v) for k, v in raw_track_embs.items()},
+                    "isolated_obs_by_tid": {k: dict(v) for k, v in isolated_obs_by_tid.items()},
+                    "cum_pan": cum_pan,
+                    "raw_ball_candidates": raw_ball_candidates,
+                    "pitch_top_profiles": pitch_top_profiles,
+                    "ext_stats": ext_stats,
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        logger.info("Saved combined v9 Pass 1 + Pass 2A cache -> %s", cache_out)
     elif cache_data is not None and "raw_ball_candidates" in cache_data:
         raw_ball_candidates = cache_data["raw_ball_candidates"]
         pitch_top_profiles = cache_data.get("pitch_top_profiles", {})
@@ -1936,6 +1941,7 @@ def run_full_pipeline(
             )
         logger.info("Saved v9 Pass 1 + Pass 2A raw-candidate cache -> %s", cache_out)
 
+    ball_physics_source = "wasb" if ("wasb" in str(ball_backend_used).lower() and "hybrid" not in str(ball_backend_used).lower()) else "yolo"
     ball_cache, ball_stats = solve_ball_trajectory(
         frame_order=sorted_f_keys,
         raw_candidates=raw_ball_candidates,
@@ -1946,6 +1952,7 @@ def run_full_pipeline(
         h_img=h_img,
         restart_frames=restart_frames,
         throw_in_frames=throw_in_frames,
+        source=ball_physics_source,
     )
     ball_stats["roi320_hits"] = ext_stats.get("roi320_hits", 0)
     ball_stats["full_searches"] = ext_stats.get("full_searches", 0)
