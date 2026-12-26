@@ -191,3 +191,19 @@
 - **Same-frame duplicate player names**: **`0`** (`BAR=0`, `REA=0`, global frame-by-frame audit=`0`).
 - **Locked-shirt skips**: `BAR=3`, `REA=9` (prevented fragments like `ST5 #12`, `ST4 #14`, `ST8 #15` from corrupting remaining candidate slots).
 - **Auto preview export**: `tracked_el_clasico.mp4 (133.98 MB) -> tracked_preview_upload.mp4 (10.65 MB)`.
+
+---
+
+## 2026-12-26 (M4) — Structured `tactical_timeline.json` Export for Remotion & Kokoro TTS + `/learn`
+
+### Implemented
+- **`vision_pipeline/export_tactical_timeline.py` [NEW]**:
+  - Exports self-contained `tactical_timeline.json` with `metadata`, `possession_chain`, `keyframes_1hz`, and `telestration_cues`.
+  - Safe `UNKNOWN` handling via `build_role_fallback_phrase()` (zero hallucinated player names; emits `"a Real Madrid midfielder"` / `"the Barcelona goalkeeper"` etc.).
+  - Auto-detects `high_press` (`3+` defenders within `120px`), `line_breaking_pass`, `switch_of_play`, and `box_entry` cues with exact frame ranges and track IDs.
+- **`tests/test_tactical_timeline.py` [NEW]**: Validates schema completeness, zero `UNKNOWN` hallucinated names, monotonic timestamps, and all 4 telestration cue types.
+- **Rules & Skill Updated (`/learn`)**: Persisted all verified v12 + Pass 3 + timeline invariants into `GEMINI.md` and `.agents/skills/football-cv-iteration/SKILL.md`.
+
+### Verification (`output/screen_rec_171709_v12_pass3/tactical_timeline.json`)
+- **Unit tests**: **`38/38` passing (`0.200s`)** across `test_tactical_timeline.py`, `test_pass3_identity.py`, and `test_tracker_upgrades.py`.
+- **Timeline checks**: `monotonic=True`, `unknown_hallucinations=0`, `644.6 KB`, `31` possession-chain events (`CERTAIN=26`, `PROBABLE=4`, `UNKNOWN=1`), `84` 1 Hz keyframes (avg `15.5` players/s), `7` telestration cues (`high_press=5`, `line_breaking_pass=1`, `switch_of_play=1`).

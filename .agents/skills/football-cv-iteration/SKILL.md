@@ -12,7 +12,7 @@ description: >-
 ## 1. Gate With Unit Tests First
 Always verify unit tests and syntax before running multi-minute video passes:
 ```powershell
-$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py -v
+$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py tests/test_pass3_identity.py tests/test_tactical_timeline.py -v
 ```
 
 ## 2. Choose the Fastest Execution Mode
@@ -61,5 +61,28 @@ Inspect rendered JPEGs in `output/<run_name>/anchor_audit/spot_checks/` with `re
 ## 5. Benchmark Before Changing Tracker CMC / Association
 Never assume a third-party CMC option improves tracking on broadcast grass pans. Always run a 15s controlled comparison on a fast-pan window (`f=280..380`, `f=2020..2260`) comparing unique IDs and `>=20`-hit tracks before running the full clip.
 
-## 6. Wrap Up
+## 6. Pass 3 Identity & Tactical Timeline Export
+1. **Pass 3A deterministic prep (zero API cost):**
+   ```powershell
+   $env:PYTHONPATH="."; python -m vision_pipeline.pass3_identity_solver `
+     --run-dir "output/<run_name>" --video "<raw_clip.mp4>" `
+     --whoscored "<whoscored_raw.json>" --start-sec 660 --min-hits 15 --top-k 5
+   ```
+2. **Pass 3B + Pass 4 3-tier render (`tracked_preview_upload.mp4` auto-exported via `ffmpeg`):**
+   ```powershell
+   $env:PYTHONPATH="."; python vision_pipeline/full_clip_tracker_sync.py `
+     --video "<raw_clip.mp4>" --whoscored "<whoscored_raw.json>" `
+     --start-sec 660 --stride 2 --reuse-cache "output/<prev_run>/pass12_cache.pkl" `
+     --ball-json "output/wasb_ball.json" `
+     --pass3-vision-cache "output/<run_name>/pass3_vision_cache.json" `
+     --pass3-strips-dir "output/<prev_run>/pass3_strips" --out "output/<run_name>"
+   ```
+   Verify `same_frame_duplicate_names == 0`, `GK_BAR` locked (`0.98`), and `CERTAIN + PROBABLE >= 15`.
+3. **Remotion + Kokoro TTS timeline export:**
+   ```powershell
+   $env:PYTHONPATH="."; python -m vision_pipeline.export_tactical_timeline `
+     --run-dir "output/<run_name>" --whoscored "<whoscored_raw.json>" --start-sec 660
+   ```
+
+## 7. Wrap Up
 Update `PROGRESS.md` with before/after metrics, then commit source/test/doc changes cleanly (no `models/` or `output/`).
