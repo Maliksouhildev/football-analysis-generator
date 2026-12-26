@@ -150,3 +150,22 @@
 | Cross-team swaps / team flashes / ghost boxes | `0 / 0` / ghost boxes | **`0 / 0 / 0`** (`71` long gaps hidden cleanly) | **PASS** |
 | Auto preview export (`tracked_preview_upload.mp4`) | N/A | **`130.90 MB -> 10.28 MB`** (`1280×694`, `15fps`, `h264`) | **PASS** |
 | Unit tests (`tests/test_tracker_upgrades.py`) | `24/24` | **`30/30` OK (`0.070s`)** | **PASS** |
+
+---
+
+## 2026-12-26 (M2 / Pass 3A) — Zero-API Deterministic Identity Prep (GK Auto-Lock, Formation Priors, 5-Crop Contact Sheets)
+
+### New Modules & Tests
+- **`vision_pipeline/pass3_identity_solver.py` [NEW]**:
+  1. `auto_lock_goalkeepers`: Locks any `GK_<TEAM>` track to that team's starting GK from the Active XI (`status="CERTAIN"`, `conf=0.98`, `source="gk_1of1_autolock"`, physically non-overlapping) and immediately excludes **both** starting GKs from the unknown outfield candidate pool.
+  2. `compute_player_match_avg_positions` & `compute_formation_priors`: Computes every Active XI player's match-average normalized `(x, y)` pitch position from `whoscored_raw_*.json` (ignoring Period 16 shootouts, transforming `(x, y)` cleanly via `home_attack_sign`, with role-default fallback for 0-event players), anchors unnamed outfield tracks (`>= 15` hits) relative to co-visible locked `CERTAIN` teammates, and emits a numerically stable soft row-normalized `P_position(Track_i, Player_j)` matrix (`prior_weight=0.20`, never a hard filter, zero NaNs).
+  3. `extract_track_contact_sheets`: Performs a single sequential video pass, selects the Top 5 sharpest, largest, strictly isolated (`max_peer_iou < 0.10`) crops per unnamed outfield track ranked by `laplacian_variance * bbox_area`, upscales cleanly `2×` via bicubic interpolation, and writes labeled horizontal strips `<TEAM>_unknown_strips.jpg` plus `pass3_manifest.json` containing the exact unallocated Active XI candidates (`name`, `shirt_no`, `position`) per team.
+  4. `_reconstruct_v12_tracks`: Reconstructs deterministic v12 stitched tracks and carves out any Pass 2B conflict-split child spans (`6421`, `6422`) so Pass 3A matches `tracking_report.json` cleanly without altering Pass 1/2 code.
+- **`tests/test_pass3_identity.py` [NEW]**: 3 unit tests covering 1-of-1 GK auto-lock + both-GK exclusion, WhoScored attack-sign transformation + row normalization / zero-NaN fallback, and strict isolation (`IoU < 0.10`) + sharpness-area ranking + strip rendering.
+
+### Verification (`output/screen_rec_171709_v12_final/pass3_strips/`)
+- **GK Auto-Lock**: `ST376` (`GK_BAR`, `190` hits) locked to **`Joan García #1`** (`status="CERTAIN"`, `conf=0.98`); `Andrii Lunin #13` (`GK_REA`, off-screen) excluded from REA's unknown pool.
+- **Remaining Unallocated Active XI Pools**: `BAR=6` (`#5 Cubarsí`, `#16 Rodri`, `#7 Fermín López`, `#10 Yamal`, `#11 Raphinha`, `#17 Gordon`), `REA=4` (`#16 Konaté`, `#4 Huijsen`, `#5 Bellingham`, `#10 Mbappé`).
+- **`P_position` Matrix**: `BAR=(28, 6)` (`nan=0`, `row_sum=1.0`, `[0.0006, 0.6818]`), `REA=(27, 4)` (`nan=0`, `row_sum=1.0`, `[0.0016, 0.8184]`).
+- **Contact Sheets**: `BAR_unknown_strips.jpg` (`28` tracks, `968×6606 px`) and `REA_unknown_strips.jpg` (`27` tracks, `968×6372 px`) — **`55/55` tracks received a full 5/5 strictly isolated crops (`zero_iso=0`)**. Visually verified readable jersey numbers (`ST5 #12`, `ST7 #16`, `ST9 #7`, `ST12 #5`, `ST2 #5`, `ST3 #10`, `ST4 #14`, `ST8 #15`). Note for Pass 3B: earlier fragments of already-locked players (e.g. `ST5 #12`, `ST4 #14`, `ST8 #15`) remain visible in strips, so Pass 3B VLM/OCR matching should also allow matching non-overlapping fragments against the full Active XI.
+- **Unit tests**: **`33/33` passing (`0.251s`)** across `tests/test_pass3_identity.py` + `tests/test_tracker_upgrades.py`.
