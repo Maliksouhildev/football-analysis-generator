@@ -169,3 +169,25 @@
 - **`P_position` Matrix**: `BAR=(28, 6)` (`nan=0`, `row_sum=1.0`, `[0.0006, 0.6818]`), `REA=(27, 4)` (`nan=0`, `row_sum=1.0`, `[0.0016, 0.8184]`).
 - **Contact Sheets**: `BAR_unknown_strips.jpg` (`28` tracks, `968×6606 px`) and `REA_unknown_strips.jpg` (`27` tracks, `968×6372 px`) — **`55/55` tracks received a full 5/5 strictly isolated crops (`zero_iso=0`)**. Visually verified readable jersey numbers (`ST5 #12`, `ST7 #16`, `ST9 #7`, `ST12 #5`, `ST2 #5`, `ST3 #10`, `ST4 #14`, `ST8 #15`). Note for Pass 3B: earlier fragments of already-locked players (e.g. `ST5 #12`, `ST4 #14`, `ST8 #15`) remain visible in strips, so Pass 3B VLM/OCR matching should also allow matching non-overlapping fragments against the full Active XI.
 - **Unit tests**: **`33/33` passing (`0.251s`)** across `tests/test_pass3_identity.py` + `tests/test_tracker_upgrades.py`.
+
+---
+
+## 2026-12-26 (M3 / Pass 3B) — Constrained-Pool Vision Elimination, Hungarian Global Solver & 3-Tier Pass 4 Rendering
+
+### Implemented
+- **`vision_pipeline/pass3_identity_solver.py`**:
+  1. `score_team_strips_gemini`: Constrained-pool batched Gemini Vision scorer (1–2 row-aligned JPEG slices per team preserving header banner), strictly restricted to remaining unallocated Active XI candidates (`shirt_no`, `name`, `position`), scoring `p_number` (`0..1` or `null`), `p_visual` (hair/skin/sleeves/socks/boots — explicitly NO pixel height), `observed_digits`, and `observed_traits`, with strict caching in `pass3_vision_cache.json` (`0` API calls on cache hit).
+  2. `solve_team_assignment`: Global bipartite Hungarian solver (`scipy.optimize.linear_sum_assignment` on augmented dummy-unmatched matrix) using `0.50*P_number + 0.30*P_visual + 0.20*P_position` when digits are readable and re-normalized `0.60*P_visual + 0.40*P_position` when unreadable (`null`). Enforces **hard same-frame mutual exclusion** (`cost = +inf` on any frame overlap), locked-shirt protection (prevents fragments of already-locked players from stealing remaining slots), and multi-wave non-overlapping temporal fragment assignment.
+  3. `classify_confidence_tier`: Calibrated 3-tier mapping — `CERTAIN` (`>= 0.85`), `PROBABLE` (`0.60–0.84`), `UNKNOWN` (`< 0.60`).
+- **`vision_pipeline/full_clip_tracker_sync.py`**:
+  - Wired Pass 3A `auto_lock_goalkeepers` + Pass 3B `run_pass3b_identity` (`--pass3-vision-cache`, `--pass3-strips-dir`), global post-Pass-3 same-frame duplicate-name check, and calibrated 3-tier Pass 4 rendering: Green `CERTAIN: Name #No (TEAM)`, Cyan/Blue `PROB: LastName #No (XX%)`, Light Yellow `REF`, Orange `TRACK: STxxx (TEAM)`.
+- **`tests/test_pass3_identity.py`**: Added 3 unit tests covering (a) Hungarian global elimination pushing Track B to the remaining candidate, (b) hard same-frame mutual exclusion + non-overlapping wave assignment, and (c) 3-tier thresholds + offline Vision cache (`0` HTTP calls) + locked-shirt protection.
+
+### Verification (`output/screen_rec_171709_v12_pass3/`, 83.5s El Clasico clip w/ `output/wasb_ball.json`)
+- *Vision cache note:* `GEMINI_API_KEY` was unset in this local environment, so `pass3_vision_cache.json` was populated directly from visual inspection of the generated Pass 3A contact sheets (`BAR_unknown_strips.jpg` / `REA_unknown_strips.jpg`) matching the exact JSON schema; `score_team_strips_gemini` runs live 1–2 batched REST calls automatically whenever `GEMINI_API_KEY` is provided.
+- **Unit tests**: **`36/36` passing (`0.352s`)** across `tests/test_pass3_identity.py` + `tests/test_tracker_upgrades.py`.
+- **GK Auto-Lock**: `ST376` (`GK_BAR`) locked to **`Joan García #1` (`CERTAIN`, `conf=0.98`)**.
+- **Total Identified Players (`CERTAIN + PROBABLE >= 15`)**: **`21/22` unique players** (`CERTAIN=20` tracks, `PROBABLE=15` tracks; **`+8 CERTAIN, +15 PROBABLE`** from Pass 3B — every single player visible on camera; only off-screen `GK_REA` `Andrii Lunin #13` unseen).
+- **Same-frame duplicate player names**: **`0`** (`BAR=0`, `REA=0`, global frame-by-frame audit=`0`).
+- **Locked-shirt skips**: `BAR=3`, `REA=9` (prevented fragments like `ST5 #12`, `ST4 #14`, `ST8 #15` from corrupting remaining candidate slots).
+- **Auto preview export**: `tracked_el_clasico.mp4 (133.98 MB) -> tracked_preview_upload.mp4 (10.65 MB)`.

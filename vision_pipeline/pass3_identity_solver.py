@@ -21,16 +21,21 @@ Implements three deterministic building blocks on top of Pass 1/2 outputs (`trac
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter, defaultdict
 import json
 import logging
 import math
+import os
 import pickle
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
+import requests
+from scipy.optimize import linear_sum_assignment
 
 from vision_pipeline.ball_physics_engine import solve_ball_trajectory
 from vision_pipeline.full_clip_tracker_sync import load_whoscored_context
@@ -968,6 +973,492 @@ def run_pass3a_prep(
         manifest_path,
     )
     return manifest
+
+
+def _clamp01(v: float) -> float:
+    return max(0.0, min(1.0, float(v)))
+
+
+def _split_strip_into_batches(
+    strip_image_path: Path,
+    track_ids: List[int],
+    max_tracks_per_call: int = 15,
+    banner_h: int = 44,
+    row_h: int = 234,
+) -> List[Tuple[List[int], bytes]]:
+    """Splits a tall `<TEAM>_unknown_strips.jpg` into 1-2 crisp JPEG slices preserving the banner."""
+    img = cv2.imread(str(strip_image_path))
+    if img is None:
+        raise FileNotFoundError(f"Could not read contact sheet strip: {strip_image_path}")
+    h_img = img.shape[0]
+    if len(track_ids) <= max_tracks_per_call:
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok:
+            raise RuntimeError(f"JPEG encode failed for {strip_image_path}")
+        return [(list(track_ids), buf.tobytes())]
+
+    batches: List[Tuple[List[int], bytes]] = []
+    banner = img[: min(banner_h, h_img), :]
+    n_tot = len(track_ids)
+    # Balance into ceil(n_tot / max_tracks_per_call) even slices (28 tracks -> 14 + 14)
+    n_batches = int(math.ceil(float(n_tot) / float(max(1, max_tracks_per_call))))
+    per_batch = int(math.ceil(float(n_tot) / float(n_batches)))
+    for start_i in range(0, n_tot, per_batch):
+        end_i = min(n_tot, start_i + per_batch)
+        y0 = min(h_img, banner_h + start_i * row_h)
+        y1 = min(h_img, banner_h + end_i * row_h + 10)
+        chunk = np.vstack([banner, img[y0:y1, :]]) if y1 > y0 else banner
+        ok, buf = cv2.imencode(".jpg", chunk, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok:
+            raise RuntimeError(f"JPEG encode failed for batch {start_i}:{end_i} of {strip_image_path}")
+        batches.append((track_ids[start_i:end_i], buf.tobytes()))
+    return batches
+
+
+def score_team_strips_gemini(
+    team_short: str,
+    strip_image_path: Path,
+    track_ids: List[int],
+    candidates: List[Dict[str, Any]],
+    locked_shirt_nos: Optional[List[int]] = None,
+    cache_path: Optional[Path] = None,
+    api_key: Optional[str] = None,
+    max_tracks_per_call: int = 15,
+) -> Dict[str, Any]:
+    """
+    Constrained-Pool Gemini Vision Scorer (1-2 batched calls per team, zero hardcoded rosters):
+      - Reads `pass3_vision_cache.json` first so re-runs cost 0 API calls.
+      - Sends ONLY the remaining unallocated `N` players for `team_short` (`shirt_no`, `name`, `position`).
+      - Scores each track strip against each remaining candidate on `p_number` (`0..1` or `null`),
+        `p_visual` (hair style/color, skin tone, sleeves, socks/boots — explicitly NO pixel height),
+        `observed_digits`, and `observed_traits`.
+    """
+    cache_data: Dict[str, Any] = {}
+    if cache_path is not None and Path(cache_path).is_file():
+        try:
+            cache_data = json.loads(Path(cache_path).read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to read Pass 3 Vision cache %s (%s); ignoring cache.", cache_path, exc)
+            cache_data = {}
+
+    cached_team = cache_data.get(team_short)
+    if isinstance(cached_team, dict) and isinstance(cached_team.get("tracks"), dict):
+        cached_tracks = cached_team["tracks"]
+        if all(str(tid) in cached_tracks for tid in track_ids) or (len(cached_tracks) > 0 and not api_key):
+            logger.info("[Pass 3B] Reusing cached Vision scores for %s (%d tracks) -> 0 API calls", team_short, len(cached_tracks))
+            return cached_team
+
+    eff_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
+    if not eff_key:
+        logger.warning("[Pass 3B] GEMINI_API_KEY not set and no cache entry for %s; returning empty Vision scores.", team_short)
+        return {"team_short": team_short, "source": "none_no_api_key", "candidates": [c["name"] for c in candidates], "tracks": {}}
+
+    if not track_ids or not candidates:
+        return {"team_short": team_short, "source": "empty_pool", "candidates": [c["name"] for c in candidates], "tracks": {}}
+
+    cand_list_payload = [
+        {"shirt_no": c.get("shirt_no"), "name": c["name"], "position": c.get("position", "?")}
+        for c in candidates
+    ]
+    locked_note = (
+        f"Already-locked teammates' shirt numbers (DO NOT score them as remaining candidates, "
+        f"but if you clearly read one of these digits on a strip, report it honestly in observed_digits): "
+        f"{sorted(set(int(x) for x in locked_shirt_nos if x is not None))}\n"
+        if locked_shirt_nos else ""
+    )
+
+    batches = _split_strip_into_batches(Path(strip_image_path), track_ids, max_tracks_per_call=max_tracks_per_call)
+    merged_tracks: Dict[str, Any] = {}
+    url_models = [
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-flash-latest",
+    ]
+    used_model = "unknown"
+
+    for b_idx, (b_tids, jpg_bytes) in enumerate(batches, 1):
+        b64_img = base64.b64encode(jpg_bytes).decode("utf-8")
+        prompt = (
+            f"You are analyzing cropped broadcast football track strips for team {team_short}.\n"
+            f"Each row shows 5 sharpest isolated crops of ONE track labeled ST<id>.\n"
+            f"Score ONLY these remaining unallocated {team_short} candidates:\n"
+            f"{json.dumps(cand_list_payload, indent=2)}\n"
+            f"{locked_note}"
+            f"Track IDs present in this image: {b_tids}\n\n"
+            "Rules:\n"
+            "1. p_number: legible jersey number evidence across the 5 crops (0.0 to 1.0, or null if digits are unreadable/obscured).\n"
+            "2. p_visual: visual elimination traits ONLY — hair style/color, skin tone, sleeve length/undershirt, socks/boots. "
+            "Explicitly DO NOT use pixel height or bbox size!\n"
+            "3. observed_digits: exact jersey digits visibly readable (e.g. \"10\" or \"4\"), or null if unreadable.\n"
+            "4. observed_traits: concise factual note of hair, skin tone, sleeves, socks/boots.\n\n"
+            "Return ONLY valid JSON matching this schema:\n"
+            "{\n"
+            '  "tracks": {\n'
+            '    "<tid_int_str>": {\n'
+            '      "observed_digits": "<digits or null>",\n'
+            '      "observed_traits": "<hair/skin/sleeves/socks/boots>",\n'
+            '      "scores": {\n'
+            '        "<exact candidate name>": {"p_number": <0.0..1.0 or null>, "p_visual": <0.0..1.0>}\n'
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}"
+        )
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}},
+                    {"text": prompt},
+                ]
+            }],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+        }
+        batch_ok = False
+        for model_name in url_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={eff_key}"
+            try:
+                resp = requests.post(url, json=payload, timeout=60)
+                if resp.status_code in (404, 429, 503):
+                    logger.warning("[Pass 3B] %s batch %d/%d: %s HTTP %s; failing over...", team_short, b_idx, len(batches), model_name, resp.status_code)
+                    time.sleep(1.5)
+                    continue
+                if resp.status_code != 200:
+                    continue
+                raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(raw_txt)
+                t_block = parsed.get("tracks", {})
+                if isinstance(t_block, dict):
+                    merged_tracks.update(t_block)
+                used_model = model_name
+                batch_ok = True
+                logger.info("[Pass 3B] %s batch %d/%d succeeded via %s (%d tracks)", team_short, b_idx, len(batches), model_name, len(t_block))
+                break
+            except Exception as exc:
+                logger.warning("[Pass 3B] %s batch %d/%d model %s error: %s", team_short, b_idx, len(batches), model_name, exc)
+        if not batch_ok:
+            logger.warning("[Pass 3B] %s batch %d/%d failed on all Gemini models.", team_short, b_idx, len(batches))
+
+    team_result = {
+        "team_short": team_short,
+        "source": f"gemini:{used_model}",
+        "candidates": [c["name"] for c in candidates],
+        "batches": len(batches),
+        "tracks": merged_tracks,
+    }
+    if cache_path is not None and merged_tracks:
+        cache_data[team_short] = team_result
+        Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(cache_path).write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+        logger.info("[Pass 3B] Cached Vision scores for %s -> %s", team_short, cache_path)
+    return team_result
+
+
+def classify_confidence_tier(
+    score: float,
+    certain_thresh: float = 0.85,
+    probable_thresh: float = 0.60,
+) -> str:
+    """Calibrated 3-tier confidence threshold: CERTAIN (>=0.85), PROBABLE (0.60-0.84), UNKNOWN (<0.60)."""
+    s = float(score)
+    if s >= certain_thresh:
+        return "CERTAIN"
+    if s >= probable_thresh:
+        return "PROBABLE"
+    return "UNKNOWN"
+
+
+def solve_team_assignment(
+    team_short: str,
+    track_ids: List[int],
+    candidates: List[Dict[str, Any]],
+    p_position_mat: np.ndarray,
+    vision_scores: Dict[str, Any],
+    track_history: Dict[int, List[Tuple[int, List[float], str]]],
+    certain_by_tid: Optional[Dict[int, Dict[str, Any]]] = None,
+    certain_thresh: float = 0.85,
+    probable_thresh: float = 0.60,
+    locked_player_by_shirt: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Any]]:
+    """
+    Global Bipartite Hungarian Solver with Hard Same-Frame Mutual Exclusion:
+      - Readable jersey digits (`p_number != None`):
+          `Score(i, j) = 0.50 * P_number + 0.30 * P_visual + 0.20 * P_position`
+      - Unreadable jersey digits (`p_number == None`):
+          `Score(i, j) = 0.60 * P_visual + 0.40 * P_position`
+      - Hard Mutual Exclusion: two tracks sharing ANY video frame can NEVER share a player (`cost = +inf`).
+      - Wave 1 solves global 1-to-1 elimination via `scipy.optimize.linear_sum_assignment`
+        (augmented with UNMATCHED dummy columns at cost `1.0 - probable_thresh`).
+      - Subsequent waves assign remaining non-overlapping temporal fragments cleanly under
+        the same hard frame-disjointness guarantee.
+    """
+    n_t = len(track_ids)
+    n_c = len(candidates)
+    if n_t == 0 or n_c == 0:
+        return {}, {
+            "team_short": team_short,
+            "tracks_in": n_t,
+            "candidates_in": n_c,
+            "certain_assigned": 0,
+            "probable_assigned": 0,
+            "unknown_left": n_t,
+            "locked_shirt_skips": 0,
+            "same_frame_duplicate_names": 0,
+            "waves": 0,
+        }
+
+    p_pos = np.asarray(p_position_mat, dtype=np.float64)
+    v_tracks = vision_scores.get("tracks", vision_scores) if isinstance(vision_scores, dict) else {}
+    locked_shirts = {str(k).strip(): str(v) for k, v in (locked_player_by_shirt or {}).items()}
+    cand_shirts = {str(c.get("shirt_no")).strip() for c in candidates if c.get("shirt_no") is not None}
+
+    # Build combined Score(i, j) matrix and preserve audit metadata per cell
+    score_mat = np.zeros((n_t, n_c), dtype=np.float64)
+    cell_meta: List[List[Dict[str, Any]]] = [[{} for _ in range(n_c)] for _ in range(n_t)]
+    track_meta: Dict[int, Dict[str, Any]] = {}
+    locked_shirt_skips = 0
+    locked_shirt_blocked: Set[int] = set()
+
+    for i, tid in enumerate(track_ids):
+        vt = v_tracks.get(str(tid), {}) if isinstance(v_tracks, dict) else {}
+        obs_digits_raw = vt.get("observed_digits")
+        obs_digits = str(obs_digits_raw).strip() if obs_digits_raw not in (None, "", "null", "None") else None
+        obs_traits = str(vt.get("observed_traits") or "")
+        cand_scores = vt.get("scores", {}) if isinstance(vt, dict) else {}
+        track_meta[int(tid)] = {"observed_digits": obs_digits, "observed_traits": obs_traits}
+
+        # Guard: if Vision clearly reads a digit belonging strictly to an already-locked teammate
+        # (and not in the remaining candidate pool), block assigning this fragment to another player!
+        if obs_digits is not None and obs_digits in locked_shirts and obs_digits not in cand_shirts:
+            locked_shirt_blocked.add(i)
+            locked_shirt_skips += 1
+            continue
+
+        for j, cand in enumerate(candidates):
+            cname = str(cand["name"])
+            c_sc = cand_scores.get(cname, {}) if isinstance(cand_scores, dict) else {}
+            p_num_raw = c_sc.get("p_number") if isinstance(c_sc, dict) else None
+            p_vis_raw = c_sc.get("p_visual", 0.0) if isinstance(c_sc, dict) else 0.0
+            p_vis = _clamp01(float(p_vis_raw) if p_vis_raw is not None else 0.0)
+            p_pos_ij = _clamp01(float(p_pos[i, j]))
+
+            if p_num_raw is not None:
+                p_num = _clamp01(float(p_num_raw))
+                comb = 0.50 * p_num + 0.30 * p_vis + 0.20 * p_pos_ij
+                digits_readable = True
+            else:
+                p_num = None
+                comb = 0.60 * p_vis + 0.40 * p_pos_ij
+                digits_readable = False
+
+            score_mat[i, j] = comb
+            cell_meta[i][j] = {
+                "p_number": p_num,
+                "p_visual": round(p_vis, 4),
+                "p_position": round(p_pos_ij, 4),
+                "digits_readable": digits_readable,
+            }
+
+    # Precompute frame sets for hard same-frame mutual exclusion
+    frames_by_tid: Dict[int, Set[int]] = {
+        int(tid): {int(f) for f, _, _ in track_history.get(int(tid), [])}
+        for tid in track_ids
+    }
+    assigned_frames_by_cand: List[Set[int]] = [set() for _ in range(n_c)]
+    for l_tid, l_info in (certain_by_tid or {}).items():
+        if str(l_info.get("team_short")) != team_short:
+            continue
+        l_name = str(l_info.get("name"))
+        for j, cand in enumerate(candidates):
+            if str(cand["name"]) == l_name:
+                if int(l_tid) in track_history:
+                    assigned_frames_by_cand[j].update(int(f) for f, _, _ in track_history[int(l_tid)])
+                else:
+                    s0, s1 = l_info.get("prop_span", l_info.get("span_frames", [0, -1]))
+                    assigned_frames_by_cand[j].update(range(int(s0), int(s1) + 1))
+
+    # Multi-wave Global Bipartite Hungarian Assignment (exact global optimum per wave)
+    unassigned_rows = [i for i in range(n_t) if i not in locked_shirt_blocked]
+    assignments: Dict[int, Dict[str, Any]] = {}
+    INF_COST = 1e9
+    dummy_cost = 1.0 - float(probable_thresh)
+    waves_run = 0
+
+    while unassigned_rows:
+        m = len(unassigned_rows)
+        # Augmented matrix: real candidates [0..n_c-1] + UNMATCHED dummies [n_c..n_c+m-1]
+        cost_mat = np.full((m, n_c + m), INF_COST, dtype=np.float64)
+        for r_idx, i in enumerate(unassigned_rows):
+            tid_i = int(track_ids[i])
+            fset_i = frames_by_tid[tid_i]
+            # Dummy unmatched option for this track
+            cost_mat[r_idx, n_c + r_idx] = dummy_cost
+            for j in range(n_c):
+                s_ij = float(score_mat[i, j])
+                if s_ij < probable_thresh:
+                    continue
+                # Hard mutual-exclusion constraint: ZERO frame overlap allowed
+                if fset_i & assigned_frames_by_cand[j]:
+                    continue
+                cost_mat[r_idx, j] = 1.0 - s_ij
+
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
+        new_assigned_indices: Set[int] = set()
+        waves_run += 1
+
+        # Guard against any rare post-assignment overlap inside a wave (always 1-to-1 per candidate in a wave)
+        for r_idx, c_idx in zip(row_ind, col_ind):
+            if c_idx >= n_c or cost_mat[r_idx, c_idx] >= INF_COST * 0.5:
+                continue
+            i = unassigned_rows[r_idx]
+            tid_i = int(track_ids[i])
+            fset_i = frames_by_tid[tid_i]
+            if fset_i & assigned_frames_by_cand[c_idx]:
+                continue
+            cand = candidates[c_idx]
+            s_val = float(score_mat[i, c_idx])
+            tier = classify_confidence_tier(s_val, certain_thresh=certain_thresh, probable_thresh=probable_thresh)
+            if tier == "UNKNOWN":
+                continue
+            hist = track_history.get(tid_i, [])
+            span = [int(hist[0][0]), int(hist[-1][0])] if hist else [0, 0]
+            cm = cell_meta[i][c_idx]
+            tm = track_meta[tid_i]
+            assignments[tid_i] = {
+                "tid": tid_i,
+                "team_short": team_short,
+                "track_role": team_short,
+                "name": str(cand["name"]),
+                "shirtNo": cand.get("shirt_no"),
+                "shirt_no": cand.get("shirt_no"),
+                "position": str(cand.get("position", "?")),
+                "score": round(s_val, 4),
+                "confidence": round(s_val, 4),
+                "conf": round(s_val, 4),
+                "tier": tier,
+                "status": tier,
+                "is_gk": False,
+                "p_number": cm.get("p_number"),
+                "p_visual": cm.get("p_visual", 0.0),
+                "p_position": cm.get("p_position", 0.0),
+                "digits_readable": bool(cm.get("digits_readable", False)),
+                "observed_digits": tm.get("observed_digits"),
+                "observed_traits": tm.get("observed_traits", ""),
+                "span_frames": span,
+                "prop_span": span,
+                "source": "pass3b_hungarian",
+            }
+            assigned_frames_by_cand[c_idx].update(fset_i)
+            new_assigned_indices.add(i)
+
+        if not new_assigned_indices:
+            break
+        unassigned_rows = [i for i in unassigned_rows if i not in new_assigned_indices]
+
+    # Explicit post-solve bijection verification: 0 same-frame duplicate player names!
+    seen_name_frames: Dict[str, Set[int]] = defaultdict(set)
+    dup_names = 0
+    for tid_a, info_a in assignments.items():
+        nm = info_a["name"]
+        fs_a = frames_by_tid.get(tid_a, set())
+        if seen_name_frames[nm] & fs_a:
+            dup_names += 1
+        seen_name_frames[nm].update(fs_a)
+
+    n_cert = sum(1 for v in assignments.values() if v["tier"] == "CERTAIN")
+    n_prob = sum(1 for v in assignments.values() if v["tier"] == "PROBABLE")
+    return assignments, {
+        "team_short": team_short,
+        "tracks_in": n_t,
+        "candidates_in": n_c,
+        "certain_assigned": n_cert,
+        "probable_assigned": n_prob,
+        "unknown_left": n_t - len(assignments),
+        "locked_shirt_skips": locked_shirt_skips,
+        "same_frame_duplicate_names": dup_names,
+        "waves": waves_run,
+    }
+
+
+def run_pass3b_identity(
+    manifest: Dict[str, Any],
+    track_history: Dict[int, List[Tuple[int, List[float], str]]],
+    certain_by_tid: Dict[int, Dict[str, Any]],
+    vision_cache_path: Path,
+    api_key: Optional[str] = None,
+    certain_thresh: float = 0.85,
+    probable_thresh: float = 0.60,
+) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[str, Any]]:
+    """
+    Runs Pass 3B (Constrained-Pool Vision Scoring + Global Hungarian Elimination) on top
+    of a Pass 3A manifest and returns `(new_certain_by_tid, probable_by_tid, summary)`.
+    """
+    new_certain: Dict[int, Dict[str, Any]] = {}
+    new_probable: Dict[int, Dict[str, Any]] = {}
+    team_summaries: Dict[str, Any] = {}
+    total_dup = 0
+
+    for tshort in [manifest["home_short"], manifest["away_short"]]:
+        pm_block = manifest["p_position_matrix"].get(tshort, {})
+        track_ids = [int(x) for x in pm_block.get("track_ids", [])]
+        candidates = list(manifest["remaining_candidates"].get(tshort, []))
+        strip_p = Path(manifest["strip_files"][tshort]) if tshort in manifest.get("strip_files", {}) else None
+        p_mat = np.asarray(pm_block.get("matrix", []), dtype=np.float64)
+
+        if not track_ids or not candidates or strip_p is None or not strip_p.is_file():
+            team_summaries[tshort] = {"skipped": True, "tracks_in": len(track_ids), "candidates_in": len(candidates)}
+            continue
+
+        locked_by_shirt: Dict[str, str] = {}
+        for l_info in certain_by_tid.values():
+            if str(l_info.get("team_short")) != tshort:
+                continue
+            sno = l_info.get("shirtNo", l_info.get("shirt_no"))
+            if sno is not None:
+                locked_by_shirt[str(sno).strip()] = str(l_info["name"])
+
+        v_scores = score_team_strips_gemini(
+            team_short=tshort,
+            strip_image_path=strip_p,
+            track_ids=track_ids,
+            candidates=candidates,
+            locked_shirt_nos=[int(k) for k in locked_by_shirt.keys() if k.isdigit()],
+            cache_path=vision_cache_path,
+            api_key=api_key,
+        )
+
+        assigned, diag = solve_team_assignment(
+            team_short=tshort,
+            track_ids=track_ids,
+            candidates=candidates,
+            p_position_mat=p_mat,
+            vision_scores=v_scores,
+            track_history=track_history,
+            certain_by_tid=certain_by_tid,
+            certain_thresh=certain_thresh,
+            probable_thresh=probable_thresh,
+            locked_player_by_shirt=locked_by_shirt,
+        )
+        total_dup += int(diag["same_frame_duplicate_names"])
+        team_summaries[tshort] = {**diag, "vision_source": v_scores.get("source", "unknown")}
+        for tid_k, rec in assigned.items():
+            if rec["tier"] == "CERTAIN":
+                new_certain[tid_k] = rec
+            elif rec["tier"] == "PROBABLE":
+                new_probable[tid_k] = rec
+
+    all_ids = {**certain_by_tid, **new_certain, **new_probable}
+    unique_players = sorted({str(v["name"]) for v in all_ids.values()})
+    summary = {
+        "teams": team_summaries,
+        "new_certain_tracks": len(new_certain),
+        "new_probable_tracks": len(new_probable),
+        "total_identified_players": len(unique_players),
+        "identified_player_names": unique_players,
+        "same_frame_duplicate_names": total_dup,
+        "vision_cache_path": str(vision_cache_path),
+    }
+    return new_certain, new_probable, summary
 
 
 if __name__ == "__main__":

@@ -1391,6 +1391,8 @@ def run_full_pipeline(
     allow_rendered: bool = False,
     reuse_ball_cache: Optional[Path] = None,
     fuse_ball_cache: Optional[Path] = None,
+    pass3_vision_cache: Optional[Path] = None,
+    pass3_strips_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t_start = time.time()
     validate_raw_video_input(video_path, allow_rendered=allow_rendered)
@@ -2503,67 +2505,145 @@ def run_full_pipeline(
         logger.info("  %s", line)
 
     # =========================================================================
-    # PASS 3: Elimination + Gemini VLM Guessing (Interface Preserved)
+    # PASS 3: Pass 3A GK 1-of-1 Auto-Lock + Pass 3B Constrained-Pool Vision & Hungarian Solver
     # =========================================================================
-    locked_names = {info["name"] for info in certain_tid_info.values()}
-    remaining_rosters = {
-        side: [p for p in rosters[side]["active_players"] if p["name"] not in locked_names]
-        for side in ("home", "away")
-    }
+    from vision_pipeline.pass3_identity_solver import (
+        auto_lock_goalkeepers,
+        compute_formation_priors,
+        extract_track_contact_sheets,
+        run_pass3b_identity,
+    )
+
+    gk_locks, excluded_gks_by_team, gk_status = auto_lock_goalkeepers(
+        tid_roles=tid_team_short,
+        track_history=stitched_history,
+        rosters=rosters,
+        existing_certain=certain_tid_info,
+    )
+    certain_tid_info.update(gk_locks)
+    if gk_locks:
+        logger.info(
+            "[Pass 3A GK Auto-Lock] Locked %d GK track(s): %s",
+            len(gk_locks),
+            [(v["tid"], v["name"], v["team_short"], v["conf"]) for v in gk_locks.values()],
+        )
 
     sorted_f_keys = sorted(frame_bodies.keys())
-    chunk_bounds = [
-        (0, cut_frame // 3),
-        (cut_frame // 3, (2 * cut_frame) // 3),
-        ((2 * cut_frame) // 3, cut_frame),
-    ]
+    probable_tid_info: Dict[int, Dict[str, Any]] = {}
     gemini_guesses: Dict[int, Dict[str, Any]] = {}
+    pass3b_summary: Dict[str, Any] = {"enabled": False}
 
-    for c_idx, (c_start, c_end) in enumerate(chunk_bounds, 1):
-        chunk_frames = [f for f in sorted_f_keys if c_start <= f < c_end]
-        if not chunk_frames:
-            continue
-        ref_f = max(
-            chunk_frames,
-            key=lambda f: sum(3 if b["tid"] in certain_tid_info else 1 for b in frame_bodies[f]),
+    # Resolve Pass 3B Vision cache path (explicit flag or <out_dir>/pass3_vision_cache.json)
+    eff_vision_cache = Path(pass3_vision_cache) if pass3_vision_cache is not None else (out_dir / "pass3_vision_cache.json")
+    has_p3b_cache = eff_vision_cache.is_file()
+    has_api_key = bool(os.environ.get("GEMINI_API_KEY", ""))
+
+    if has_p3b_cache or has_api_key:
+        strips_dir = Path(pass3_strips_dir) if pass3_strips_dir is not None else (out_dir / "pass3_strips")
+        strips_dir.mkdir(parents=True, exist_ok=True)
+        priors = compute_formation_priors(
+            ws_json_path=ws_json_path,
+            rosters=rosters,
+            track_history=stitched_history,
+            tid_roles=tid_team_short,
+            certain_by_tid=certain_tid_info,
+            home_attack_sign=home_attack_sign,
+            w_img=w_img,
+            h_img=h_img,
+            min_hits=15,
+            sigma=0.22,
+            prior_weight=0.20,
+            excluded_names_by_team=excluded_gks_by_team,
         )
-        cap = cv2.VideoCapture(video_path)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, ref_f)
-        _, ref_frame = cap.read()
-        cap.release()
+        bar_strip = strips_dir / f"{home_short}_unknown_strips.jpg"
+        rea_strip = strips_dir / f"{away_short}_unknown_strips.jpg"
+        if bar_strip.is_file() and rea_strip.is_file():
+            strip_files = {home_short: str(bar_strip), away_short: str(rea_strip)}
+            logger.info("[Pass 3B] Reusing contact sheet strips from %s", strips_dir)
+        else:
+            sheets = extract_track_contact_sheets(
+                video_path=video_path,
+                track_history=stitched_history,
+                tid_roles=tid_team_short,
+                certain_by_tid=certain_tid_info,
+                team_shorts=[home_short, away_short],
+                out_dir=strips_dir,
+                min_hits=15,
+                top_k=5,
+                iou_thresh=0.10,
+                upscale=2.0,
+                p_position_matrix=priors["p_position_matrix"],
+                track_est_positions=priors["track_est_positions"],
+                remaining_candidates=priors["remaining_candidates"],
+            )
+            strip_files = sheets["strip_files"]
 
-        certain_ref_list = []
-        unanchored_ref_list = []
-        for b in frame_bodies[ref_f]:
+        p3_manifest = {
+            "home_short": home_short,
+            "away_short": away_short,
+            "remaining_candidates": priors["remaining_candidates"],
+            "p_position_matrix": priors["p_position_matrix"],
+            "strip_files": strip_files,
+        }
+        new_cert_3b, new_prob_3b, pass3b_summary = run_pass3b_identity(
+            manifest=p3_manifest,
+            track_history=stitched_history,
+            certain_by_tid=certain_tid_info,
+            vision_cache_path=eff_vision_cache,
+            certain_thresh=0.85,
+            probable_thresh=0.60,
+        )
+        pass3b_summary["enabled"] = True
+        certain_tid_info.update(new_cert_3b)
+        probable_tid_info.update(new_prob_3b)
+        for tid_p, rec_p in new_prob_3b.items():
+            gemini_guesses[tid_p] = {
+                "tid": tid_p,
+                "player_name": rec_p["name"],
+                "shirtNo": rec_p.get("shirtNo"),
+                "confidence": rec_p["confidence"],
+                "tier": "PROBABLE",
+                "reason": rec_p.get("observed_traits", ""),
+            }
+        logger.info(
+            "[Pass 3B Complete] +%d CERTAIN, +%d PROBABLE | Total unique identified players: %d | Same-frame dups: %d",
+            len(new_cert_3b),
+            len(new_prob_3b),
+            pass3b_summary["total_identified_players"],
+            pass3b_summary["same_frame_duplicate_names"],
+        )
+    else:
+        logger.info("[Pass 3B] Skipped (no pass3_vision_cache.json and GEMINI_API_KEY unset).")
+
+    # Global post-Pass-3 same-frame duplicate player-name audit across ALL CERTAIN + PROBABLE tracks
+    same_frame_dup_count = 0
+    for f_chk in sorted_f_keys:
+        seen_names_f: Set[str] = set()
+        for b in frame_bodies.get(f_chk, []):
             tid = b["tid"]
-            tshort = tid_team_short.get(tid, "REF")
-            if tshort == "REF":
-                continue
-            cx = (b["bbox"][0] + b["bbox"][2]) / 2.0
-            cy = (b["bbox"][1] + b["bbox"][3]) / 2.0
+            p_name_f: Optional[str] = None
             if tid in certain_tid_info:
-                info = certain_tid_info[tid]
-                p0, p1 = info.get("prop_span", info["span_frames"])
-                if p0 <= ref_f <= p1:
-                    certain_ref_list.append({**info, "bbox": b["bbox"], "center": (cx, cy)})
-                elif tid not in gemini_guesses:
-                    unanchored_ref_list.append({"tid": tid, "team_short": tshort, "bbox": b["bbox"], "center": (cx, cy)})
-            elif tid not in gemini_guesses:
-                unanchored_ref_list.append({"tid": tid, "team_short": tshort, "bbox": b["bbox"], "center": (cx, cy)})
-
-        chunk_dir = out_dir / f"vlm_chunk_{c_idx}"
-        chunk_dir.mkdir(parents=True, exist_ok=True)
-        chunk_guesses = build_montage_and_guess_gemini(
-            ref_frame=ref_frame,
-            unanchored_tracks=unanchored_ref_list,
-            certain_anchors=certain_ref_list,
-            remaining_rosters=remaining_rosters,
-            rosters_meta=rosters,
-            out_dir=chunk_dir,
-        )
-        gemini_guesses.update(chunk_guesses)
-
-    logger.info(f"Pass 3 complete: Gemini VLM returned {len(gemini_guesses)} player guesses across 3 clip chunks")
+                p0, p1 = certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])
+                if p0 <= f_chk <= p1:
+                    p_name_f = str(certain_tid_info[tid]["name"])
+            elif tid in probable_tid_info:
+                p0, p1 = probable_tid_info[tid].get("prop_span", probable_tid_info[tid]["span_frames"])
+                if p0 <= f_chk <= p1:
+                    p_name_f = str(probable_tid_info[tid]["name"])
+            if p_name_f is not None:
+                if p_name_f in seen_names_f:
+                    same_frame_dup_count += 1
+                seen_names_f.add(p_name_f)
+    all_identified_names = sorted(
+        {str(v["name"]) for v in certain_tid_info.values()} | {str(v["name"]) for v in probable_tid_info.values()}
+    )
+    logger.info(
+        "Pass 3 complete: CERTAIN_tracks=%d, PROBABLE_tracks=%d, unique_players=%d, same_frame_dups=%d",
+        len(certain_tid_info),
+        len(probable_tid_info),
+        len(all_identified_names),
+        same_frame_dup_count,
+    )
 
     # =========================================================================
     # PASS 4: Render Tracked Video + Screenshots (Segment-Safe Trail + Cyan Ballistic Arcs)
@@ -2608,7 +2688,7 @@ def run_full_pipeline(
                 tid = b["tid"]
                 tshort = tid_team_short.get(tid, "REF")
                 if tshort == "REF":
-                    draw_head_badge(frame, b["bbox"], "REF", (255, 200, 0), 1)
+                    draw_head_badge(frame, b["bbox"], "REF", (120, 235, 255), 1)
                 elif tid in certain_tid_info and (
                     certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[0]
                     <= nearest_f
@@ -2618,12 +2698,23 @@ def run_full_pipeline(
                     no_str = f" #{info['shirtNo']}" if info.get("shirtNo") else ""
                     role_tag = tshort if str(tshort).startswith("GK_") else info["team_short"]
                     draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({role_tag})", (0, 230, 0), 3)
+                elif tid in probable_tid_info and (
+                    probable_tid_info[tid].get("prop_span", probable_tid_info[tid]["span_frames"])[0]
+                    <= nearest_f
+                    <= probable_tid_info[tid].get("prop_span", probable_tid_info[tid]["span_frames"])[1]
+                ):
+                    pinfo = probable_tid_info[tid]
+                    short_name = str(pinfo["name"]).split()[-1]
+                    no_str = f" #{pinfo['shirtNo']}" if pinfo.get("shirtNo") else ""
+                    pct = int(round(float(pinfo.get("confidence", pinfo.get("score", 0.0))) * 100.0))
+                    draw_head_badge(frame, b["bbox"], f"PROB: {short_name}{no_str} ({pct}%)", (255, 195, 0), 2)
                 elif str(tshort).startswith("GK"):
                     draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (180, 255, 80), 2)
                 elif tid in gemini_guesses:
                     g = gemini_guesses[tid]
                     no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
-                    draw_head_badge(frame, b["bbox"], f"GUESS: {g['player_name']}{no_str} ({tshort})", (0, 180, 255), 2)
+                    pct = int(round(float(g.get("confidence", 0.0)) * 100.0))
+                    draw_head_badge(frame, b["bbox"], f"PROB: {g['player_name'].split()[-1]}{no_str} ({pct}%)", (255, 195, 0), 2)
                 else:
                     draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (0, 140, 220), 1)
 
@@ -2671,7 +2762,7 @@ def run_full_pipeline(
             clk_s = int(clip_start_sec + f_idx / fps)
             cv2.putText(
                 frame,
-                f"Clock ~{clk_s//60:02d}:{clk_s%60:02d} | CERTAIN={len(certain_tid_info)} | GUESSED={len(gemini_guesses)} | ST={len(stitched_history)} | Splits={conflict_splits}",
+                f"Clock ~{clk_s//60:02d}:{clk_s%60:02d} | CERTAIN={len(certain_tid_info)} | PROB={len(probable_tid_info)} | IDs={len(all_identified_names)} | ST={len(stitched_history)}",
                 (28, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
             )
             writer.write(frame)
@@ -2733,6 +2824,13 @@ def run_full_pipeline(
         "conflict_splits": conflict_splits,
         "quarantined_tracks": quarantined_tracks,
         "certain_tracks": list(certain_tid_info.values()),
+        "probable_tracks": list(probable_tid_info.values()),
+        "gk_auto_locks": list(gk_locks.values()),
+        "gk_status": gk_status,
+        "total_identified_players": len(all_identified_names),
+        "identified_player_names": all_identified_names,
+        "same_frame_duplicate_names": int(same_frame_dup_count),
+        "pass3b_summary": pass3b_summary,
         "gemini_guesses": list(gemini_guesses.values()),
         "anchor_events": anchor_events_log,
         "anchor_records": anchor_records,
@@ -2832,6 +2930,8 @@ if __name__ == "__main__":
     parser.add_argument("--ball-json", default=None, help="Optional precomputed external ball detections JSON path")
     parser.add_argument("--reuse-ball-cache", default=None, help="Reuse raw_ball_candidates from an existing pass12_cache.pkl")
     parser.add_argument("--fuse-ball-cache", default=None, help="Optional second pass12_cache.pkl to fuse into HYBRID (WASB+YOLO)")
+    parser.add_argument("--pass3-vision-cache", default=None, help="Optional path to pass3_vision_cache.json for zero-API Pass 3B")
+    parser.add_argument("--pass3-strips-dir", default=None, help="Optional directory containing pre-built <TEAM>_unknown_strips.jpg")
     parser.add_argument("--allow-rendered", action="store_true", help="Override Raw-Frame Integrity Guard")
     args = parser.parse_args()
     run_full_pipeline(
@@ -2850,4 +2950,6 @@ if __name__ == "__main__":
         allow_rendered=args.allow_rendered,
         reuse_ball_cache=Path(args.reuse_ball_cache) if args.reuse_ball_cache else None,
         fuse_ball_cache=Path(args.fuse_ball_cache) if args.fuse_ball_cache else None,
+        pass3_vision_cache=Path(args.pass3_vision_cache) if args.pass3_vision_cache else None,
+        pass3_strips_dir=Path(args.pass3_strips_dir) if args.pass3_strips_dir else None,
     )

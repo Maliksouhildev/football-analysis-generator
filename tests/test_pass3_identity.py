@@ -6,11 +6,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from unittest import mock
+
 from vision_pipeline.pass3_identity_solver import (
     _whoscored_xy_to_screen_norm,
     auto_lock_goalkeepers,
+    classify_confidence_tier,
     compute_formation_priors,
     extract_track_contact_sheets,
+    score_team_strips_gemini,
+    solve_team_assignment,
 )
 
 
@@ -227,6 +232,141 @@ class TestPass3IdentityPrep(unittest.TestCase):
             # Ranked descending by laplacian_variance * bbox_area
             scores = [c["score"] for c in crops_205]
             self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_hungarian_global_elimination_pushes_track_b_to_remaining(self):
+        # Candidate #9 ("Raphinha") is strongly preferred by Track A (0.94) AND slightly preferred by Track B (0.72),
+        # while Track B scores 0.70 on candidate #10 ("Yamal") and Track A scores 0.15 on #10.
+        # Global Hungarian assignment MUST give Track A -> #9 and push Track B -> #10!
+        candidates = [
+            {"name": "Raphinha", "shirt_no": 9, "position": "FW"},
+            {"name": "Lamine Yamal", "shirt_no": 10, "position": "FWR"},
+        ]
+        track_ids = [101, 102]
+        # Both tracks co-occur across frames 0..38
+        track_history = {
+            101: [(f, [100.0, 200.0, 140.0, 300.0], "DARK") for f in range(0, 40, 2)],
+            102: [(f, [500.0, 200.0, 540.0, 300.0], "DARK") for f in range(0, 40, 2)],
+        }
+        p_pos = np.array([[0.70, 0.30], [0.55, 0.45]], dtype=np.float64)
+        vision = {
+            "tracks": {
+                "101": {
+                    "observed_digits": "9",
+                    "observed_traits": "short dark hair",
+                    "scores": {
+                        "Raphinha": {"p_number": 1.0, "p_visual": 0.90},   # 0.50 + 0.27 + 0.14 = 0.91 (CERTAIN)
+                        "Lamine Yamal": {"p_number": 0.0, "p_visual": 0.10},
+                    },
+                },
+                "102": {
+                    "observed_digits": None,  # unreadable digits -> 0.60*p_vis + 0.40*p_pos
+                    "observed_traits": "curly hair, blonde highlights",
+                    "scores": {
+                        "Raphinha": {"p_number": None, "p_visual": 0.80},     # 0.48 + 0.22 = 0.70
+                        "Lamine Yamal": {"p_number": None, "p_visual": 0.82}, # 0.492 + 0.18 = 0.672
+                    },
+                },
+            }
+        }
+        assigned, diag = solve_team_assignment(
+            team_short="BAR",
+            track_ids=track_ids,
+            candidates=candidates,
+            p_position_mat=p_pos,
+            vision_scores=vision,
+            track_history=track_history,
+        )
+        self.assertEqual(assigned[101]["name"], "Raphinha")
+        self.assertEqual(assigned[101]["tier"], "CERTAIN")
+        self.assertAlmostEqual(assigned[101]["score"], 0.91, places=3)
+        self.assertEqual(assigned[102]["name"], "Lamine Yamal")
+        self.assertEqual(assigned[102]["tier"], "PROBABLE")
+        self.assertAlmostEqual(assigned[102]["score"], 0.672, places=3)
+        self.assertEqual(diag["same_frame_duplicate_names"], 0)
+
+    def test_same_frame_mutual_exclusion_and_non_overlapping_fragments(self):
+        # Track 201 (f=0..20) and Track 202 (f=10..30) overlap on f=10..20 -> CANNOT both get Dean Huijsen!
+        # Track 203 (f=40..60) does NOT overlap 201 -> CAN also be assigned Dean Huijsen in Wave 2!
+        candidates = [{"name": "Dean Huijsen", "shirt_no": 4, "position": "DC"}]
+        track_history = {
+            201: [(f, [100.0, 200.0, 140.0, 300.0], "LIGHT") for f in range(0, 22, 2)],
+            202: [(f, [200.0, 200.0, 240.0, 300.0], "LIGHT") for f in range(10, 32, 2)],
+            203: [(f, [300.0, 200.0, 340.0, 300.0], "LIGHT") for f in range(40, 62, 2)],
+        }
+        p_pos = np.array([[0.90], [0.90], [0.90]], dtype=np.float64)
+        vision = {
+            "tracks": {
+                "201": {"observed_digits": "4", "scores": {"Dean Huijsen": {"p_number": 0.98, "p_visual": 0.95}}},
+                "202": {"observed_digits": "4", "scores": {"Dean Huijsen": {"p_number": 0.85, "p_visual": 0.80}}},
+                "203": {"observed_digits": "4", "scores": {"Dean Huijsen": {"p_number": 0.95, "p_visual": 0.90}}},
+            }
+        }
+        assigned, diag = solve_team_assignment(
+            team_short="REA",
+            track_ids=[201, 202, 203],
+            candidates=candidates,
+            p_position_mat=p_pos,
+            vision_scores=vision,
+            track_history=track_history,
+        )
+        self.assertIn(201, assigned)
+        self.assertNotIn(202, assigned)  # Blocked by hard same-frame mutual exclusion!
+        self.assertIn(203, assigned)     # Non-overlapping temporal fragment allowed!
+        self.assertEqual(diag["same_frame_duplicate_names"], 0)
+        self.assertGreaterEqual(diag["waves"], 2)
+
+    def test_3tier_thresholds_and_offline_vision_cache(self):
+        self.assertEqual(classify_confidence_tier(0.85), "CERTAIN")
+        self.assertEqual(classify_confidence_tier(0.96), "CERTAIN")
+        self.assertEqual(classify_confidence_tier(0.849), "PROBABLE")
+        self.assertEqual(classify_confidence_tier(0.60), "PROBABLE")
+        self.assertEqual(classify_confidence_tier(0.599), "UNKNOWN")
+
+        # Vision cache must work strictly offline (0 HTTP calls!)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cache_p = td_p / "pass3_vision_cache.json"
+            strip_p = td_p / "BAR_unknown_strips.jpg"
+            strip_p.write_bytes(b"fake")
+            cache_payload = {
+                "BAR": {
+                    "team_short": "BAR",
+                    "source": "offline_cache_test",
+                    "candidates": ["Lamine Yamal"],
+                    "tracks": {
+                        "28": {
+                            "observed_digits": "10",
+                            "observed_traits": "curly dark hair",
+                            "scores": {"Lamine Yamal": {"p_number": 0.95, "p_visual": 0.88}},
+                        }
+                    },
+                }
+            }
+            cache_p.write_text(json.dumps(cache_payload), encoding="utf-8")
+            with mock.patch("vision_pipeline.pass3_identity_solver.requests.post") as mock_post:
+                res = score_team_strips_gemini(
+                    team_short="BAR",
+                    strip_image_path=strip_p,
+                    track_ids=[28],
+                    candidates=[{"name": "Lamine Yamal", "shirt_no": 10, "position": "FWR"}],
+                    cache_path=cache_p,
+                    api_key="dummy-key",
+                )
+            mock_post.assert_not_called()
+            self.assertEqual(res["tracks"]["28"]["observed_digits"], "10")
+
+        # Locked-shirt guard: track reading locked teammate's #12 MUST stay UNKNOWN (not steal #17!)
+        assigned_lock, diag_lock = solve_team_assignment(
+            team_short="BAR",
+            track_ids=[5],
+            candidates=[{"name": "Anthony Gordon", "shirt_no": 17, "position": "FWL"}],
+            p_position_mat=np.array([[1.0]], dtype=np.float64),
+            vision_scores={"tracks": {"5": {"observed_digits": "12", "scores": {"Anthony Gordon": {"p_number": 0.9, "p_visual": 0.9}}}}},
+            track_history={5: [(0, [10, 10, 50, 90], "DARK")]},
+            locked_player_by_shirt={"12": "Xavi Espart"},
+        )
+        self.assertEqual(assigned_lock, {})
+        self.assertEqual(diag_lock["locked_shirt_skips"], 1)
 
 
 if __name__ == "__main__":
