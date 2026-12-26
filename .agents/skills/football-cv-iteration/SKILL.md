@@ -12,7 +12,7 @@ description: >-
 ## 1. Gate With Unit Tests First
 Always verify unit tests and syntax before running multi-minute video passes:
 ```powershell
-$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py tests/test_pass3_identity.py tests/test_tactical_timeline.py tests/test_production_hardening.py -v
+$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py tests/test_pass3_identity.py tests/test_tactical_timeline.py tests/test_production_hardening.py tests/test_remotion_adapter.py -v
 ```
 
 ## 2. Choose the Fastest Execution Mode
@@ -90,6 +90,12 @@ Never assume a third-party CMC option improves tracking on broadcast grass pans.
    ```powershell
    $env:PYTHONPATH="."; python -m vision_pipeline.export_tactical_timeline `
      --run-dir "output/<run_name>" --whoscored "<whoscored_raw.json>" --start-sec 660
+   ```
+4. **Full narrated Remotion tactical breakdown render (`<= 12 MB` AAC preview):**
+   ```powershell
+   $env:PYTHONPATH="."; python scripts/run_tactical_breakdown.py `
+     --run-dir "output/<run_name>" --video "<raw_clip.mp4>" `
+     --whoscored "<whoscored_raw.json>" --max-beats 4
    ```
 
 ## 7. Wrap Up

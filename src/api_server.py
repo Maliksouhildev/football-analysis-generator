@@ -219,8 +219,39 @@ def analyze_match():
 
     home_team = home_team or "Home"
     away_team = away_team or "Away"
+    engine_mode = str(data.get("engine", "legacy")).lower().strip()
 
-    logger.info(f"n8n triggered Masterclass: {home_team} vs {away_team} (duration: {duration}s)")
+    logger.info(f"n8n triggered Masterclass ({engine_mode}): {home_team} vs {away_team} (duration: {duration}s)")
+
+    if engine_mode == "v13":
+        try:
+            from scripts.run_tactical_breakdown import run_tactical_breakdown
+            ws_path = data.get("whoscored_path") or data.get("whoscored")
+            run_dir = data.get("run_dir") or str(PROJECT_ROOT / "output" / (fixture_id or f"{home_team}_vs_{away_team}".lower().replace(" ", "_")))
+            if not video_path or not ws_path:
+                return jsonify({"status": "error", "error": "engine=v13 requires video_path and whoscored_path"}), 400
+            res = run_tactical_breakdown(
+                run_dir=Path(run_dir),
+                raw_video_path=Path(video_path),
+                ws_json_path=Path(ws_path),
+                ball_json=Path(data["ball_json"]) if data.get("ball_json") else None,
+                start_sec=float(data.get("start_sec", 0.0)),
+                max_beats=int(data.get("max_beats", 4)),
+            )
+            return jsonify({
+                "status": "success",
+                "engine": "v13",
+                "match": f"{home_team} vs {away_team}",
+                "job_id": res.get("job_id"),
+                "video_file": res.get("master_mp4"),
+                "preview_file": res.get("preview_mp4"),
+                "events_analyzed": res.get("beats", 0),
+                "composition": "TacticalMasterclass",
+                "resolution": "1920x1080 @ 30fps",
+            })
+        except Exception as e:
+            logger.error(f"v13 breakdown failed: {e}", exc_info=True)
+            return jsonify({"status": "error", "error": str(e), "rendered": False}), 500
 
     try:
         result = runner.run(

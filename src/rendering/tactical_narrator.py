@@ -310,8 +310,12 @@ class TacticalNarrator:
     """Generates 3-beat broadcast commentary lockstep scripts and keyframe tactical analysis."""
 
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
-        self.endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
+        if api_key is not None:
+            self.api_key = str(api_key).strip()
+        else:
+            from vision_pipeline.pass3_identity_solver import load_pass3_api_key
+            self.api_key = load_pass3_api_key()
+        self.endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         self._circuit_open = False
         self._circuit_opened_at = 0.0
         self._cooldown = 120.0
@@ -635,6 +639,71 @@ class TacticalNarrator:
         home_norm = _normalize_name(home_team)
         away_norm = _normalize_name(away_team)
 
+        # Authoritative dynamic roster path (e.g. from v13_prod + WhoScored JSON):
+        # Strictly bypasses legacy hardcoded 2024 KNOWN_CLUB_ROSTERS & PHANTOM_REPLACEMENTS.
+        if active_roster and isinstance(active_roster, dict) and active_roster.get("authoritative"):
+            home_club_key = str(active_roster.get("home_name") or home_team or "Home").strip()
+            away_club_key = str(active_roster.get("away_name") or away_team or "Away").strip()
+            all_players_by_team: Dict[str, str] = {}
+            home_players_list: List[str] = []
+            away_players_list: List[str] = []
+            side_records: Dict[str, List[Dict[str, Any]]] = {"home": [], "away": []}
+
+            for side, club_key, out_lines in (
+                ("home", home_club_key, home_players_list),
+                ("away", away_club_key, away_players_list),
+            ):
+                s_list = active_roster.get(side) or active_roster.get(f"{side}_players") or []
+                for item in s_list:
+                    if isinstance(item, dict):
+                        p_name = str(item.get("name", "")).strip()
+                        p_num = item.get("shirtNo", item.get("shirt_no", item.get("number", "")))
+                        p_role = str(item.get("position", item.get("role", "?")))
+                    else:
+                        p_name = str(item).strip()
+                        p_num, p_role = "", "?"
+                    if not p_name:
+                        continue
+                    side_records[side].append({"name": p_name, "short": p_name.split()[-1], "number": p_num, "role": p_role})
+                    out_lines.append(f"#{p_num} {p_name} ({p_role})" if p_num != "" else f"{p_name} ({p_role})")
+                    all_players_by_team[_normalize_name(p_name)] = club_key
+                    for part in p_name.split():
+                        if len(part) >= 4:
+                            all_players_by_team[_normalize_name(part)] = club_key
+
+            def _build_dyn_data(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
+                starters = [r["short"] for r in recs]
+                att = next((r["short"] for r in recs if any(t in r["role"].upper() for t in ("FW", "ST", "AM"))), starters[-1] if starters else "teammate")
+                cre = next((r["short"] for r in recs if any(t in r["role"].upper() for t in ("MC", "DM", "CM", "ML", "MR"))), starters[0] if starters else "teammate")
+                gk = next((r["short"] for r in recs if "GK" in r["role"].upper()), "goalkeeper")
+                return {
+                    "players": recs,
+                    "default_starters": starters,
+                    "star_attacker": att,
+                    "star_creator": cre,
+                    "goalkeeper": gk,
+                }
+
+            firewall_text = (
+                f"[HOME CLUB: {home_club_key}]\n"
+                + "\n".join(f"  * {line}" for line in home_players_list)
+                + f"\n\n[AWAY CLUB: {away_club_key}]\n"
+                + "\n".join(f"  * {line}" for line in away_players_list)
+                + f"\n\nCRITICAL FIREWALL RULE: {home_club_key} players can ONLY pass, cross, combine with, or assist teammates of {home_club_key}. "
+                f"{away_club_key} players can ONLY pass, cross, combine with, or assist teammates of {away_club_key}. "
+                f"Cross-team interactions can ONLY be tackles, blocks, duels, saves, or interceptions! "
+                f"ONLY name players listed above — never invent or substitute other players."
+            )
+            return {
+                "home_club": home_club_key,
+                "away_club": away_club_key,
+                "home_data": _build_dyn_data(side_records["home"]),
+                "away_data": _build_dyn_data(side_records["away"]),
+                "all_players_by_team": all_players_by_team,
+                "firewall_text": firewall_text,
+                "authoritative": True,
+            }
+
         home_club_key = None
         away_club_key = None
         for club, data in KNOWN_CLUB_ROSTERS.items():
@@ -871,7 +940,7 @@ class TacticalNarrator:
         req_data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
 
-        models_to_try = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+        models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-lite-latest"]
         last_exc = None
         idx_m = 0
 
@@ -881,84 +950,87 @@ class TacticalNarrator:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
             req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
 
-            try:
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
-                        m = re.search(r'\{.*\}', raw_text, re.DOTALL)
-                        clean_text = m.group(0) if m else raw_text
-                        if clean_text.startswith("```json"):
-                            clean_text = clean_text[7:].strip()
-                        elif clean_text.startswith("```"):
-                            clean_text = clean_text[3:].strip()
-                        if clean_text.endswith("```"):
-                            clean_text = clean_text[:-3].strip()
-                        parsed = json.loads(clean_text)
-                        b2_text = str(parsed.get("beat_2_cause", "")).strip()
-                        b2_steps = parsed.get("beat_2_steps") or {}
-                        if not isinstance(b2_steps, dict) or not all(k in b2_steps for k in ("step_1", "step_2", "step_3", "step_4")):
-                            s_list = [s.strip() for s in re.split(r'(?<=[.!?])\s+', b2_text) if s.strip()]
-                            if len(s_list) >= 4:
-                                b2_steps = {
-                                    "step_1": s_list[0],
-                                    "step_2": s_list[1],
-                                    "step_3": s_list[2],
-                                    "step_4": " ".join(s_list[3:]),
-                                }
-                            else:
-                                b2_steps = {
-                                    "step_1": b2_text,
-                                    "step_2": b2_text,
-                                    "step_3": b2_text,
-                                    "step_4": b2_text,
-                                }
-                        logger.info("Successfully generated 3-beat script via %s.", model_name)
-                        b1_str = str(parsed.get("beat_1_setup", "")).strip()
-                        if not b1_str.endswith((".", "!", "?")):
-                            b1_str += "."
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+                            m = re.search(r'\{.*\}', raw_text, re.DOTALL)
+                            clean_text = m.group(0) if m else raw_text
+                            if clean_text.startswith("```json"):
+                                clean_text = clean_text[7:].strip()
+                            elif clean_text.startswith("```"):
+                                clean_text = clean_text[3:].strip()
+                            if clean_text.endswith("```"):
+                                clean_text = clean_text[:-3].strip()
+                            parsed = json.loads(clean_text)
+                            b2_text = str(parsed.get("beat_2_cause", "")).strip()
+                            b2_steps = parsed.get("beat_2_steps") or {}
+                            if not isinstance(b2_steps, dict) or not all(k in b2_steps for k in ("step_1", "step_2", "step_3", "step_4")):
+                                s_list = [s.strip() for s in re.split(r'(?<=[.!?])\s+', b2_text) if s.strip()]
+                                if len(s_list) >= 4:
+                                    b2_steps = {
+                                        "step_1": s_list[0],
+                                        "step_2": s_list[1],
+                                        "step_3": s_list[2],
+                                        "step_4": " ".join(s_list[3:]),
+                                    }
+                                else:
+                                    b2_steps = {
+                                        "step_1": b2_text,
+                                        "step_2": b2_text,
+                                        "step_3": b2_text,
+                                        "step_4": b2_text,
+                                    }
+                            logger.info("Successfully generated 3-beat script via %s.", model_name)
+                            b1_str = str(parsed.get("beat_1_setup", "")).strip()
+                            if not b1_str.endswith((".", "!", "?")):
+                                b1_str += "."
 
-                        if not b2_text.endswith((".", "!", "?")):
-                            b2_text += "."
+                            if not b2_text.endswith((".", "!", "?")):
+                                b2_text += "."
 
-                        b3_str = str(parsed.get("beat_3_effect", "")).strip()
-                        if not b3_str.endswith((".", "!", "?")):
-                            b3_str += "."
+                            b3_str = str(parsed.get("beat_3_effect", "")).strip()
+                            if not b3_str.endswith((".", "!", "?")):
+                                b3_str += "."
 
-                        raw_segs = parsed.get("speed_segments") or []
-                        speed_segs: List[Dict[str, Any]] = []
-                        if isinstance(raw_segs, list) and raw_segs:
-                            for s in raw_segs:
-                                if isinstance(s, dict) and "segment_type" in s and "rate" in s:
-                                    try:
-                                        m = SpeedSegment(**s)
-                                        speed_segs.append(m.model_dump() if hasattr(m, "model_dump") else m.dict())
-                                    except Exception:
-                                        pass
-                        if not speed_segs or not any(s.get("segment_type") == "FREEZE_HOLD" for s in speed_segs):
-                            speed_segs = self._create_default_speed_segments(cause_telestration)
+                            raw_segs = parsed.get("speed_segments") or []
+                            speed_segs: List[Dict[str, Any]] = []
+                            if isinstance(raw_segs, list) and raw_segs:
+                                for s in raw_segs:
+                                    if isinstance(s, dict) and "segment_type" in s and "rate" in s:
+                                        try:
+                                            m = SpeedSegment(**s)
+                                            speed_segs.append(m.model_dump() if hasattr(m, "model_dump") else m.dict())
+                                        except Exception:
+                                            pass
+                            if not speed_segs or not any(s.get("segment_type") == "FREEZE_HOLD" for s in speed_segs):
+                                speed_segs = self._create_default_speed_segments(cause_telestration)
 
-                        return {
-                            "beat_1_setup": b1_str,
-                            "beat_2_cause": b2_text,
-                            "beat_2_steps": b2_steps,
-                            "beat_3_effect": b3_str,
-                            "speed_segments": speed_segs,
-                        }
-            except urllib.error.HTTPError as e:
-                last_exc = e
-                if e.code == 429 or "429" in str(e):
-                    logger.warning("Gemini model '%s' returned HTTP 429 rate limit. Sleeping 4 seconds and retrying with fallback flash models...", model_name)
-                    time.sleep(4.0)
-                    for rm in ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]:
-                        if rm not in models_to_try[idx_m:]:
-                            models_to_try.append(rm)
-                    continue
-                logger.warning("Gemini model '%s' HTTP %s: %s", model_name, e.code, e)
-            except Exception as e:
-                logger.warning("Gemini model '%s' failed for 3-beat script: %s", model_name, e)
-                last_exc = e
+                            return {
+                                "beat_1_setup": b1_str,
+                                "beat_2_cause": b2_text,
+                                "beat_2_steps": b2_steps,
+                                "beat_3_effect": b3_str,
+                                "speed_segments": speed_segs,
+                            }
+                except urllib.error.HTTPError as e:
+                    last_exc = e
+                    if e.code in (429, 500, 502, 503, 504):
+                        wait_s = 1.5 * (2 ** attempt)
+                        logger.warning("Gemini model '%s' HTTP %s (attempt %d/3); backoff %.1fs...", model_name, e.code, attempt + 1, wait_s)
+                        if attempt < 2:
+                            time.sleep(wait_s)
+                        continue
+                    logger.warning("Gemini model '%s' HTTP %s: %s", model_name, e.code, e)
+                    break
+                except Exception as e:
+                    logger.warning("Gemini model '%s' failed for 3-beat script (attempt %d/3): %s", model_name, attempt + 1, e)
+                    last_exc = e
+                    if attempt < 2:
+                        time.sleep(1.5 * (2 ** attempt))
 
         if last_exc:
             raise last_exc
@@ -1325,11 +1397,12 @@ class TacticalNarrator:
             if not text or not isinstance(text, str):
                 return text
 
-            # 1. Eradicate phantom players
-            for phantom, rep_dict in PHANTOM_REPLACEMENTS.items():
-                if re.search(r'\b' + re.escape(phantom) + r'\b', text, re.I):
-                    rep = rep_dict.get(home_club, rep_dict.get(away_club, "teammate"))
-                    text = re.sub(r'\b' + re.escape(phantom) + r'\b', rep, text, flags=re.I)
+            # 1. Eradicate phantom players ONLY when NOT using an authoritative dynamic match roster
+            if not roster_info.get("authoritative"):
+                for phantom, rep_dict in PHANTOM_REPLACEMENTS.items():
+                    if re.search(r'\b' + re.escape(phantom) + r'\b', text, re.I):
+                        rep = rep_dict.get(home_club, rep_dict.get(away_club, "teammate"))
+                        text = re.sub(r'\b' + re.escape(phantom) + r'\b', rep, text, flags=re.I)
 
             # 2. Ban "Backed by..." openers & rewrite naturally
             m_lead = re.match(
@@ -1356,18 +1429,19 @@ class TacticalNarrator:
                 text = pattern.sub(repl, text)
 
             # 4. Enforce Team Firewall & Zero Cross-Team Passing
-            if 'courtois' in text.lower() and 'lewandowski' in text.lower():
-                text = re.sub(
-                    r'Courtois delivers under intense pressure,\s*while Lewandowski exploits',
-                    'Courtois is pressed into a hurried clearance as Lewandowski challenges in the',
-                    text,
-                    flags=re.I,
-                )
+            if not roster_info.get("authoritative"):
+                if 'courtois' in text.lower() and 'lewandowski' in text.lower():
+                    text = re.sub(
+                        r'Courtois delivers under intense pressure,\s*while Lewandowski exploits',
+                        'Courtois is pressed into a hurried clearance as Lewandowski challenges in the',
+                        text,
+                        flags=re.I,
+                    )
 
-            m_exp = re.search(r'exploiting\s+(Vin[ií]cius(?:\s+Jr)?)\'s\s+(?:spatial\s+)?overload', text, re.I)
-            if m_exp:
-                text = text[:m_exp.start(1)] + 'Raphinha' + text[m_exp.end(1):]
-                text = re.sub(r'\boverload\b', 'channel run', text, flags=re.I)
+                m_exp = re.search(r'exploiting\s+(Vin[ií]cius(?:\s+Jr)?)\'s\s+(?:spatial\s+)?overload', text, re.I)
+                if m_exp:
+                    text = text[:m_exp.start(1)] + 'Raphinha' + text[m_exp.end(1):]
+                    text = re.sub(r'\boverload\b', 'channel run', text, flags=re.I)
 
             pass_pat = re.compile(
                 r'(\b(?:passes?|passing|passed|slides?|sliding|slid|threads?|threading|threaded|'

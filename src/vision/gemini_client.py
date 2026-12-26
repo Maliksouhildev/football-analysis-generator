@@ -904,8 +904,12 @@ class GeminiVisionClient:
         self.max_retries = max(1, int(max_retries))
         self.offline_extractor = OfflineTacticalExtractor()
 
-        # Dual authentication resolution
-        resolved_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+        # Standalone authentication resolution (.env PASS3_GEMINI_API_KEY only — never machine GEMINI_API_KEY)
+        if api_key is not None:
+            resolved_key = str(api_key).strip()
+        else:
+            from vision_pipeline.pass3_identity_solver import load_pass3_api_key
+            resolved_key = load_pass3_api_key()
         self.api_key: Optional[str] = resolved_key if resolved_key else None
 
         # Mode determination
