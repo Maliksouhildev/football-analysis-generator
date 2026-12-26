@@ -220,3 +220,13 @@
 - **Dynamic Active-XI Substitutions & Red Cards (`vision_pipeline/pass3_identity_solver.py`)**: Added `parse_active_xi_timeline()`, `get_active_xi_at_time()`, and `sync_bank_with_timeline()` parsing `SubstitutionOff`, `SubstitutionOn`, and `Card` (`Red`/`SecondYellow`) events from `whoscored_raw_*.json` (verified against `output/el_clasico_1993934/whoscored_raw_1993934.json`).
 - **Pipeline Integration (`vision_pipeline/full_clip_tracker_sync.py`)**: Wired `SceneCutGuard`, `apply_cut_segment_breaks`, `PlayerAppearanceBank`, and `parse_active_xi_timeline` into Pass 1/2/3 (`PASS3_GEMINI_API_KEY` log message corrected).
 - **Unit Tests**: Added `tests/test_production_hardening.py` (scene-cut/replay skipping, Wave-2 rescue zero-API/zero-dups, minute-65 sub swap & red card + real WhoScored smoke test) -> **42/42 passing**.
+
+## Milestone P3: One-Command Universal Match Runner & v13 Regression Proof
+- **Universal Runner (`scripts/run_match_pipeline.py`)**: Single standalone CLI running `Scene-Cut Guard -> Pass 1 -> Pass 2A/2B -> Pass 3 (GK + Wave-2 Bank + Vision/Hungarian) -> Pass 4 (Render + ffmpeg Preview + tactical_timeline.json)`. Supports `--chunk-sec` (default `180s`) memory-safe rolling chunks carrying `match_appearance_bank.json` + Active-XI state, auto-reuses `pass12_cache.pkl` / `pass3_vision_cache.json` (bypass with `--force-recompute`), and prints an aligned summary table.
+- **Full-Clip Regression (`output/screen_rec_171709_v13_prod/`)** (`54.5s` end-to-end):
+  - Tracks: `228 -> 79` stitched (`avg 19.85s`, `gsi_after=0`, `per_track_team_flashes=0`).
+  - Tiers (`v12_pass3 -> v13_prod`): `CERTAIN=20, PROBABLE=15, UNKNOWN=44` -> **`CERTAIN=19, PROBABLE=33, UNKNOWN=27`** (`-38.6%` fewer orange `UNKNOWN` fragments!).
+  - Wave-2 OSNet Appearance Bank Rescue: **`+23 PROBABLE`** rescued with **`0` API tokens**, `176` overlapping fragments blocked by mutual exclusion, `15` bank entries persisted to `match_appearance_bank.json`.
+  - Integrity: **`21/22`** unique players, `same_frame_duplicate_names=0`, `cross_team_certain_mismatches=0`, `ball_detected_frame_pct=87.5%`, `max_step_world_jump_px=78.3px`.
+  - Outputs: `tactical_timeline.json` (`646.1 KB`, `monotonic=True`, `unknown_hallucinations=0`, `31` events, `84` keyframes, `7` cues), `tracked_el_clasico.mp4` (`135.08 MB`), `tracked_preview_upload.mp4` (`10.77 MB`).
+- **Unit Tests**: Active suites (`test_production_hardening.py`, `test_tactical_timeline.py`, `test_pass3_identity.py`, `test_tracker_upgrades.py`) -> **42/42 passing** (`0.340s`).

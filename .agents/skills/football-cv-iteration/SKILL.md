@@ -12,10 +12,18 @@ description: >-
 ## 1. Gate With Unit Tests First
 Always verify unit tests and syntax before running multi-minute video passes:
 ```powershell
-$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py tests/test_pass3_identity.py tests/test_tactical_timeline.py -v
+$env:PYTHONPATH="."; python -m unittest tests/test_tracker_upgrades.py tests/test_pass3_identity.py tests/test_tactical_timeline.py tests/test_production_hardening.py -v
 ```
 
 ## 2. Choose the Fastest Execution Mode
+- **One-command universal production runner (supports `--chunk-sec 180` for long matches):**
+  ```powershell
+  $env:PYTHONPATH="."; python scripts/run_match_pipeline.py `
+    --video "<raw_clip.mp4>" --whoscored "<whoscored_raw.json>" `
+    --ball-json "output/wasb_ball.json" --out "output/<run_name>" `
+    --start-sec 660 --stride 2
+  ```
+  Auto-reuses `pass12_cache.pkl` and `pass3_vision_cache.json` (pass `--force-recompute` to bypass), runs Wave-2 `OSNet` Appearance Bank Rescue (`0` tokens), exports `tracked_preview_upload.mp4` + `tactical_timeline.json`, and saves `match_appearance_bank.json`.
 - **Fast physics/stitching/DP tuning (`< 3s`, no video encode):**
   ```powershell
   $env:PYTHONPATH="."; python vision_pipeline/full_clip_tracker_sync.py `

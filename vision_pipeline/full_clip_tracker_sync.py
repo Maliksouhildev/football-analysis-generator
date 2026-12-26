@@ -2647,6 +2647,10 @@ def run_full_pipeline(
             fps=fps,
         )
         pass3b_summary["enabled"] = True
+        if appearance_bank.entries:
+            bank_out_p = out_dir / "match_appearance_bank.json"
+            appearance_bank.save(bank_out_p)
+            pass3b_summary["appearance_bank_path"] = str(bank_out_p)
         certain_tid_info.update(new_cert_3b)
         probable_tid_info.update(new_prob_3b)
         for tid_p, rec_p in new_prob_3b.items():
@@ -2889,6 +2893,8 @@ def run_full_pipeline(
         "anchor_records": anchor_records,
         "output_video": str(out_video_path),
         "output_preview_video": str(preview_video_path) if preview_video_path else None,
+        "scene_cut_frames": scene_cut_frames,
+        "scene_cut_telemetry": scene_cut_telemetry,
     }
     (out_dir / "tracking_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     logger.info(f"Pipeline finished in {report['elapsed_sec']}s -> {out_video_path}")
