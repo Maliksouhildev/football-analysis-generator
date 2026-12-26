@@ -454,6 +454,41 @@ class StatefulBallTracker:
                         bx, by = float(c_best["cx"]), float(c_best["cy"])
                         prev_f = f_curr
 
+        # 2.5 Single-frame glitch-spike filter (cleats/lines causing 1-frame snap-out-and-back spikes)
+        spike_rejects = 0
+        valid_frames = [f for f in frame_order if tracked[f] is not None]
+        if len(valid_frames) >= 3:
+            to_drop: List[int] = []
+            for k in range(1, len(valid_frames) - 1):
+                fa, fb, fc = valid_frames[k - 1], valid_frames[k], valid_frames[k + 1]
+                span = fc - fa
+                if span <= 0 or span > 6:
+                    continue
+                ba, bb, bc = tracked[fa], tracked[fb], tracked[fc]
+                assert ba is not None and bb is not None and bc is not None
+                pxa, pya = pan_map.get(fa, (0.0, 0.0))
+                pxb, pyb = pan_map.get(fb, (0.0, 0.0))
+                pxc, pyc = pan_map.get(fc, (0.0, 0.0))
+                wax, way = ba["center"][0] + pxa, ba["center"][1] + pya
+                wbx, wby = bb["center"][0] + pxb, bb["center"][1] + pyb
+                wcx, wcy = bc["center"][0] + pxc, bc["center"][1] + pyc
+
+                neighbor_speed = math.hypot(wcx - wax, wcy - way) / float(span)
+                if neighbor_speed > 45.0:
+                    continue
+                alpha = (fb - fa) / float(span)
+                lx = wax + alpha * (wcx - wax)
+                ly = way + alpha * (wcy - way)
+                dev_lin = math.hypot(wbx - lx, wby - ly)
+                dist_a = math.hypot(wbx - wax, wby - way)
+                dist_c = math.hypot(wbx - wcx, wby - wcy)
+                if dev_lin > 48.0 and dist_a > 45.0 and dist_c > 45.0:
+                    to_drop.append(fb)
+            for fb in to_drop:
+                tracked[fb] = None
+                spike_rejects += 1
+                raw_detected = max(0, raw_detected - 1)
+
         # 3. Offline Pan-Compensated Bidirectional Interpolation across 1..max_interp_frames (up to 15 frames)
         interpolated_frames = 0
         valid_indices = [i for i, f in enumerate(frame_order) if tracked[f] is not None]
@@ -495,12 +530,52 @@ class StatefulBallTracker:
                         }
                         interpolated_frames += 1
 
+        # 4. Recompute clean pan-compensated world velocities (px/frame) after spike filtering & interpolation
+        valid_frames_post = [f for f in frame_order if tracked[f] is not None]
+        for idx_v, f_curr in enumerate(valid_frames_post):
+            b_curr = tracked[f_curr]
+            assert b_curr is not None
+            pxc, pyc = pan_map.get(f_curr, (0.0, 0.0))
+            wcx, wcy = b_curr["center"][0] + pxc, b_curr["center"][1] + pyc
+
+            f_prev = valid_frames_post[idx_v - 1] if idx_v > 0 else None
+            f_next = valid_frames_post[idx_v + 1] if (idx_v + 1) < len(valid_frames_post) else None
+            use_prev = f_prev is not None and (f_curr - f_prev) <= 4
+            use_next = f_next is not None and (f_next - f_curr) <= 4
+
+            if use_prev and use_next:
+                assert f_prev is not None and f_next is not None
+                bp, bn = tracked[f_prev], tracked[f_next]
+                assert bp is not None and bn is not None
+                pxp, pyp = pan_map.get(f_prev, (0.0, 0.0))
+                pxn, pyn = pan_map.get(f_next, (0.0, 0.0))
+                df = float(max(1, f_next - f_prev))
+                b_curr["vx"] = float(((bn["center"][0] + pxn) - (bp["center"][0] + pxp)) / df)
+                b_curr["vy"] = float(((bn["center"][1] + pyn) - (bp["center"][1] + pyp)) / df)
+            elif use_next:
+                assert f_next is not None
+                bn = tracked[f_next]
+                assert bn is not None
+                pxn, pyn = pan_map.get(f_next, (0.0, 0.0))
+                df = float(max(1, f_next - f_curr))
+                b_curr["vx"] = float(((bn["center"][0] + pxn) - wcx) / df)
+                b_curr["vy"] = float(((bn["center"][1] + pyn) - wcy) / df)
+            elif use_prev:
+                assert f_prev is not None
+                bp = tracked[f_prev]
+                assert bp is not None
+                pxp, pyp = pan_map.get(f_prev, (0.0, 0.0))
+                df = float(max(1, f_curr - f_prev))
+                b_curr["vx"] = float((wcx - (bp["center"][0] + pxp)) / df)
+                b_curr["vy"] = float((wcy - (bp["center"][1] + pyp)) / df)
+
         covered = sum(1 for f in frame_order if tracked[f] is not None)
         stats = {
             "total_frames": len(frame_order),
             "detected_frames": raw_detected,
             "interpolated_frames": interpolated_frames,
             "rejected_teleports": rejected_teleports,
+            "spike_rejects": spike_rejects,
             "sock_rejects": sock_rejects,
             "ref_rejects": ref_rejects,
             "coverage_pct": round(100.0 * covered / max(1, len(frame_order)), 1),
@@ -772,7 +847,7 @@ class TiledBallCarrierDetector:
                         px0, py0 = cum_pan.get(last_seen_f, (0.0, 0.0))
                         px1, py1 = cum_pan.get(f_idx, (0.0, 0.0))
                         dist = math.hypot(cx - (live_xy[0] - (px1 - px0)), cy - (live_xy[1] - (py1 - py0)))
-                        if dist <= 75.0 * df:
+                        if dist <= 65.0 * df:
                             best_guide = c
                             break
                     elif c["conf"] >= 0.25:
@@ -795,7 +870,7 @@ class TiledBallCarrierDetector:
 
         cap.release()
 
-        tracker = StatefulBallTracker(stride=stride, max_jump_per_frame=75.0, max_interp_frames=15)
+        tracker = StatefulBallTracker(stride=stride, max_jump_per_frame=65.0, max_interp_frames=15)
         tracked, stats = tracker.track_sequence(
             frame_order=frame_order,
             raw_candidates=raw_candidates,

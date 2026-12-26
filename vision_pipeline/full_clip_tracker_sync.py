@@ -59,6 +59,7 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
     rosters: Dict[str, Dict[str, Any]] = {}
     tmap: Dict[int, str] = {}
     team_short_map: Dict[int, str] = {}
+    gk_player_ids: set[int] = set()
 
     for side in ("home", "away"):
         t = raw[side]
@@ -80,11 +81,17 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
                 sub_in is not None and clip_min >= int(sub_in) and (sub_out is None or clip_min < int(sub_out))
             )
             if active:
+                pid_val = p.get("playerId")
+                pos_str = str(p.get("position", "?"))
+                is_gk = pos_str.upper() == "GK"
+                if is_gk and pid_val is not None:
+                    gk_player_ids.add(int(pid_val))
                 active_players.append({
-                    "player_id": p.get("playerId"),
-                    "name": p.get("name", pmap.get(int(p.get("playerId", 0)), "Unknown")),
+                    "player_id": pid_val,
+                    "name": p.get("name", pmap.get(int(pid_val or 0), "Unknown")),
                     "shirtNo": p.get("shirtNo"),
-                    "position": p.get("position", "?"),
+                    "position": pos_str,
+                    "is_gk": is_gk,
                 })
 
         rosters[side] = {
@@ -113,12 +120,38 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
                 "team_short": team_short_map.get(tid, "?"),
                 "player": pname,
                 "player_id": pid,
+                "is_gk": bool(pid is not None and pid in gk_player_ids),
                 "type": ev.get("type", {}).get("displayName", ""),
                 "x": ev.get("x"),
                 "y": ev.get("y"),
+                "endX": ev.get("endX"),
+                "endY": ev.get("endY"),
             })
 
     return {"rosters": rosters, "touches": touches, "home_short": rosters["home"]["short"], "away_short": rosters["away"]["short"]}
+
+
+def extract_torso_hsv_hist(
+    frame: np.ndarray,
+    x1: float, y1: float, x2: float, y2: float,
+) -> Optional[np.ndarray]:
+    """Extracts an L2-normalized 16x8 Hue-Saturation torso histogram for appearance-gated stitching."""
+    h_img, w_img = frame.shape[:2]
+    tx1 = max(0, int(x1 + (x2 - x1) * 0.25))
+    tx2 = min(w_img, int(x2 - (x2 - x1) * 0.25))
+    ty1 = max(0, int(y1 + (y2 - y1) * 0.20))
+    ty2 = min(h_img, int(y1 + (y2 - y1) * 0.48))
+    if tx2 <= tx1 + 1 or ty2 <= ty1 + 1:
+        return None
+    patch = frame[ty1:ty2, tx1:tx2]
+    if patch.size == 0:
+        return None
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256]).flatten().astype(np.float32)
+    norm = float(np.linalg.norm(hist))
+    if norm < 1e-6:
+        return None
+    return hist / norm
 
 
 def classify_kit_dynamic(
@@ -126,7 +159,7 @@ def classify_kit_dynamic(
     turf_mask: np.ndarray,
     x1: float, y1: float, x2: float, y2: float,
 ) -> str:
-    """Classifies upper-torso shirt color into LIGHT, DARK, or REF using median BGR/HSV."""
+    """Classifies upper-torso shirt color into LIGHT, DARK, REF, or GK using median BGR/HSV."""
     h_img, w_img = frame.shape[:2]
     tx1 = max(0, int(x1 + (x2 - x1) * 0.28))
     tx2 = min(w_img, int(x2 - (x2 - x1) * 0.28))
@@ -152,6 +185,15 @@ def classify_kit_dynamic(
     ):
         return "REF"
 
+    # Distinct goalkeeper green / neon-green / bright-orange / hot-pink kits
+    if (
+        (med_g - med_r > 20 and med_g - med_b > 12 and med_g > 110)
+        or (40 <= med_h <= 80 and med_s > 75 and med_v > 115)
+        or (6 <= med_h <= 18 and med_s > 145 and med_v > 165)
+        or (142 <= med_h <= 168 and med_s > 120 and med_v > 150)
+    ):
+        return "GK"
+
     fy = min(h_img - 1, int(y2))
     fx = min(w_img - 1, max(0, int((x1 + x2) / 2.0)))
     turf_above = int(np.sum(turf_mask[max(0, int(y1)):fy, max(0, fx - 10):min(w_img, fx + 10)] > 0))
@@ -162,9 +204,14 @@ def classify_kit_dynamic(
 
 
 def estimate_camera_pan(prev_gray: np.ndarray, curr_gray: np.ndarray) -> Tuple[float, float]:
-    """Fast phase-correlation estimate of global camera pan (dx, dy) in full-res pixels."""
+    """
+    Fast phase-correlation estimate of global camera pan (cam_dx, cam_dy) in full-res pixels.
+    OpenCV phaseCorrelate(prev, curr) returns image shift (-cam_dx, -cam_dy): when the camera
+    pans right (+cam_dx), static pitch features shift left in curr. Negating returns true
+    camera motion so world_pos = screen_pos + cum_pan is pan-invariant.
+    """
     shift, _ = cv2.phaseCorrelate(np.float32(prev_gray), np.float32(curr_gray))
-    return float(shift[0] * 4.0), float(shift[1] * 4.0)
+    return float(-shift[0] * 4.0), float(-shift[1] * 4.0)
 
 
 def _compute_clamped_velocity(
@@ -195,25 +242,35 @@ def _compute_clamped_velocity(
     return vx, vy
 
 
+def _avg_hist(hists: List[np.ndarray]) -> Optional[np.ndarray]:
+    if not hists:
+        return None
+    mean_h = np.mean(np.stack(hists, axis=0), axis=0).astype(np.float32)
+    norm = float(np.linalg.norm(mean_h))
+    if norm < 1e-6:
+        return None
+    return mean_h / norm
+
+
 def stitch_tracklets(
     track_history: Dict[int, List[Tuple[int, List[float], str]]],
     cum_pan: Dict[int, Tuple[float, float]],
     fps: float,
-    max_gap_frames: int = 90,
+    max_gap_frames: Optional[int] = None,
     max_sprint_px_per_sec: float = 240.0,
-) -> Tuple[Dict[int, List[Tuple[int, List[float], str]]], Dict[int, str]]:
+    track_hists: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    min_torso_cosine: float = 0.75,
+) -> Tuple[Dict[int, List[Tuple[int, List[float], str]]], Dict[int, str], Dict[int, set]]:
     """
-    Global velocity-extrapolated Hungarian tracklet stitching:
-    - Computes pan-compensated world exit/entry velocities (clamped to realistic sprint speed)
-      and median start/end bbox heights per tracklet.
-    - Builds a time-scaled cost matrix for non-overlapping same-kit tracklets across
-      1 <= gap_frames <= 90 (up to 3.0s):
-        p_pred = p_end_A + v_end_A * gap_sec
-        max_dist = 45.0 + 130.0 * gap_sec
-        height_rel_diff <= 0.30
-        cost = extrapolated_dist + abs(h_end_A - h_start_B) * 2.0
-    - Solves globally via scipy.optimize.linear_sum_assignment and chains A -> B -> C into ST<id>.
+    Tightened global velocity-extrapolated + appearance-gated Hungarian tracklet stitching:
+    - Restricts gap to <= 1.0s (default max_gap_frames = int(round(fps))) and pan-compensated
+      extrapolated distance to <= min(80.0, 35.0 + 45.0 * gap_sec).
+    - Requires torso HSV histogram cosine similarity >= min_torso_cosine when histograms exist.
+    - Returns (stitched_history, stitched_kit, stitch_boundaries) where stitch_boundaries[tid]
+      holds the seam frames of every merge so identity propagation halts at stitch seams.
     """
+    if max_gap_frames is None:
+        max_gap_frames = max(1, int(round(1.0 * fps)))
     by_kit: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
     for tid, hist in track_history.items():
@@ -238,6 +295,15 @@ def stitch_tracklets(
         h_start = float(np.median(heights[: min(5, len(heights))]))
         h_end = float(np.median(heights[-min(5, len(heights)):]))
 
+        hist_start = None
+        hist_end = None
+        if track_hists is not None and tid in track_hists:
+            th = track_hists[tid]
+            s_hists = [th[pt[0]] for pt in start_slice if pt[0] in th]
+            e_hists = [th[pt[0]] for pt in end_slice if pt[0] in th]
+            hist_start = _avg_hist(s_hists)
+            hist_end = _avg_hist(e_hists)
+
         by_kit[maj_kb].append({
             "tid": tid,
             "kit": maj_kb,
@@ -249,6 +315,8 @@ def stitch_tracklets(
             "v_end": v_end,
             "h_start": h_start,
             "h_end": h_end,
+            "hist_start": hist_start,
+            "hist_end": hist_end,
         })
 
     parent: Dict[int, int] = {tid: tid for tid in track_history.keys()}
@@ -259,6 +327,7 @@ def stitch_tracklets(
             x = parent[x]
         return x
 
+    seam_edges: List[Tuple[int, int, int]] = []
     INF = 1e9
     for kit, nodes in by_kit.items():
         n = len(nodes)
@@ -277,12 +346,14 @@ def stitch_tracklets(
                 if not (1 <= gap_frames <= max_gap_frames):
                     continue
                 gap_sec = gap_frames / fps
+                if gap_sec > 1.0 + 1e-6:
+                    continue
 
                 pred_x = a["p_end"][0] + a["v_end"][0] * gap_sec
                 pred_y = a["p_end"][1] + a["v_end"][1] * gap_sec
                 extrapolated_dist = math.hypot(pred_x - b["p_start"][0], pred_y - b["p_start"][1])
 
-                max_dist = 45.0 + 130.0 * gap_sec
+                max_dist = min(80.0, 35.0 + 45.0 * gap_sec)
                 if extrapolated_dist > max_dist:
                     continue
 
@@ -290,22 +361,34 @@ def stitch_tracklets(
                 if h_diff / max(a["h_end"], b["h_start"], 1.0) > 0.30:
                     continue
 
-                cost_matrix[i, j] = extrapolated_dist + h_diff * 2.0
+                app_pen = 0.0
+                if a["hist_end"] is not None and b["hist_start"] is not None:
+                    cos_sim = float(np.dot(a["hist_end"], b["hist_start"]))
+                    if cos_sim < min_torso_cosine:
+                        continue
+                    app_pen = (1.0 - cos_sim) * 40.0
+
+                cost_matrix[i, j] = extrapolated_dist + h_diff * 2.0 + app_pen
 
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
-        # Valid edges form disjoint directed chains A -> B -> C; union into root track ID
         for r, c in zip(row_ind, col_ind):
             if cost_matrix[r, c] < INF * 0.5:
                 root_a = find(nodes[r]["tid"])
                 root_b = find(nodes[c]["tid"])
                 if root_a != root_b:
-                    # Keep the earlier tracklet as root
                     parent[root_b] = root_a
+                    seam_edges.append((nodes[r]["tid"], nodes[r]["f_end"], nodes[c]["f_start"]))
 
     stitched: Dict[int, List[Tuple[int, List[float], str]]] = defaultdict(list)
     for tid, hist in track_history.items():
         if hist:
             stitched[find(tid)].extend(hist)
+
+    stitch_boundaries: Dict[int, set] = defaultdict(set)
+    for src_tid, f_end_a, f_start_b in seam_edges:
+        root_tid = find(src_tid)
+        stitch_boundaries[root_tid].add(f_end_a)
+        stitch_boundaries[root_tid].add(f_start_b)
 
     stitched_kit: Dict[int, str] = {}
     for root_tid, hist in list(stitched.items()):
@@ -315,7 +398,7 @@ def stitch_tracklets(
         stitched[root_tid] = [by_f[f] for f in sorted(by_f.keys())]
         stitched_kit[root_tid] = Counter(item[2] for item in stitched[root_tid]).most_common(1)[0][0]
 
-    return stitched, stitched_kit
+    return stitched, stitched_kit, stitch_boundaries
 
 
 def infer_team_kit_mapping(
@@ -344,7 +427,354 @@ def infer_team_kit_mapping(
         agreeing = score_away_light
 
     confidence = (agreeing / float(total)) if total > 0 else 0.0
-    return {"LIGHT": light_team, "DARK": dark_team, "REF": "REF"}, confidence
+    return {"LIGHT": light_team, "DARK": dark_team, "REF": "REF", "GK": "GK"}, confidence
+
+
+def _bbox_iou(b1: List[float], b2: List[float]) -> float:
+    ix1 = max(b1[0], b2[0])
+    iy1 = max(b1[1], b2[1])
+    ix2 = min(b1[2], b2[2])
+    iy2 = min(b1[3], b2[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    a1 = max(1.0, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = max(1.0, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+    return inter / max(1.0, a1 + a2 - inter)
+
+
+def compute_bounded_span(
+    tid: int,
+    anchor_frame: int,
+    stitched_history: Dict[int, List[Tuple[int, List[float], str]]],
+    stitch_boundaries: Dict[int, set],
+    frame_bodies: Dict[int, List[Dict[str, Any]]],
+    stitched_kit: Dict[int, str],
+    fps: float = 30.0,
+    max_gap_sec: float = 0.5,
+    max_same_team_iou: float = 0.25,
+) -> List[int]:
+    """
+    Computes bounded safe propagation span [prop_start, prop_end] walking backward and forward
+    from anchor_frame, halting at:
+      1. Any stitch seam boundary in stitch_boundaries[tid]
+      2. Any occlusion gap > max_gap_sec (0.5s)
+      3. Any same-kit crossing overlap with IoU > max_same_team_iou (0.25)
+    """
+    hist = stitched_history.get(tid, [])
+    if not hist:
+        return [anchor_frame, anchor_frame]
+
+    frames = [item[0] for item in hist]
+    bboxes = {item[0]: item[1] for item in hist}
+    kb = stitched_kit.get(tid, "DARK")
+    seams = stitch_boundaries.get(tid, set())
+    max_gap_f = max_gap_sec * fps
+
+    # Locate anchor index (or closest frame in track history)
+    anchor_idx = min(range(len(frames)), key=lambda i: abs(frames[i] - anchor_frame))
+
+    def has_same_team_crossing(f_idx: int) -> bool:
+        self_box = bboxes[f_idx]
+        for peer in frame_bodies.get(f_idx, []):
+            if peer["tid"] == tid:
+                continue
+            if peer.get("kit_bucket") != kb:
+                continue
+            if _bbox_iou(self_box, peer["bbox"]) > max_same_team_iou:
+                return True
+        return False
+
+    # Walk backward from anchor_idx
+    start_idx = anchor_idx
+    for i in range(anchor_idx - 1, -1, -1):
+        f_prev = frames[i + 1]
+        f_curr = frames[i]
+        if (f_prev - f_curr) > max_gap_f:
+            break
+        if f_prev in seams or f_curr in seams:
+            break
+        if has_same_team_crossing(f_curr):
+            break
+        start_idx = i
+
+    # Walk forward from anchor_idx
+    end_idx = anchor_idx
+    for i in range(anchor_idx + 1, len(frames)):
+        f_prev = frames[i - 1]
+        f_curr = frames[i]
+        if (f_curr - f_prev) > max_gap_f:
+            break
+        if f_prev in seams or f_curr in seams:
+            break
+        if has_same_team_crossing(f_curr):
+            break
+        end_idx = i
+
+    return [frames[start_idx], frames[end_idx]]
+
+
+def classify_touch_kinematics(
+    f_idx: int,
+    tid: int,
+    ball_map: Dict[int, Optional[Dict[str, Any]]],
+    tid_feet_by_frame: Dict[int, Dict[int, Tuple[float, float]]],
+    cum_pan: Dict[int, Tuple[float, float]],
+    stride: int = 2,
+) -> Dict[str, Any]:
+    """
+    Directional radial kinematics around f_idx relative to candidate player tid:
+    Distinguishes KICK/RELEASE (ball leaves player with outgoing acceleration or sharp redirect)
+    from TRAP/CONTROL (ball approaches player and decelerates toward rest).
+    """
+    b_now = ball_map.get(f_idx)
+    feet_map = tid_feet_by_frame.get(tid, {})
+    if b_now is None or f_idx not in feet_map:
+        return {
+            "is_kick": False,
+            "is_trap": False,
+            "impulse": 0.0,
+            "v_before": 0.0,
+            "v_after": 0.0,
+            "dr_before": 0.0,
+            "dr_after": 0.0,
+            "out_vx": 0.0,
+            "out_vy": 0.0,
+        }
+
+    def ball_world(f: int) -> Optional[Tuple[float, float]]:
+        b = ball_map.get(f)
+        if b is None:
+            return None
+        px, py = cum_pan.get(f, (0.0, 0.0))
+        return (b["center"][0] + px, b["center"][1] + py)
+
+    def foot_world(f: int, fallback_f: int) -> Tuple[float, float]:
+        ft = feet_map.get(f, feet_map[fallback_f])
+        px, py = cum_pan.get(f if f in feet_map else fallback_f, (0.0, 0.0))
+        return (ft[0] + px, ft[1] + py)
+
+    wb_now = ball_world(f_idx)
+    assert wb_now is not None
+    wf_now = foot_world(f_idx, f_idx)
+    d_now = math.hypot(wb_now[0] - wf_now[0], wb_now[1] - wf_now[1])
+
+    # Nearest valid ball frame before (2..6 frames back) and after (2..6 frames ahead, plus far 4..10)
+    f_prev = None
+    for df in range(max(1, stride), 7):
+        if ball_map.get(f_idx - df) is not None:
+            f_prev = f_idx - df
+            break
+
+    f_next = None
+    for df in range(max(1, stride), 7):
+        if ball_map.get(f_idx + df) is not None:
+            f_next = f_idx + df
+            break
+
+    f_far = None
+    for df in range(max(4, stride * 2), 11):
+        if ball_map.get(f_idx + df) is not None:
+            f_far = f_idx + df
+            break
+
+    in_vx, in_vy, v_before, d_before = 0.0, 0.0, 0.0, d_now
+    if f_prev is not None:
+        wb_prev = ball_world(f_prev)
+        assert wb_prev is not None
+        wf_prev = foot_world(f_prev, f_idx)
+        d_before = math.hypot(wb_prev[0] - wf_prev[0], wb_prev[1] - wf_prev[1])
+        dt_b = float(max(1, f_idx - f_prev))
+        in_vx = (wb_now[0] - wb_prev[0]) / dt_b
+        in_vy = (wb_now[1] - wb_prev[1]) / dt_b
+        v_before = math.hypot(in_vx, in_vy)
+
+    out_vx, out_vy, v_after, d_after = 0.0, 0.0, 0.0, d_now
+    if f_next is not None:
+        wb_next = ball_world(f_next)
+        assert wb_next is not None
+        wf_next = foot_world(f_next, f_idx)
+        d_after = math.hypot(wb_next[0] - wf_next[0], wb_next[1] - wf_next[1])
+        dt_a = float(max(1, f_next - f_idx))
+        out_vx = (wb_next[0] - wb_now[0]) / dt_a
+        out_vy = (wb_next[1] - wb_now[1]) / dt_a
+        v_after = math.hypot(out_vx, out_vy)
+
+    d_after_far = d_after
+    if f_far is not None:
+        wb_far = ball_world(f_far)
+        assert wb_far is not None
+        wf_far = foot_world(f_far, f_idx)
+        d_after_far = math.hypot(wb_far[0] - wf_far[0], wb_far[1] - wf_far[1])
+
+    dr_before = d_now - d_before   # negative means ball approached player
+    dr_after = d_after - d_now     # positive means ball departed player
+    dr_far = d_after_far - d_now
+
+    # Vector impulse scaled by stride (comparable to previous step_impulse threshold)
+    impulse = 0.0
+    if f_prev is not None and f_next is not None:
+        impulse = math.hypot(out_vx - in_vx, out_vy - in_vy) * float(max(1, stride))
+    elif f_next is not None:
+        impulse = v_after * float(max(1, stride))
+
+    # Trap: ball approached from afar and decelerated onto player without launching away
+    is_trap = (
+        f_prev is not None
+        and (d_before - d_now) > 6.0
+        and v_before >= 4.0
+        and v_after < v_before * 0.80
+        and dr_after <= 10.0
+        and dr_far <= 18.0
+    )
+
+    # Kick/Release: ball clearly moves away after f_idx with outgoing acceleration OR sharp one-touch redirect
+    departing = (dr_after > 5.0) or (dr_far > 14.0 and dr_after > 1.0)
+    accelerating_out = (v_after > v_before * 1.15 and v_after >= 3.2)
+    one_touch_redirect = (v_after >= 5.0 and impulse >= 10.0 and dr_far > 14.0)
+    is_kick = (f_next is not None) and departing and (not is_trap) and (accelerating_out or one_touch_redirect)
+
+    return {
+        "is_kick": bool(is_kick),
+        "is_trap": bool(is_trap),
+        "impulse": float(impulse),
+        "v_before": float(v_before),
+        "v_after": float(v_after),
+        "dr_before": float(dr_before),
+        "dr_after": float(dr_after),
+        "dr_far": float(dr_far),
+        "out_vx": float(out_vx),
+        "out_vy": float(out_vy),
+    }
+
+
+def align_events_monotonic_dp(
+    events: List[Dict[str, Any]],
+    candidates_by_event: List[List[Dict[str, Any]]],
+    clip_start_sec: float,
+    fps: float,
+    max_offset_drift_sec: float = 0.6,
+    max_global_offset_dev_sec: float = 1.4,
+    skip_cost: float = 68.0,
+    return_cost: bool = False,
+) -> Any:
+    """
+    Global monotonic Dynamic Programming alignment between ordered WhoScored events
+    and detected kick/touch candidates with explicit ABSTAIN/SKIP state and bounded
+    local clock-offset drift (|Δt_i - Δt_{prev}| <= max_offset_drift_sec).
+    Returns (aligned_candidates_per_event, baseline_global_offset_sec) or
+    (aligned_candidates_per_event, baseline_global_offset_sec, best_final_cost) when return_cost=True.
+    """
+    m = len(events)
+    if m == 0:
+        return ([], 0.0, 0.0) if return_cost else ([], 0.0)
+
+    # Estimate global baseline clock offset Δt = t_video - t_whoscored from high-confidence multi-frame kicks
+    prior_offsets: List[float] = []
+    for ev, cands in zip(events, candidates_by_event):
+        strong = [
+            c for c in cands
+            if c.get("is_kick") and int(c.get("consec", 1)) >= 2 and c["dist"] <= 26.0 and c.get("dir_penalty", 0.0) <= 1.0
+        ]
+        if not strong:
+            strong = [c for c in cands if c.get("is_kick") and c["dist"] <= 22.0 and c.get("dir_penalty", 0.0) <= 1.0]
+        if not strong:
+            continue
+        best = min(strong, key=lambda c: c["dist"] - 0.25 * c["impulse"])
+        t_vid = clip_start_sec + best["frame"] / fps
+        prior_offsets.append(t_vid - float(ev["t_sec"]))
+    delta_global = float(np.median(prior_offsets)) if len(prior_offsets) >= 3 else 0.0
+
+    def cand_offset(ev_idx: int, c: Dict[str, Any]) -> float:
+        return (clip_start_sec + c["frame"] / fps) - float(events[ev_idx]["t_sec"])
+
+    def unary_cost(ev_idx: int, c: Dict[str, Any]) -> float:
+        off = cand_offset(ev_idx, c)
+        off_pen = 10.0 * abs(off - delta_global)
+        imp_bonus = min(18.0, 0.35 * float(c.get("impulse", 0.0)))
+        consec_bonus = min(8.0, 3.5 * max(0, int(c.get("consec", 1)) - 1))
+        kick_pen = 0.0 if c.get("is_kick") else 14.0
+        dir_pen = float(c.get("dir_penalty", 0.0))
+        return float(c["dist"]) - imp_bonus - consec_bonus + off_pen + kick_pen + dir_pen
+
+    INF = 1e12
+    dp: List[List[float]] = []
+    parent: List[List[Optional[Tuple[int, int]]]] = []
+    min_distinct_gap_f = max(4, int(round(0.20 * fps)))
+    same_tid_conflict_gap_f = int(round(0.80 * fps))
+
+    for i in range(m):
+        cands_i = candidates_by_event[i]
+        dp_i = [INF] * len(cands_i)
+        par_i: List[Optional[Tuple[int, int]]] = [None] * len(cands_i)
+
+        for j, cj in enumerate(cands_i):
+            off_cur = cand_offset(i, cj)
+            if prior_offsets and abs(off_cur - delta_global) > max_global_offset_dev_sec:
+                continue
+            u_cost = unary_cost(i, cj)
+            # Option 1: match event i as the FIRST matched event (skipping 0..i-1)
+            best_c = i * skip_cost + u_cost
+            best_p: Optional[Tuple[int, int]] = None
+
+            # Option 2: transition from any earlier matched (p, k)
+            for p in range(i):
+                cands_p = candidates_by_event[p]
+                dp_p = dp[p]
+                gap_skips_cost = (i - p - 1) * skip_cost
+                same_player = (events[i]["player"] == events[p]["player"])
+                for k, ck in enumerate(cands_p):
+                    prev_cost = dp_p[k]
+                    if prev_cost >= INF * 0.5:
+                        continue
+                    f_prev = ck["frame"]
+                    f_cur = cj["frame"]
+                    if f_cur <= f_prev:
+                        continue
+                    if (not same_player) and (f_cur - f_prev < min_distinct_gap_f):
+                        continue
+                    # Forbid tagging the exact same track ID as two different players within 0.8s
+                    if (not same_player) and (cj["tid"] == ck["tid"]) and (f_cur - f_prev < same_tid_conflict_gap_f):
+                        continue
+
+                    off_prev = cand_offset(p, ck)
+                    drift = abs(off_cur - off_prev)
+                    if drift > max_offset_drift_sec + 1e-6:
+                        continue
+
+                    cand_total = prev_cost + gap_skips_cost + u_cost + 24.0 * drift
+                    if cand_total < best_c:
+                        best_c = cand_total
+                        best_p = (p, k)
+
+            dp_i[j] = best_c
+            par_i[j] = best_p
+
+        dp.append(dp_i)
+        parent.append(par_i)
+
+    # Choose optimal terminal state (including skipping all events)
+    best_final_cost = m * skip_cost
+    best_end: Optional[Tuple[int, int]] = None
+    for i in range(m):
+        tail_skip = (m - 1 - i) * skip_cost
+        for j, cost_ij in enumerate(dp[i]):
+            if cost_ij + tail_skip < best_final_cost:
+                best_final_cost = cost_ij + tail_skip
+                best_end = (i, j)
+
+    chosen: List[Optional[Dict[str, Any]]] = [None] * m
+    cur = best_end
+    while cur is not None:
+        i, j = cur
+        chosen[i] = candidates_by_event[i][j]
+        cur = parent[i][j]
+
+    if return_cost:
+        return chosen, delta_global, best_final_cost
+    return chosen, delta_global
 
 
 def split_conflicting_tracks(
@@ -354,23 +784,33 @@ def split_conflicting_tracks(
     tid_team_short: Dict[int, str],
     frame_bodies: Dict[int, List[Dict[str, Any]]],
     shirt_lookup: Dict[str, Any],
-) -> Tuple[Dict[int, Dict[str, Any]], int]:
+    stitch_boundaries: Optional[Dict[int, set]] = None,
+    fps: float = 30.0,
+) -> Tuple[Dict[int, Dict[str, Any]], int, int]:
     """
-    Anti-Poisoning Conflict Splitting:
-    If a stitched tracklet ST<id> receives anchors for 2+ different WhoScored players at
-    timestamps t1 < t2, splits ST<id> at the crossing frame t_split inside [t1, t2] where
-    ST<id> was closest to another same-kit tracklet (within 80px, else midpoint (t1+t2)//2).
-    Updates stitched_history, stitched_kit, tid_team_short, and frame_bodies in-place.
+    Hard Conflict Quarantine + Anti-Poisoning Splitting + Bounded Propagation:
+    - Never allows a single track ID to hold two different player identities.
+    - If a track receives anchors for 2+ different players:
+        * Searches inside (t1, t2) for a real uncertainty frame: stitch seam, occlusion gap > 0.3s,
+          or same-kit peer crossing (dist < 80px or IoU > 0.15).
+        * If ALL pairs have a real uncertainty/crossing split frame, splits the track cleanly into
+          distinct track IDs.
+        * Otherwise QUARANTINES the track and strips CERTAIN status from every anchor on it.
+    - Computes bounded propagation span [prop_start, prop_end] halting at stitch seams,
+      occlusion gaps > 0.5s, and same-kit crossings (IoU > 0.25).
+    Returns (certain_tid_info, conflict_splits, quarantined_tracks).
     """
+    if stitch_boundaries is None:
+        stitch_boundaries = defaultdict(set)
     certain_tid_info: Dict[int, Dict[str, Any]] = {}
     conflict_splits = 0
+    quarantined_tracks = 0
     next_tid = (max(stitched_history.keys()) + 1000) if stitched_history else 10000
 
     for orig_tid, anchor_list in list(anchors_by_tid.items()):
         if not anchor_list or orig_tid not in stitched_history:
             continue
 
-        # Sort anchors chronologically and collapse consecutive identical-player anchors
         anchor_list.sort(key=lambda a: a["frame"])
         grouped: List[Dict[str, Any]] = []
         for a in anchor_list:
@@ -383,6 +823,9 @@ def split_conflicting_tracks(
             a = grouped[0]
             w = a["touch"]
             hist = stitched_history[orig_tid]
+            prop_span = compute_bounded_span(
+                orig_tid, a["frame"], stitched_history, stitch_boundaries, frame_bodies, stitched_kit, fps=fps
+            )
             certain_tid_info[orig_tid] = {
                 "tid": orig_tid,
                 "name": w["player"],
@@ -390,46 +833,81 @@ def split_conflicting_tracks(
                 "team_short": w["team_short"],
                 "dist": a["dist"],
                 "consec": int(a.get("consec", 1)),
+                "impulse": float(a.get("impulse", 0.0)),
                 "anchor_frame": a["frame"],
                 "clock": w["clock"],
                 "span_frames": [hist[0][0], hist[-1][0]],
+                "prop_span": prop_span,
             }
             continue
 
-        # Multi-player conflict detected on orig_tid -> compute split frames between adjacent players
+        # Multi-player conflict detected on orig_tid
         kit_bucket = stitched_kit[orig_tid]
         team_short = tid_team_short[orig_tid]
         full_hist = stitched_history[orig_tid]
         hist_by_f = {f: bbox for f, bbox, _ in full_hist}
+        sorted_fs = sorted(hist_by_f.keys())
+        seams = stitch_boundaries.get(orig_tid, set())
 
         split_points: List[int] = []
+        can_cleanly_split = True
+
         for k in range(len(grouped) - 1):
             t1 = grouped[k]["frame"]
             t2 = grouped[k + 1]["frame"]
-            best_split_f = (t1 + t2) // 2
-            min_peer_dist = 80.0
+            best_split_f: Optional[int] = None
 
-            for f_idx in sorted(hist_by_f.keys()):
-                if not (t1 <= f_idx <= t2):
-                    continue
-                b_self = hist_by_f[f_idx]
-                sx = (b_self[0] + b_self[2]) / 2.0
-                sy = (b_self[1] + b_self[3]) / 2.0
-                for peer in frame_bodies.get(f_idx, []):
-                    if peer["tid"] == orig_tid or peer["kit_bucket"] != kit_bucket:
+            # Priority 1: Stitch seam inside (t1, t2)
+            seam_in_range = [f for f in sorted_fs if t1 < f < t2 and f in seams]
+            if seam_in_range:
+                best_split_f = seam_in_range[len(seam_in_range) // 2]
+
+            # Priority 2: Occlusion gap > 0.3s inside [t1, t2]
+            if best_split_f is None:
+                in_range = [f for f in sorted_fs if t1 <= f <= t2]
+                max_gap = 0
+                gap_f = None
+                for idx_r in range(len(in_range) - 1):
+                    g = in_range[idx_r + 1] - in_range[idx_r]
+                    if g > max_gap:
+                        max_gap = g
+                        gap_f = in_range[idx_r]
+                if gap_f is not None and (max_gap / fps) > 0.30:
+                    best_split_f = gap_f
+
+            # Priority 3: Same-kit peer crossing (dist < 80px or IoU > 0.15)
+            if best_split_f is None:
+                min_peer_dist = 80.0
+                for f_idx in sorted_fs:
+                    if not (t1 <= f_idx <= t2):
                         continue
-                    pb = peer["bbox"]
-                    px = (pb[0] + pb[2]) / 2.0
-                    py = (pb[1] + pb[3]) / 2.0
-                    d = math.hypot(sx - px, sy - py)
-                    if d < min_peer_dist:
-                        min_peer_dist = d
-                        best_split_f = f_idx
+                    b_self = hist_by_f[f_idx]
+                    sx = (b_self[0] + b_self[2]) / 2.0
+                    sy = (b_self[1] + b_self[3]) / 2.0
+                    for peer in frame_bodies.get(f_idx, []):
+                        if peer["tid"] == orig_tid or peer.get("kit_bucket") != kit_bucket:
+                            continue
+                        pb = peer["bbox"]
+                        px = (pb[0] + pb[2]) / 2.0
+                        py = (pb[1] + pb[3]) / 2.0
+                        d = math.hypot(sx - px, sy - py)
+                        iou = _bbox_iou(b_self, pb)
+                        if d < min_peer_dist or iou > 0.15:
+                            min_peer_dist = min(min_peer_dist, d)
+                            best_split_f = f_idx
 
+            if best_split_f is None:
+                can_cleanly_split = False
+                break
             split_points.append(best_split_f)
-            conflict_splits += 1
+
+        if not can_cleanly_split:
+            # Quarantine unresolvable conflict: strip CERTAIN status completely from orig_tid
+            quarantined_tracks += 1
+            continue
 
         # Partition full_hist into len(grouped) sub-tracklets
+        conflict_splits += len(split_points)
         boundaries = [-1] + split_points + [10**9]
         for seg_idx, anchor in enumerate(grouped):
             lo, hi = boundaries[seg_idx], boundaries[seg_idx + 1]
@@ -444,16 +922,19 @@ def split_conflicting_tracks(
             stitched_history[seg_tid] = seg_hist
             stitched_kit[seg_tid] = kit_bucket
             tid_team_short[seg_tid] = team_short
+            seg_frames = {item[0] for item in seg_hist}
+            stitch_boundaries[seg_tid] = {f for f in seams if f in seg_frames}
 
-            # Re-tag frame_bodies entries belonging to this split segment
             if seg_tid != orig_tid:
-                seg_frames = {item[0] for item in seg_hist}
                 for f_idx in seg_frames:
                     for b in frame_bodies.get(f_idx, []):
                         if b["tid"] == orig_tid:
                             b["tid"] = seg_tid
 
             w = anchor["touch"]
+            prop_span = compute_bounded_span(
+                seg_tid, anchor["frame"], stitched_history, stitch_boundaries, frame_bodies, stitched_kit, fps=fps
+            )
             certain_tid_info[seg_tid] = {
                 "tid": seg_tid,
                 "name": w["player"],
@@ -461,30 +942,31 @@ def split_conflicting_tracks(
                 "team_short": w["team_short"],
                 "dist": anchor["dist"],
                 "consec": int(anchor.get("consec", 1)),
+                "impulse": float(anchor.get("impulse", 0.0)),
                 "anchor_frame": anchor["frame"],
                 "clock": w["clock"],
                 "span_frames": [seg_hist[0][0], seg_hist[-1][0]],
+                "prop_span": prop_span,
             }
 
-    # Enforce physical bijection: the same player cannot be CERTAIN on two overlapping tracklets simultaneously
+    # Enforce physical bijection on bounded propagation spans: same player cannot be CERTAIN on two overlapping tracks
     by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for info in certain_tid_info.values():
         by_name[info["name"]].append(info)
     for pname, infos in by_name.items():
         if len(infos) < 2:
             continue
-        # Rank stronger anchors first (higher hysteresis consec, then tighter foot distance)
-        infos.sort(key=lambda x: (-int(x.get("consec", 1)), float(x["dist"])))
+        infos.sort(key=lambda x: (-float(x.get("impulse", 0.0)), -int(x.get("consec", 1)), float(x["dist"])))
         kept: List[Dict[str, Any]] = []
         for cand in infos:
-            s1, e1 = cand["span_frames"]
-            overlaps = any(max(s1, k["span_frames"][0]) <= min(e1, k["span_frames"][1]) for k in kept)
+            s1, e1 = cand["prop_span"]
+            overlaps = any(max(s1, k["prop_span"][0]) <= min(e1, k["prop_span"][1]) for k in kept)
             if overlaps:
                 certain_tid_info.pop(cand["tid"], None)
             else:
                 kept.append(cand)
 
-    return certain_tid_info, conflict_splits
+    return certain_tid_info, conflict_splits, quarantined_tracks
 
 
 def build_montage_and_guess_gemini(
@@ -667,6 +1149,7 @@ def run_full_pipeline(
     )
     body_model = YOLO(player_model_path, task="detect")
     raw_track_history: Dict[int, List[Tuple[int, List[float], str]]] = defaultdict(list)
+    raw_track_hists: Dict[int, Dict[int, np.ndarray]] = defaultdict(dict)
     cum_pan: Dict[int, Tuple[float, float]] = {}
     prev_small_gray = None
     pan_x, pan_y = 0.0, 0.0
@@ -718,6 +1201,9 @@ def run_full_pipeline(
                 max_area_ratio = max(max_area_ratio, area_ratio)
                 kb = classify_kit_dynamic(frame, turf_mask, x1, y1, x2, y2)
                 raw_track_history[int(tid)].append((f_idx, [x1, y1, x2, y2], kb))
+                thist = extract_torso_hsv_hist(frame, x1, y1, x2, y2)
+                if thist is not None:
+                    raw_track_hists[int(tid)][f_idx] = thist
 
         if max_area_ratio > 0.08:
             cut_frame = f_idx
@@ -726,12 +1212,14 @@ def run_full_pipeline(
 
     cap.release()
 
-    stitched_history, stitched_kit = stitch_tracklets(
+    stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
         raw_track_history,
         cum_pan,
         fps=fps,
-        max_gap_frames=90,
+        max_gap_frames=max(1, int(round(1.0 * fps))),
         max_sprint_px_per_sec=240.0,
+        track_hists=raw_track_hists,
+        min_torso_cosine=0.75,
     )
     avg_track_duration_sec = (
         float(np.mean([(hist[-1][0] - hist[0][0]) / fps for hist in stitched_history.values() if hist]))
@@ -795,21 +1283,23 @@ def run_full_pipeline(
     ball_coverage_pct = round(100.0 * total_win_covered / max(1, total_win_frames), 1)
     total_interpolated = int(ball_stats["interpolated_frames"])
     total_rejected_teleports = int(ball_stats["rejected_teleports"])
+    total_spike_rejects = int(ball_stats.get("spike_rejects", 0))
     total_sock_rejects = int(ball_stats["sock_rejects"])
     total_ref_rejects = int(ball_stats.get("ref_rejects", 0))
     logger.info(
         f"[Pass 2A Summary] Ball coverage (clip={ball_stats['coverage_pct']:.1f}%, windows={ball_coverage_pct:.1f}%) "
         f"| ROI320 hits: {ball_stats.get('roi320_hits', 0)} | Full searches: {ball_stats.get('full_searches', 0)} "
-        f"| Interpolated: {total_interpolated} | Rejected teleports: {total_rejected_teleports} "
+        f"| Interpolated: {total_interpolated} | Teleports: {total_rejected_teleports} | Spikes: {total_spike_rejects} "
         f"| Cleat rejects: {total_sock_rejects} | Ref upper-body rejects: {total_ref_rejects}"
     )
 
     # =========================================================================
-    # PASS 2B: Two-Pass Kit Lock -> Feet-Only Hysteresis + Kick-Impulse Anchoring -> Conflict Splitting
+    # PASS 2B: Kit Lock -> Signed Radial Kick Kinematics -> Monotonic DP Alignment -> Hard Conflict Quarantine
     # =========================================================================
-    # Pre-Pass (Kit Lock): unambiguous contacts where EXACTLY ONE non-REF tracklet has feet within 0.45 * bbox_height
     unambiguous_votes: List[Tuple[str, str]] = []
     for w, win_frames, tracked_balls in window_tracked_balls:
+        if w.get("is_gk"):
+            continue
         for f_idx in win_frames:
             ball = tracked_balls.get(f_idx)
             if ball is None:
@@ -817,7 +1307,7 @@ def run_full_pipeline(
             bx, by = ball["center"]
             near_players = []
             for b in frame_bodies.get(f_idx, []):
-                if b["kit_bucket"] == "REF":
+                if b["kit_bucket"] in ("REF", "GK"):
                     continue
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
                 if d_foot <= max(35.0, 0.45 * b["height"]):
@@ -830,140 +1320,292 @@ def run_full_pipeline(
         stid: kit_to_team.get(kb, kb) for stid, kb in stitched_kit.items()
     }
 
-    # Main Anchor Pass: strict same-team feet-only + possession hysteresis (>=2 strided frames) OR kick-impulse
-    anchors_by_tid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-    anchor_events_log: List[str] = []
-    last_anchor_frame = -18
-    last_player_name: Optional[str] = None
-    last_pos: Optional[Tuple[float, float]] = None
+    # Pre-index player feet by (tid -> {frame: (fx, fy)}) for directional radial kinematics
+    tid_feet_by_frame: Dict[int, Dict[int, Tuple[float, float]]] = defaultdict(dict)
+    for f_idx, bodies in frame_bodies.items():
+        for b in bodies:
+            tid_feet_by_frame[b["tid"]][f_idx] = (float(b["foot"][0]), float(b["foot"][1]))
+
+    KICK_REQUIRED_TYPES = {
+        "Pass", "Clearance", "Shot", "SavedShot", "MissedShots", "Goal", "CornerAwarded", "Punch", "Cross",
+    }
+    DRIBBLE_CARRY_TYPES = {"TakeOn", "GoodSkill"}
+
+    def _ball_entered_from_edge(f_idx: int) -> bool:
+        b_now = ball_cache.get(f_idx)
+        if b_now is None:
+            return True
+        bx_now = float(b_now["center"][0])
+        if bx_now < 0.05 * w_img or bx_now > 0.95 * w_img:
+            return True
+        # Check if the ball first appeared near the left/right frame edge within 0.45s before f_idx
+        lookback = int(round(0.45 * fps))
+        prior_fs = [f for f in range(max(0, f_idx - lookback), f_idx + 1, stride) if ball_cache.get(f) is not None]
+        if prior_fs:
+            first_f = prior_fs[0]
+            first_b = ball_cache.get(first_f)
+            if first_b is not None:
+                fx0 = float(first_b["center"][0])
+                # Also check if there was no ball visible right before first_f
+                had_earlier = any(ball_cache.get(f) is not None for f in range(max(0, first_f - stride * 4), first_f, stride))
+                if (not had_earlier) and (fx0 < 0.08 * w_img or fx0 > 0.92 * w_img):
+                    return True
+        return False
+
+    # Step 1: Extract raw kinematically valid candidates per WhoScored event
+    events_in_clip: List[Dict[str, Any]] = []
+    raw_candidates_by_event: List[List[Dict[str, Any]]] = []
 
     for w, win_frames, tracked_balls in window_tracked_balls:
-        step_vels: Dict[int, Tuple[float, float]] = {}
-        for i in range(len(win_frames) - 1):
-            fa, fb = win_frames[i], win_frames[i + 1]
-            ba, bb = tracked_balls.get(fa), tracked_balls.get(fb)
-            if ba is not None and bb is not None:
-                pxa, pya = cum_pan.get(fa, (0.0, 0.0))
-                pxb, pyb = cum_pan.get(fb, (0.0, 0.0))
-                step_vels[fa] = ((bb["center"][0] + pxb) - (ba["center"][0] + pxa), (bb["center"][1] + pyb) - (ba["center"][1] + pya))
+        events_in_clip.append(w)
+        ev_type = str(w.get("type", ""))
+        is_gk_ev = bool(w.get("is_gk"))
+        require_kick = ev_type in KICK_REQUIRED_TYPES
+        allow_zero_imp_dribble = ev_type in DRIBBLE_CARRY_TYPES
 
-        step_impulse: Dict[int, float] = {}
-        for i in range(1, len(win_frames) - 1):
-            f_prev, f_curr = win_frames[i - 1], win_frames[i]
-            if f_prev in step_vels and f_curr in step_vels:
-                dvx = step_vels[f_curr][0] - step_vels[f_prev][0]
-                dvy = step_vels[f_curr][1] - step_vels[f_prev][1]
-                step_impulse[f_curr] = math.hypot(dvx, dvy)
-
-        contact_candidates: List[Dict[str, Any]] = []
         consec_by_tid: Dict[int, int] = defaultdict(int)
         prev_contact_tid: Optional[int] = None
+        ev_cands: List[Dict[str, Any]] = []
 
         for f_idx in win_frames:
-            if f_idx < last_anchor_frame + 10:
-                continue
             ball = tracked_balls.get(f_idx)
             if ball is None:
                 prev_contact_tid = None
                 continue
-            bx, by = ball["center"]
+            bx, by = float(ball["center"][0]), float(ball["center"][1])
 
-            frame_best = None
+            if is_gk_ev and _ball_entered_from_edge(f_idx):
+                prev_contact_tid = None
+                continue
+
+            frame_matches: List[Tuple[float, Dict[str, Any]]] = []
             for b in frame_bodies.get(f_idx, []):
                 tid = b["tid"]
-                if tid_team_short.get(tid) != w["team_short"]:
-                    continue
-                contact_radius = max(45.0, 0.50 * b["height"])
+                kb = b["kit_bucket"]
+                cx = (b["bbox"][0] + b["bbox"][2]) / 2.0
+
+                if is_gk_ev:
+                    # Off-screen GK gate: require GK kit OR deep penalty-box player (never mid-pitch outfielder)
+                    is_gk_kit = (kb == "GK")
+                    in_pen_box = (cx < 0.14 * w_img or cx > 0.86 * w_img)
+                    if not (is_gk_kit or (in_pen_box and tid_team_short.get(tid) == w["team_short"])):
+                        continue
+                else:
+                    if tid_team_short.get(tid) != w["team_short"]:
+                        continue
+
+                contact_radius = max(40.0, 0.48 * b["height"])
                 d_foot = math.hypot(b["foot"][0] - bx, b["foot"][1] - by)
-                # For throw-ins at top touchline (y1 < 230), also allow hand/head contact distance
-                if b["bbox"][1] < 230 and d_foot > contact_radius:
-                    d_hand = math.hypot((b["bbox"][0] + b["bbox"][2]) / 2.0 - bx, b["bbox"][1] - by)
+                # Throw-ins at top touchline (y1 < 230) allow hand contact
+                if (not is_gk_ev) and b["bbox"][1] < 230 and d_foot > contact_radius:
+                    d_hand = math.hypot(cx - bx, b["bbox"][1] - by)
                     d_foot = min(d_foot, d_hand)
                 if d_foot > contact_radius:
                     continue
-
-                cx = (b["bbox"][0] + b["bbox"][2]) / 2.0
-                cy = (b["bbox"][1] + b["bbox"][3]) / 2.0
-                if (
-                    last_player_name
-                    and w["player"] != last_player_name
-                    and last_pos is not None
-                    and (f_idx - last_anchor_frame) < int(1.2 * fps)
-                    and math.hypot(cx - last_pos[0], cy - last_pos[1]) < 75.0
-                ):
+                if is_gk_ev and kb != "GK" and d_foot > 22.0:
                     continue
 
-                if frame_best is None or d_foot < frame_best["dist"]:
-                    frame_best = {
-                        "touch": w,
-                        "frame": f_idx,
-                        "dist": d_foot,
-                        "tid": tid,
-                        "bbox": b["bbox"],
-                        "ball": ball,
-                        "impulse": step_impulse.get(f_idx, 0.0),
-                    }
+                frame_matches.append((d_foot, b))
 
-            if frame_best is not None:
-                tid = frame_best["tid"]
-                consec_by_tid[tid] = (consec_by_tid[tid] + 1) if tid == prev_contact_tid else 1
-                prev_contact_tid = tid
-                frame_best["consec"] = consec_by_tid[tid]
-                contact_candidates.append(frame_best)
-            else:
+            if not frame_matches:
                 prev_contact_tid = None
+                continue
 
-        if not contact_candidates:
+            frame_matches.sort(key=lambda item: item[0])
+            top_tid = frame_matches[0][1]["tid"]
+            consec_by_tid[top_tid] = (consec_by_tid[top_tid] + 1) if top_tid == prev_contact_tid else 1
+            prev_contact_tid = top_tid
+
+            # Evaluate top-2 nearest same-team players at f_idx with signed radial kinematics
+            for d_foot, b in frame_matches[:2]:
+                tid = b["tid"]
+                c_count = consec_by_tid[tid] if tid == top_tid else 1
+                kin = classify_touch_kinematics(
+                    f_idx=f_idx,
+                    tid=tid,
+                    ball_map=ball_cache,
+                    tid_feet_by_frame=tid_feet_by_frame,
+                    cum_pan=cum_pan,
+                    stride=stride,
+                )
+
+                # Strict anchor quality gates (zero impulse=0.0 locks, zero weak/flyby c=1 locks)
+                if kin["impulse"] <= 0.0 and not (allow_zero_imp_dribble and c_count >= 2):
+                    continue
+                if c_count == 1 and (d_foot > 16.0 or kin["v_before"] > 14.0):
+                    continue
+
+                # Signed kick vs. reception gate: Pass/Clearance/Shot MUST exhibit kick/release kinematics
+                if require_kick and not kin["is_kick"]:
+                    continue
+                if (not require_kick) and kin["is_trap"] and not kin["is_kick"]:
+                    continue
+                if is_gk_ev and not kin["is_kick"]:
+                    continue
+
+                ev_cands.append({
+                    "touch": w,
+                    "frame": f_idx,
+                    "dist": float(d_foot),
+                    "tid": tid,
+                    "bbox": b["bbox"],
+                    "ball": ball,
+                    "consec": int(c_count),
+                    "impulse": float(kin["impulse"]),
+                    "is_kick": bool(kin["is_kick"]),
+                    "is_trap": bool(kin["is_trap"]),
+                    "out_vx": float(kin["out_vx"]),
+                    "out_vy": float(kin["out_vy"]),
+                    "dir_penalty": 0.0,
+                })
+
+        raw_candidates_by_event.append(ev_cands)
+
+    # Step 2 & 3: Jointly select optimal screen attack direction (+1 vs -1) via Global Monotonic DP cost
+    # (100% dynamic for any match/half: picks the attack orientation yielding the globally consistent kick sequence)
+    def _build_dir_filtered_candidates(candidate_home_sign: int) -> List[List[Dict[str, Any]]]:
+        out_lists: List[List[Dict[str, Any]]] = []
+        for w, cands in zip(events_in_clip, raw_candidates_by_event):
+            filtered: List[Dict[str, Any]] = []
+            wx, wex = w.get("x"), w.get("endX")
+            dx_ws = (float(wex) - float(wx)) if (wx is not None and wex is not None) else 0.0
+            team_sign = candidate_home_sign if w["team_short"] == home_short else -candidate_home_sign
+
+            for c in cands:
+                c_copy = dict(c)
+                c_copy["dir_penalty"] = 0.0
+                if abs(dx_ws) >= 10.0 and abs(c_copy["out_vx"]) >= 4.0:
+                    expected_vx_sign = team_sign * (1 if dx_ws > 0 else -1)
+                    actual_vx_sign = 1 if c_copy["out_vx"] > 0 else -1
+                    if actual_vx_sign != expected_vx_sign:
+                        if abs(dx_ws) >= 20.0 and abs(c_copy["out_vx"]) >= 8.0:
+                            continue  # Hard reject blatant opposite-direction long pass mismatch
+                        c_copy["dir_penalty"] = 28.0
+                filtered.append(c_copy)
+
+            filtered.sort(key=lambda c: c["dist"] - 0.30 * c["impulse"] + c["dir_penalty"])
+            out_lists.append(filtered[:30])
+        return out_lists
+
+    best_dp_tuple = None
+    for cand_sign in (+1, -1):
+        cand_lists = _build_dir_filtered_candidates(cand_sign)
+        ch, off_g, total_cost = align_events_monotonic_dp(
+            events=events_in_clip,
+            candidates_by_event=cand_lists,
+            clip_start_sec=clip_start_sec,
+            fps=fps,
+            max_offset_drift_sec=0.6,
+            max_global_offset_dev_sec=0.85,
+            skip_cost=68.0,
+            return_cost=True,
+        )
+        n_locked = sum(1 for x in ch if x is not None)
+        if best_dp_tuple is None or (total_cost, -n_locked) < (best_dp_tuple[0], -best_dp_tuple[1]):
+            best_dp_tuple = (total_cost, n_locked, cand_sign, ch, off_g)
+
+    assert best_dp_tuple is not None
+    _, _, home_attack_sign, aligned_choices, baseline_offset_sec = best_dp_tuple
+
+    anchors_by_tid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    anchor_events_log: List[str] = []
+    anchor_records: List[Dict[str, Any]] = []
+    abstained_count = 0
+
+    for ev_idx, (w, chosen) in enumerate(zip(events_in_clip, aligned_choices), 1):
+        if chosen is None:
+            abstained_count += 1
+            anchor_records.append({
+                "event_index": ev_idx,
+                "status": "ABSTAIN",
+                "clock": w["clock"],
+                "t_ws": w["t_sec"],
+                "player": w["player"],
+                "team_short": w["team_short"],
+                "is_gk": bool(w.get("is_gk")),
+                "type": w.get("type", ""),
+            })
+            anchor_events_log.append(
+                f"{w['clock']} (ABSTAIN) -> NONE: {w['player']} ({w['team_short']}, type={w.get('type','')}, gk={w.get('is_gk', False)})"
+            )
             continue
 
-        # Possession hysteresis: prefer candidates with >=2 consecutive strided frames (4+ frames) OR sharp kick impulse (>=22)
-        hysteresis_hits = [c for c in contact_candidates if c["consec"] >= 2 or c["impulse"] >= 22.0]
-        pool = hysteresis_hits if hysteresis_hits else contact_candidates
-
-        impulse_hits = [c for c in pool if c["impulse"] >= 22.0]
-        if impulse_hits:
-            first_imp_f = impulse_hits[0]["frame"]
-            cluster = [c for c in impulse_hits if c["frame"] - first_imp_f <= int(0.45 * fps)]
-            chosen = min(cluster, key=lambda c: c["dist"] - 0.15 * c["impulse"])
-        else:
-            first_f = pool[0]["frame"]
-            cluster = [pool[0]]
-            for c in pool[1:]:
-                if c["frame"] - cluster[-1]["frame"] <= stride * 3 and c["frame"] - first_f <= int(0.7 * fps):
-                    cluster.append(c)
-                else:
-                    break
-            chosen = min(cluster, key=lambda c: c["dist"])
-
-        if chosen is not None:
-            last_anchor_frame = chosen["frame"]
-            last_player_name = w["player"]
-            pb = chosen["bbox"]
-            last_pos = ((pb[0] + pb[2]) / 2.0, (pb[1] + pb[3]) / 2.0)
-            anchors_by_tid[chosen["tid"]].append(chosen)
-            anchor_events_log.append(
-                f"{w['clock']} (f={chosen['frame']}) -> ST{chosen['tid']}: {w['player']} "
-                f"({w['team_short']}, foot_dist={chosen['dist']:.1f}px, consec={chosen['consec']}, impulse={chosen['impulse']:.1f})"
-            )
+        chosen["event_index"] = ev_idx
+        anchors_by_tid[chosen["tid"]].append(chosen)
+        t_vid = clip_start_sec + chosen["frame"] / fps
+        offset_s = t_vid - float(w["t_sec"])
+        anchor_records.append({
+            "event_index": ev_idx,
+            "status": "LOCKED",
+            "clock": w["clock"],
+            "t_ws": w["t_sec"],
+            "t_vid": round(t_vid, 3),
+            "offset_sec": round(offset_s, 3),
+            "frame": int(chosen["frame"]),
+            "orig_tid": int(chosen["tid"]),
+            "tid": int(chosen["tid"]),
+            "player": w["player"],
+            "team_short": w["team_short"],
+            "is_gk": bool(w.get("is_gk")),
+            "type": w.get("type", ""),
+            "dist": round(float(chosen["dist"]), 2),
+            "consec": int(chosen["consec"]),
+            "impulse": round(float(chosen["impulse"]), 2),
+            "is_kick": bool(chosen["is_kick"]),
+        })
 
     shirt_lookup = {}
     for side in ("home", "away"):
         for p in rosters[side]["active_players"]:
             shirt_lookup[p["name"]] = p.get("shirtNo")
 
-    certain_tid_info, conflict_splits = split_conflicting_tracks(
+    certain_tid_info, conflict_splits, quarantined_tracks = split_conflicting_tracks(
         anchors_by_tid=anchors_by_tid,
         stitched_history=stitched_history,
         stitched_kit=stitched_kit,
         tid_team_short=tid_team_short,
         frame_bodies=frame_bodies,
         shirt_lookup=shirt_lookup,
+        stitch_boundaries=stitch_boundaries,
+        fps=fps,
     )
 
+    # Sync post-split / post-quarantine track IDs back onto anchor_records and anchor_events_log
+    final_anchor_lines: List[str] = []
+    # Map (frame, player) -> final tid in certain_tid_info
+    frame_bodies_tid_lookup: Dict[Tuple[int, str], int] = {}
+    for tid_k, info_k in certain_tid_info.items():
+        s0, s1 = info_k["span_frames"]
+        for rec in anchor_records:
+            if rec["status"] == "LOCKED" and rec["player"] == info_k["name"] and s0 <= rec["frame"] <= s1:
+                frame_bodies_tid_lookup[(rec["frame"], rec["player"])] = tid_k
+
+    for rec in anchor_records:
+        if rec["status"] == "ABSTAIN":
+            final_anchor_lines.append(
+                f"{rec['clock']} (ABSTAIN) -> NONE: {rec['player']} ({rec['team_short']}, type={rec['type']})"
+            )
+            continue
+        final_tid = frame_bodies_tid_lookup.get((rec["frame"], rec["player"]))
+        if final_tid is None:
+            rec["status"] = "QUARANTINED"
+            final_anchor_lines.append(
+                f"{rec['clock']} (QUARANTINED f={rec['frame']}) -> NONE: {rec['player']} ({rec['team_short']})"
+            )
+        else:
+            rec["tid"] = int(final_tid)
+            final_anchor_lines.append(
+                f"{rec['clock']} (f={rec['frame']}) -> ST{final_tid}: {rec['player']} "
+                f"({rec['team_short']}, foot_dist={rec['dist']:.1f}px, consec={rec['consec']}, impulse={rec['impulse']:.1f})"
+            )
+    anchor_events_log = final_anchor_lines
+
     logger.info(
-        f"[Pass 2B Summary] CERTAIN anchors locked: {len(certain_tid_info)} "
-        f"| Pre-pass kit mapping: {kit_to_team} (confidence={kit_confidence * 100:.1f}% from {len(unambiguous_votes)} unambiguous touches) "
-        f"| Conflict splits triggered: {conflict_splits}"
+        f"[Pass 2B Summary] CERTAIN tracks: {len(certain_tid_info)} | Locked events: "
+        f"{sum(1 for r in anchor_records if r['status'] == 'LOCKED')}/{len(events_in_clip)} "
+        f"| Abstained: {abstained_count} | Baseline offset: {baseline_offset_sec:+.2f}s | HomeAttackDir: {home_attack_sign:+d} "
+        f"| Kit map: {kit_to_team} (conf={kit_confidence * 100:.1f}%, {len(unambiguous_votes)} votes) "
+        f"| Splits: {conflict_splits} | Quarantined: {quarantined_tracks}"
     )
     for line in anchor_events_log:
         logger.info("  %s", line)
@@ -1008,7 +1650,12 @@ def run_full_pipeline(
             cx = (b["bbox"][0] + b["bbox"][2]) / 2.0
             cy = (b["bbox"][1] + b["bbox"][3]) / 2.0
             if tid in certain_tid_info:
-                certain_ref_list.append({**certain_tid_info[tid], "bbox": b["bbox"], "center": (cx, cy)})
+                info = certain_tid_info[tid]
+                p0, p1 = info.get("prop_span", info["span_frames"])
+                if p0 <= ref_f <= p1:
+                    certain_ref_list.append({**info, "bbox": b["bbox"], "center": (cx, cy)})
+                elif tid not in gemini_guesses:
+                    unanchored_ref_list.append({"tid": tid, "team_short": tshort, "bbox": b["bbox"], "center": (cx, cy)})
             elif tid not in gemini_guesses:
                 unanchored_ref_list.append({"tid": tid, "team_short": tshort, "bbox": b["bbox"], "center": (cx, cy)})
 
@@ -1066,10 +1713,14 @@ def run_full_pipeline(
             tshort = tid_team_short.get(tid, "REF")
             if tshort == "REF":
                 draw_head_badge(frame, b["bbox"], "REF", (255, 200, 0), 1)
-            elif tid in certain_tid_info:
+            elif tid in certain_tid_info and (
+                certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[0]
+                <= nearest_f
+                <= certain_tid_info[tid].get("prop_span", certain_tid_info[tid]["span_frames"])[1]
+            ):
                 info = certain_tid_info[tid]
                 no_str = f" #{info['shirtNo']}" if info.get("shirtNo") else ""
-                draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({tshort})", (0, 230, 0), 3)
+                draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({info['team_short']})", (0, 230, 0), 3)
             elif tid in gemini_guesses:
                 g = gemini_guesses[tid]
                 no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
@@ -1121,14 +1772,20 @@ def run_full_pipeline(
         "full_searches": ball_stats.get("full_searches", 0),
         "interpolated_ball_frames": total_interpolated,
         "rejected_teleports": total_rejected_teleports,
+        "spike_rejects": total_spike_rejects,
         "sock_rejects": total_sock_rejects,
         "ref_rejects": total_ref_rejects,
         "kit_mapping": kit_to_team,
         "kit_mapping_confidence": round(kit_confidence, 3),
+        "baseline_offset_sec": round(baseline_offset_sec, 3),
+        "home_attack_sign": home_attack_sign,
+        "abstained_events": abstained_count,
         "conflict_splits": conflict_splits,
+        "quarantined_tracks": quarantined_tracks,
         "certain_tracks": list(certain_tid_info.values()),
         "gemini_guesses": list(gemini_guesses.values()),
         "anchor_events": anchor_events_log,
+        "anchor_records": anchor_records,
         "output_video": str(out_video_path),
     }
     (out_dir / "tracking_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
