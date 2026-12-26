@@ -14,6 +14,12 @@ from vision_pipeline.match_story_finder import (
     scan_uncut_wide_shot,
     select_verified_stories,
 )
+from vision_pipeline.tactical_math_engine import (
+    analyze_pressing_events,
+    compute_passing_network,
+    enrich_tactical_timeline,
+    simulate_counterfactual_ghost,
+)
 
 REAL_WS_JSON = Path("output/el_clasico_1993934/whoscored_raw_1993934.json")
 
@@ -121,6 +127,107 @@ class TestTacticalBrain(unittest.TestCase):
             self.assertIn("player_profiles", dos)
             self.assertIn("receipt_clips_index", dos)
             self.assertIsNotNone(dos["verified_story_id"])
+
+    def test_b3_pressing_classifier_counter_press_vs_mid_block(self):
+        # 1) Counter-Press: 3 REA defenders within 12m closing rapidly (> 3.0 m/s) on BAR carrier at (0.50, 0.50)
+        #    Plus 1 REA laggard at (0.65, 0.72) drifting away
+        kfs_cp = []
+        for s in range(5):
+            # Move 3 defenders > 3.1 m/s inward per second (0.075 * 42m = 3.15 m/s on Y, 4.35 m/s on X)
+            d_off = max(0.01, 0.20 - 0.075 * s)
+            kfs_cp.append({
+                "sec": s,
+                "abs_sec": 700.0 + s,
+                "clock": f"11:{40 + s:02d}",
+                "ball_norm_xy": [0.50, 0.50],
+                "players": [
+                    {"track_id": 10, "name": "Pedri", "team": "BAR", "is_gk": False, "norm_xy": [0.50, 0.50]},
+                    {"track_id": 11, "name": "Cancelo", "team": "BAR", "is_gk": False, "norm_xy": [0.35, 0.35]},
+                    {"track_id": 20, "name": "Valverde", "team": "REA", "is_gk": False, "norm_xy": [0.50 + d_off, 0.50]},
+                    {"track_id": 21, "name": "Bellingham", "team": "REA", "is_gk": False, "norm_xy": [0.50, 0.50 + d_off]},
+                    {"track_id": 22, "name": "Tchouaméni", "team": "REA", "is_gk": False, "norm_xy": [0.50 - d_off, 0.50]},
+                    {"track_id": 23, "name": "Laggard Def", "team": "REA", "is_gk": False, "norm_xy": [0.68 + 0.02 * s, 0.72]},
+                ],
+            })
+        tl_cp = {
+            "keyframes_1hz": kfs_cp,
+            "possession_chain": [],
+            "telestration_cues": [{"cue_type": "high_press", "time_range_sec": [700.0, 703.0], "clock": "11:40", "carrier_track_id": 10, "carrier_team": "BAR", "pressing_team": "REA"}],
+        }
+        res_cp = analyze_pressing_events(tl_cp)
+        self.assertEqual(len(res_cp), 1)
+        self.assertEqual(res_cp[0]["press_class"], "COUNTER_PRESS")
+        self.assertGreaterEqual(res_cp[0]["counter_press_closers"], 3)
+        self.assertTrue(any(lg["track_id"] == 23 for lg in res_cp[0]["laggards"]))
+        self.assertGreaterEqual(len(res_cp[0]["cover_shadows"]), 1)
+
+        # 2) Mid-Block Drop-Off: defenders back off away from the ball
+        kfs_mb = []
+        for s in range(5):
+            kfs_mb.append({
+                "sec": s,
+                "abs_sec": 700.0 + s,
+                "clock": f"11:{40 + s:02d}",
+                "ball_norm_xy": [0.40, 0.50],
+                "players": [
+                    {"track_id": 10, "name": "Pedri", "team": "BAR", "is_gk": False, "norm_xy": [0.40, 0.50]},
+                    {"track_id": 20, "name": "Valverde", "team": "REA", "is_gk": False, "norm_xy": [0.58 + 0.03 * s, 0.48]},
+                    {"track_id": 21, "name": "Bellingham", "team": "REA", "is_gk": False, "norm_xy": [0.62 + 0.03 * s, 0.55]},
+                    {"track_id": 22, "name": "Tchouaméni", "team": "REA", "is_gk": False, "norm_xy": [0.66 + 0.03 * s, 0.42]},
+                ],
+            })
+        tl_mb = {
+            "keyframes_1hz": kfs_mb,
+            "possession_chain": [
+                {"team": "REA", "start_sec": 698.0, "clock": "11:38", "passer": {"track_id": 20}},
+                {"team": "BAR", "start_sec": 700.0, "clock": "11:40", "passer": {"track_id": 10}},
+            ],
+            "telestration_cues": [],
+        }
+        res_mb = analyze_pressing_events(tl_mb)
+        self.assertEqual(len(res_mb), 1)
+        self.assertEqual(res_mb[0]["press_class"], "MID_BLOCK_DROP_OFF")
+
+    def test_b3_passing_lane_openness_drops_sharply_when_blocked(self):
+        # Carrier at (0.30, 0.50), open receiver at (0.60, 0.50) (~17.4m pass)
+        base_players = [
+            {"track_id": 1, "name": "Passer", "team": "BAR", "is_gk": False, "norm_xy": [0.30, 0.50]},
+            {"track_id": 2, "name": "Receiver", "team": "BAR", "is_gk": False, "norm_xy": [0.60, 0.50]},
+            {"track_id": 9, "name": "Far Opp", "team": "REA", "is_gk": False, "norm_xy": [0.45, 0.20]},
+        ]
+        open_net = compute_passing_network(base_players, carrier_tid=1)
+        open_pct = open_net["top_options"][0]["openness_pct"]
+        self.assertGreaterEqual(open_pct, 75)
+
+        # Place opponent directly on pass segment midpoint (0.45, 0.50)!
+        blocked_players = [
+            base_players[0],
+            base_players[1],
+            {"track_id": 9, "name": "Blocker Opp", "team": "REA", "is_gk": False, "norm_xy": [0.45, 0.50]},
+        ]
+        blocked_net = compute_passing_network(blocked_players, carrier_tid=1)
+        blocked_pct = blocked_net["top_options"][0]["openness_pct"]
+        self.assertLessEqual(blocked_pct, 15)
+        self.assertGreater(open_pct - blocked_pct, 60)
+
+    def test_b3_counterfactual_ghost_reduces_prob_by_more_than_25pct(self):
+        # Defender sits ~3.8m (0.0905 norm_y) off the midpoint of the open pass lane (0.30,0.50)->(0.60,0.50)
+        players = [
+            {"track_id": 1, "name": "Tchouaméni", "team": "REA", "is_gk": False, "norm_xy": [0.30, 0.50]},
+            {"track_id": 2, "name": "Cucurella", "team": "REA", "is_gk": False, "norm_xy": [0.60, 0.50]},
+            {"track_id": 10, "name": "Late Mid", "team": "BAR", "is_gk": False, "norm_xy": [0.45, 0.59]},
+        ]
+        ghost = simulate_counterfactual_ghost(players, carrier_tid=1, target_tid=2, w_img=1920, h_img=1040)
+        self.assertIsNotNone(ghost)
+        self.assertEqual(ghost["defender_track_id"], 10)
+        self.assertGreaterEqual(ghost["shift_distance_m"], 3.0)
+        self.assertLessEqual(ghost["shift_distance_m"], 4.5)
+        self.assertLess(ghost["lane_prob_after"], ghost["lane_prob_before"] - 25)
+        # Valid screen coordinates inside 1920x1040
+        gx, gy = ghost["ghost_screen_xy"]
+        self.assertTrue(0.0 <= gx <= 1920.0 and 0.0 <= gy <= 1040.0)
+        sx, sy = ghost["start_screen_xy"]
+        self.assertTrue(0.0 <= sx <= 1920.0 and 0.0 <= sy <= 1040.0)
 
 
 if __name__ == "__main__":

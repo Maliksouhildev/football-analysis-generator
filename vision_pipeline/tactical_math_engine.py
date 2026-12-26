@@ -1,0 +1,720 @@
+"""
+Mathematical Tactical Brain — Pressing, TacticAI Passing-Lane % & Counterfactual Ghost (Milestone B3).
+
+Pure NumPy geometric engine (`0` API tokens, `< 1s` CPU) operating directly on `tactical_timeline.json`:
+  1. `analyze_pressing_events`: classifies 4.0s post-trigger defender dynamics into
+     `COUNTER_PRESS` (>=3 defenders closing at >2.5 m/s within 12m), `HIGH_TRAP`, or
+     `MID_BLOCK_DROP_OFF`, and flags pressing laggards + per-defender cover shadows.
+  2. `compute_passing_network`: TacticAI-style `0-99%` passing-lane openness score for a
+     ball carrier's top-3 teammates using pass distance, receiver separation velocity,
+     and closest opponent perpendicular interception distance to the pass segment.
+  3. `simulate_counterfactual_ghost`: identifies the nearest late defender on an open
+     passing lane, computes the optimal `3.0-4.5m` shift `(start_xy -> ghost_xy)` into
+     the lane, and recomputes exact `lane_prob_before` vs `lane_prob_after` (e.g., 84% -> 17%).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+import logging
+import math
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+logger = logging.getLogger("vision_pipeline.tactical_math_engine")
+
+# Calibrated visible broadcast TV pitch span (meters across normalized [0, 1]^2 frame)
+DEFAULT_PITCH_X_M = 58.0
+DEFAULT_PITCH_Y_M = 42.0
+
+
+def _norm_to_meters(norm_xy: Any, pitch_x_m: float = DEFAULT_PITCH_X_M, pitch_y_m: float = DEFAULT_PITCH_Y_M) -> np.ndarray:
+    return np.array([float(norm_xy[0]) * float(pitch_x_m), float(norm_xy[1]) * float(pitch_y_m)], dtype=np.float64)
+
+
+def _meters_to_norm(m_xy: np.ndarray, pitch_x_m: float = DEFAULT_PITCH_X_M, pitch_y_m: float = DEFAULT_PITCH_Y_M) -> Tuple[float, float]:
+    nx = max(0.01, min(0.99, float(m_xy[0]) / max(1e-6, float(pitch_x_m))))
+    ny = max(0.01, min(0.99, float(m_xy[1]) / max(1e-6, float(pitch_y_m))))
+    return round(nx, 4), round(ny, 4)
+
+
+def _norm_to_screen(norm_xy: Tuple[float, float], w_img: int = 1920, h_img: int = 1040) -> List[float]:
+    return [
+        round(max(0.0, min(float(w_img), float(norm_xy[0]) * float(w_img))), 1),
+        round(max(0.0, min(float(h_img), float(norm_xy[1]) * float(h_img))), 1),
+    ]
+
+
+def _point_to_segment_projection(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> Tuple[float, float, np.ndarray]:
+    """
+    Returns `(perp_dist, t_param, closest_point)` for point `p` relative to segment `[a, b]`.
+    `t_param` is unclamped projection fraction along `b - a`; `closest_point` is clamped to `[0, 1]`.
+    """
+    ab = b - a
+    len_sq = float(np.dot(ab, ab))
+    if len_sq < 1e-9:
+        return float(np.linalg.norm(p - a)), 0.0, a.copy()
+    t_raw = float(np.dot(p - a, ab)) / len_sq
+    t_clamped = max(0.0, min(1.0, t_raw))
+    proj = a + t_clamped * ab
+    return float(np.linalg.norm(p - proj)), t_raw, proj
+
+
+def _estimate_velocities_at_index(
+    keyframes: List[Dict[str, Any]],
+    kf_idx: int,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+) -> Dict[int, np.ndarray]:
+    """Estimates per-track 2D velocity vector `(vx, vy)` in m/s around `keyframes[kf_idx]`."""
+    n = len(keyframes)
+    if n == 0 or kf_idx < 0 or kf_idx >= n:
+        return {}
+    cur_kf = keyframes[kf_idx]
+    cur_t = float(cur_kf.get("abs_sec", cur_kf.get("sec", kf_idx)))
+    cur_pos = {int(p["track_id"]): _norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) for p in cur_kf.get("players", [])}
+
+    prev_kf = keyframes[kf_idx - 1] if kf_idx > 0 else None
+    next_kf = keyframes[kf_idx + 1] if kf_idx + 1 < n else None
+    prev_pos = {int(p["track_id"]): _norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) for p in prev_kf.get("players", [])} if prev_kf else {}
+    next_pos = {int(p["track_id"]): _norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) for p in next_kf.get("players", [])} if next_kf else {}
+    prev_t = float(prev_kf.get("abs_sec", prev_kf.get("sec", kf_idx - 1))) if prev_kf else cur_t
+    next_t = float(next_kf.get("abs_sec", next_kf.get("sec", kf_idx + 1))) if next_kf else cur_t
+
+    vels: Dict[int, np.ndarray] = {}
+    for tid, pos_c in cur_pos.items():
+        if tid in prev_pos and tid in next_pos and (next_t - prev_t) > 1e-3:
+            v = (next_pos[tid] - prev_pos[tid]) / (next_t - prev_t)
+        elif tid in next_pos and (next_t - cur_t) > 1e-3:
+            v = (next_pos[tid] - pos_c) / (next_t - cur_t)
+        elif tid in prev_pos and (cur_t - prev_t) > 1e-3:
+            v = (pos_c - prev_pos[tid]) / (cur_t - prev_t)
+        else:
+            v = np.zeros(2, dtype=np.float64)
+        # Clamp physically unrealistic camera-pan glitches to max human sprint (10.5 m/s)
+        spd = float(np.linalg.norm(v))
+        if spd > 10.5:
+            v = v * (10.5 / spd)
+        vels[tid] = v
+    return vels
+
+
+def _is_ref(player: Dict[str, Any]) -> bool:
+    t = str(player.get("team", "")).upper()
+    return t in ("REF", "REFEREE", "")
+
+
+def _player_label(player: Dict[str, Any]) -> str:
+    if player.get("name"):
+        return str(player["name"])
+    return str(player.get("tts_label") or f"Track {player.get('track_id')}")
+
+
+def compute_passing_network(
+    players: List[Dict[str, Any]],
+    carrier_tid: int,
+    velocities_by_tid: Optional[Dict[int, np.ndarray]] = None,
+    top_k: int = 3,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+    w_img: int = 1920,
+    h_img: int = 1040,
+) -> Dict[str, Any]:
+    """
+    TacticAI-style `0-99%` Passing-Lane Openness Score for the ball carrier's teammates.
+
+    Factors:
+      - Closest opponent perpendicular interception distance `d_perp_m` to the pass segment
+        (sharp exponential drop when an opponent occupies the corridor).
+      - Pass length `L_m` (medium/short lanes score higher than 45m low-percentage balls).
+      - Tight marking distance around the receiver (`d_rec_marker_m`).
+      - Receiver separation velocity away from nearest defender (`v_rec_sep_mps`).
+    """
+    valid_players = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None]
+    carrier = next((p for p in valid_players if int(p["track_id"]) == int(carrier_tid)), None)
+    if carrier is None:
+        return {"carrier_track_id": int(carrier_tid), "carrier_label": None, "top_options": [], "all_options": []}
+
+    c_team = str(carrier["team"])
+    c_pos = _norm_to_meters(carrier["norm_xy"], pitch_x_m, pitch_y_m)
+    teammates = [p for p in valid_players if int(p["track_id"]) != int(carrier_tid) and str(p["team"]) == c_team]
+    opponents = [p for p in valid_players if str(p["team"]) != c_team]
+
+    opp_coords = (
+        np.stack([_norm_to_meters(o["norm_xy"], pitch_x_m, pitch_y_m) for o in opponents], axis=0)
+        if opponents else np.empty((0, 2), dtype=np.float64)
+    )
+    opp_tids = [int(o["track_id"]) for o in opponents]
+    vels = velocities_by_tid or {}
+
+    options: List[Dict[str, Any]] = []
+    for tm in teammates:
+        tm_tid = int(tm["track_id"])
+        r_pos = _norm_to_meters(tm["norm_xy"], pitch_x_m, pitch_y_m)
+        pass_vec = r_pos - c_pos
+        pass_len_m = float(np.linalg.norm(pass_vec))
+        if pass_len_m < 1.2:
+            continue
+
+        # Vectorized opponent perpendicular distances to interior pass segment [c_pos, r_pos]
+        min_perp_m = 25.0
+        blocker_tid: Optional[int] = None
+        min_rec_marker_m = 25.0
+        nearest_marker_idx: Optional[int] = None
+
+        if len(opp_coords) > 0:
+            ab = pass_vec
+            len_sq = float(np.dot(ab, ab))
+            t_raws = np.dot(opp_coords - c_pos, ab) / max(1e-9, len_sq)
+            t_clamped = np.clip(t_raws, 0.0, 1.0)
+            projs = c_pos + np.outer(t_clamped, ab)
+            dists_to_seg = np.linalg.norm(opp_coords - projs, axis=1)
+
+            # Interior lane blockers: opponents projecting between carrier and receiver (0.04..0.98)
+            in_corridor = (t_raws >= 0.04) & (t_raws <= 0.98)
+            if np.any(in_corridor):
+                corr_dists = np.where(in_corridor, dists_to_seg, 999.0)
+                best_i = int(np.argmin(corr_dists))
+                min_perp_m = float(corr_dists[best_i])
+                blocker_tid = opp_tids[best_i]
+
+            rec_dists = np.linalg.norm(opp_coords - r_pos, axis=1)
+            m_idx = int(np.argmin(rec_dists))
+            min_rec_marker_m = float(rec_dists[m_idx])
+            nearest_marker_idx = m_idx
+            # Also fold close marker into effective corridor threat if sitting right at receiver
+            if min_rec_marker_m < min_perp_m:
+                min_perp_m = min(min_perp_m, min_rec_marker_m + 0.35)
+
+        # Receiver separation velocity relative to nearest marker
+        v_rec_sep = 0.0
+        if nearest_marker_idx is not None and tm_tid in vels:
+            v_r = np.asarray(vels[tm_tid], dtype=np.float64)
+            v_o = np.asarray(vels.get(opp_tids[nearest_marker_idx], np.zeros(2)), dtype=np.float64)
+            rel_dir = r_pos - opp_coords[nearest_marker_idx]
+            rn = float(np.linalg.norm(rel_dir))
+            if rn > 1e-4:
+                v_rec_sep = float(np.dot(v_r - v_o, rel_dir / rn))
+
+        # Calibrated probabilistic openness formula (0..99%)
+        # d_perp=0.4m -> p_lane=0.02; d_perp=1.2m -> 0.19; d_perp=3.0m -> 0.74; d_perp=5.0m -> 0.97
+        p_lane = 1.0 - math.exp(-((min_perp_m / 2.6) ** 2))
+        p_dist = math.exp(-max(0.0, pass_len_m - 12.0) / 42.0)
+        p_mark = 1.0 - 0.55 * math.exp(-((min_rec_marker_m / 2.2) ** 2))
+        v_bonus = max(-0.05, min(0.08, 0.02 * v_rec_sep))
+
+        raw_prob = max(0.0, min(0.99, p_lane * p_dist * p_mark + v_bonus))
+        openness_pct = int(round(raw_prob * 100.0))
+        openness_pct = max(0, min(99, openness_pct))
+
+        options.append({
+            "receiver_track_id": tm_tid,
+            "receiver_name": tm.get("name"),
+            "receiver_label": _player_label(tm),
+            "receiver_shirt_no": tm.get("shirt_no"),
+            "receiver_tier": tm.get("tier", "UNKNOWN"),
+            "openness_pct": openness_pct,
+            "pass_distance_m": round(pass_len_m, 2),
+            "min_opp_perp_dist_m": round(min_perp_m, 2),
+            "nearest_marker_dist_m": round(min_rec_marker_m, 2),
+            "receiver_sep_speed_mps": round(v_rec_sep, 2),
+            "blocking_defender_tid": blocker_tid,
+            "from_norm_xy": [round(float(carrier["norm_xy"][0]), 4), round(float(carrier["norm_xy"][1]), 4)],
+            "to_norm_xy": [round(float(tm["norm_xy"][0]), 4), round(float(tm["norm_xy"][1]), 4)],
+            "from_screen_xy": _norm_to_screen(tuple(carrier["norm_xy"]), w_img, h_img),
+            "to_screen_xy": _norm_to_screen(tuple(tm["norm_xy"]), w_img, h_img),
+        })
+
+    options.sort(key=lambda o: (-o["openness_pct"], o["pass_distance_m"]))
+    return {
+        "carrier_track_id": int(carrier_tid),
+        "carrier_name": carrier.get("name"),
+        "carrier_label": _player_label(carrier),
+        "carrier_team": c_team,
+        "top_options": options[: max(1, int(top_k))],
+        "all_options": options,
+    }
+
+
+def simulate_counterfactual_ghost(
+    players: List[Dict[str, Any]],
+    carrier_tid: int,
+    target_tid: int,
+    velocities_by_tid: Optional[Dict[int, np.ndarray]] = None,
+    min_shift_m: float = 3.0,
+    max_shift_m: float = 4.5,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+    w_img: int = 1920,
+    h_img: int = 1040,
+) -> Optional[Dict[str, Any]]:
+    """
+    Counterfactual Ghost Defender Simulator:
+      - Identifies the nearest late opposing defender to the open pass lane `(carrier -> target)`.
+      - Computes the optimal `3.0-4.5m` shift `(start_xy -> ghost_xy)` directly into the lane.
+      - Recomputes exact `lane_prob_before` vs `lane_prob_after` via `compute_passing_network`.
+    """
+    valid_players = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None]
+    carrier = next((p for p in valid_players if int(p["track_id"]) == int(carrier_tid)), None)
+    target = next((p for p in valid_players if int(p["track_id"]) == int(target_tid)), None)
+    if carrier is None or target is None:
+        return None
+
+    c_team = str(carrier["team"])
+    net_before = compute_passing_network(
+        valid_players, carrier_tid, velocities_by_tid=velocities_by_tid, top_k=20,
+        pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img,
+    )
+    opt_before = next((o for o in net_before["all_options"] if int(o["receiver_track_id"]) == int(target_tid)), None)
+    if opt_before is None:
+        return None
+    prob_before = int(opt_before["openness_pct"])
+
+    c_pos = _norm_to_meters(carrier["norm_xy"], pitch_x_m, pitch_y_m)
+    r_pos = _norm_to_meters(target["norm_xy"], pitch_x_m, pitch_y_m)
+    ab = r_pos - c_pos
+    ab_len = float(np.linalg.norm(ab))
+    if ab_len < 1.5:
+        return None
+
+    opponents = [p for p in valid_players if str(p["team"]) != c_team and not p.get("is_gk")]
+    if not opponents:
+        return None
+
+    # Evaluate every opposing outfield defender to find the optimal 3.0-4.5m lane-closing ghost
+    best_cand: Optional[Dict[str, Any]] = None
+    for opp in opponents:
+        opp_tid = int(opp["track_id"])
+        o_pos = _norm_to_meters(opp["norm_xy"], pitch_x_m, pitch_y_m)
+        dist_seg, t_raw, proj = _point_to_segment_projection(o_pos, c_pos, r_pos)
+        # Clamp target projection cleanly inside the interior passing corridor [0.18, 0.86]
+        t_int = max(0.18, min(0.86, t_raw))
+        lane_pt = c_pos + t_int * ab
+        vec_to_lane = lane_pt - o_pos
+        d_to_lane = float(np.linalg.norm(vec_to_lane))
+        if d_to_lane < 0.3:
+            continue
+
+        # Shift length strictly within [min_shift_m, max_shift_m] toward lane_pt
+        # (if defender is slightly closer than min_shift_m, shift along lane toward carrier to stay 3.0-4.5m!)
+        if d_to_lane >= float(min_shift_m):
+            shift_m = min(float(max_shift_m), d_to_lane)
+            ghost_m = o_pos + (vec_to_lane / d_to_lane) * shift_m
+        else:
+            # Reach lane_pt then step along corridor toward ball carrier so total shift = min_shift_m
+            rem = math.sqrt(max(0.0, float(min_shift_m) ** 2 - d_to_lane ** 2))
+            u_ab = ab / ab_len
+            cand_g = lane_pt - u_ab * min(rem, max(0.0, (t_int - 0.12) * ab_len))
+            ghost_m = cand_g
+            shift_m = float(np.linalg.norm(ghost_m - o_pos))
+
+        ghost_norm = _meters_to_norm(ghost_m, pitch_x_m, pitch_y_m)
+        mod_players = [
+            ({**p, "norm_xy": [ghost_norm[0], ghost_norm[1]]} if int(p["track_id"]) == opp_tid else p)
+            for p in valid_players
+        ]
+        net_after = compute_passing_network(
+            mod_players, carrier_tid, velocities_by_tid=velocities_by_tid, top_k=20,
+            pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img,
+        )
+        opt_after = next((o for o in net_after["all_options"] if int(o["receiver_track_id"]) == int(target_tid)), None)
+        if opt_after is None:
+            continue
+        prob_after = int(opt_after["openness_pct"])
+        drop = prob_before - prob_after
+
+        # Score candidate by biggest probability drop while preferring realistic proximity to the lane
+        score = float(drop) - 1.8 * max(0.0, d_to_lane - float(max_shift_m))
+        if best_cand is None or score > best_cand["_score"]:
+            start_norm = (round(float(opp["norm_xy"][0]), 4), round(float(opp["norm_xy"][1]), 4))
+            best_cand = {
+                "_score": score,
+                "defender_track_id": opp_tid,
+                "defender_name": opp.get("name"),
+                "defender_label": _player_label(opp),
+                "defender_team": str(opp["team"]),
+                "defender_shirt_no": opp.get("shirt_no"),
+                "carrier_track_id": int(carrier_tid),
+                "carrier_label": _player_label(carrier),
+                "target_track_id": int(target_tid),
+                "target_label": _player_label(target),
+                "shift_distance_m": round(float(shift_m), 2),
+                "initial_dist_to_lane_m": round(float(d_to_lane), 2),
+                "lane_prob_before": prob_before,
+                "lane_prob_after": prob_after,
+                "prob_drop_pct": int(drop),
+                "start_norm_xy": [start_norm[0], start_norm[1]],
+                "ghost_norm_xy": [ghost_norm[0], ghost_norm[1]],
+                "start_screen_xy": _norm_to_screen(start_norm, w_img, h_img),
+                "ghost_screen_xy": _norm_to_screen(ghost_norm, w_img, h_img),
+                "start_pct_xy": [round(start_norm[0] * 100.0, 2), round(start_norm[1] * 100.0, 2)],
+                "ghost_pct_xy": [round(ghost_norm[0] * 100.0, 2), round(ghost_norm[1] * 100.0, 2)],
+                "tactical_takeaway": (
+                    f"If {_player_label(opp)} shifts {shift_m:.1f}m inside, {_player_label(carrier)}'s lane to "
+                    f"{_player_label(target)} drops from {prob_before}% to {prob_after}%, forcing a long ball."
+                ),
+            }
+
+    if best_cand is not None:
+        best_cand.pop("_score", None)
+    return best_cand
+
+
+def _compute_cover_shadows(
+    defender: Dict[str, Any],
+    carrier: Dict[str, Any],
+    teammates: List[Dict[str, Any]],
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+    shadow_half_width_m: float = 2.0,
+) -> Dict[str, Any]:
+    """Determines which passing lanes from `carrier` fall inside `defender`'s cover shadow."""
+    c_pos = _norm_to_meters(carrier["norm_xy"], pitch_x_m, pitch_y_m)
+    d_pos = _norm_to_meters(defender["norm_xy"], pitch_x_m, pitch_y_m)
+    blocked: List[int] = []
+    open_lanes: List[int] = []
+
+    for tm in teammates:
+        tm_tid = int(tm["track_id"])
+        r_pos = _norm_to_meters(tm["norm_xy"], pitch_x_m, pitch_y_m)
+        perp_d, t_raw, _ = _point_to_segment_projection(d_pos, c_pos, r_pos)
+        if 0.05 <= t_raw <= 0.95 and perp_d <= float(shadow_half_width_m):
+            blocked.append(tm_tid)
+        else:
+            open_lanes.append(tm_tid)
+    return {
+        "defender_track_id": int(defender["track_id"]),
+        "defender_label": _player_label(defender),
+        "blocked_receiver_tids": blocked,
+        "open_receiver_tids": open_lanes,
+    }
+
+
+def analyze_pressing_events(
+    timeline: Dict[str, Any],
+    window_sec: float = 4.0,
+    counter_press_min_defs: int = 3,
+    counter_press_speed_mps: float = 2.5,
+    counter_press_radius_m: float = 12.0,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+) -> List[Dict[str, Any]]:
+    """
+    Classifies pressing triggers across `tactical_timeline.json` over the following `4.0s`
+    into `COUNTER_PRESS`, `HIGH_TRAP`, or `MID_BLOCK_DROP_OFF`, and detects pressing
+    laggards and per-defender cover shadows.
+    """
+    keyframes = list(timeline.get("keyframes_1hz") or [])
+    if not keyframes:
+        return []
+    chain = list(timeline.get("possession_chain") or [])
+    cues = list(timeline.get("telestration_cues") or [])
+
+    # Build trigger list from high_press cues + possession turnovers
+    triggers: List[Dict[str, Any]] = []
+    for c in cues:
+        if c.get("cue_type") == "high_press":
+            t0 = float((c.get("time_range_sec") or [0.0])[0])
+            triggers.append({
+                "trigger_source": "high_press_cue",
+                "t_sec": t0,
+                "clock": c.get("clock", ""),
+                "carrier_team": c.get("carrier_team"),
+                "carrier_track_id": c.get("carrier_track_id", c.get("primary_track_id")),
+                "pressing_team": c.get("pressing_team", c.get("team")),
+            })
+    for idx in range(1, len(chain)):
+        prev_e, cur_e = chain[idx - 1], chain[idx]
+        if str(prev_e.get("team")) != str(cur_e.get("team")):
+            t0 = float(cur_e.get("start_sec", 0.0))
+            if not any(abs(t0 - tr["t_sec"]) < 3.0 for tr in triggers):
+                triggers.append({
+                    "trigger_source": "possession_turnover",
+                    "t_sec": t0,
+                    "clock": cur_e.get("clock", ""),
+                    "carrier_team": str(cur_e.get("team")),
+                    "carrier_track_id": (cur_e.get("passer") or {}).get("track_id"),
+                    "pressing_team": str(prev_e.get("team")),
+                })
+
+    results: List[Dict[str, Any]] = []
+    for tr in sorted(triggers, key=lambda x: x["t_sec"]):
+        t0 = float(tr["t_sec"])
+        # Snap to nearest keyframe at t0 and gather keyframes across [t0, t0 + window_sec]
+        idx0 = min(range(len(keyframes)), key=lambda i: abs(float(keyframes[i].get("abs_sec", keyframes[i].get("sec", i))) - t0))
+        kf0 = keyframes[idx0]
+        t_kf0 = float(kf0.get("abs_sec", kf0.get("sec", idx0)))
+        win_kfs = [
+            kf for kf in keyframes[idx0:]
+            if float(kf.get("abs_sec", kf.get("sec", 0))) <= t_kf0 + float(window_sec) + 0.25
+        ]
+        if not win_kfs:
+            continue
+
+        players0 = [p for p in kf0.get("players", []) if not _is_ref(p) and p.get("norm_xy") is not None]
+        if not players0:
+            continue
+
+        ball_norm0 = kf0.get("ball_norm_xy")
+        carrier_tid = tr.get("carrier_track_id")
+        carrier_p = next((p for p in players0 if carrier_tid is not None and int(p["track_id"]) == int(carrier_tid)), None)
+        if carrier_p is None and ball_norm0 is not None:
+            b_m0 = _norm_to_meters(ball_norm0, pitch_x_m, pitch_y_m)
+            carrier_p = min(players0, key=lambda p: float(np.linalg.norm(_norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) - b_m0)))
+        if carrier_p is None:
+            continue
+
+        carrier_tid = int(carrier_p["track_id"])
+        carrier_team = str(carrier_p["team"])
+        ball_m0 = _norm_to_meters(ball_norm0, pitch_x_m, pitch_y_m) if ball_norm0 is not None else _norm_to_meters(carrier_p["norm_xy"], pitch_x_m, pitch_y_m)
+
+        # Measure closing speed toward ball for every opposing non-GK defender over the next 4.0s
+        opp_defs0 = [p for p in players0 if str(p["team"]) != carrier_team and not p.get("is_gk")]
+        if not opp_defs0:
+            continue
+        pressing_team = str(opp_defs0[0]["team"])
+        teammates0 = [p for p in players0 if str(p["team"]) == carrier_team and int(p["track_id"]) != carrier_tid]
+
+        def_metrics: List[Dict[str, Any]] = []
+        for d0 in opp_defs0:
+            dtid = int(d0["track_id"])
+            p0_m = _norm_to_meters(d0["norm_xy"], pitch_x_m, pitch_y_m)
+            dist0 = float(np.linalg.norm(p0_m - ball_m0))
+
+            # Track distance-to-ball samples across win_kfs
+            close_speeds: List[float] = []
+            prev_dist = dist0
+            prev_t = t_kf0
+            for kf_k in win_kfs[1:]:
+                tk = float(kf_k.get("abs_sec", kf_k.get("sec", 0)))
+                dt = tk - prev_t
+                if dt <= 1e-3:
+                    continue
+                dk = next((p for p in kf_k.get("players", []) if int(p["track_id"]) == dtid), None)
+                if dk is None or dk.get("norm_xy") is None:
+                    continue
+                bk_norm = kf_k.get("ball_norm_xy")
+                bk_m = _norm_to_meters(bk_norm, pitch_x_m, pitch_y_m) if bk_norm is not None else ball_m0
+                dist_k = float(np.linalg.norm(_norm_to_meters(dk["norm_xy"], pitch_x_m, pitch_y_m) - bk_m))
+                v_close = (prev_dist - dist_k) / dt  # > 0 means closing toward ball!
+                close_speeds.append(max(-10.0, min(10.0, v_close)))
+                prev_dist = dist_k
+                prev_t = tk
+
+            peak_close = float(max(close_speeds)) if close_speeds else 0.0
+            mean_close = float(np.mean(close_speeds)) if close_speeds else 0.0
+            def_metrics.append({
+                "track_id": dtid,
+                "label": _player_label(d0),
+                "team": pressing_team,
+                "dist0_m": round(dist0, 2),
+                "peak_closing_mps": round(peak_close, 2),
+                "mean_closing_mps": round(mean_close, 2),
+                "player_obj": d0,
+            })
+
+        # Classification thresholds per Milestone B3 spec
+        n_counter_pressers = sum(
+            1 for m in def_metrics
+            if m["dist0_m"] <= float(counter_press_radius_m) and m["peak_closing_mps"] > float(counter_press_speed_mps)
+        )
+        n_trap_pressers = sum(
+            1 for m in def_metrics
+            if m["dist0_m"] <= float(counter_press_radius_m) and m["peak_closing_mps"] >= 1.0
+        )
+        n_within_12m = sum(1 for m in def_metrics if m["dist0_m"] <= float(counter_press_radius_m))
+        avg_closing_top3 = float(np.mean([m["mean_closing_mps"] for m in sorted(def_metrics, key=lambda x: x["dist0_m"])[:3]]))
+
+        if n_counter_pressers >= int(counter_press_min_defs):
+            press_class = "COUNTER_PRESS"
+            press_label = "Counter-Press / Gegenpress"
+        elif n_trap_pressers >= 2 or (n_within_12m >= 3 and avg_closing_top3 >= 0.4):
+            press_class = "HIGH_TRAP"
+            press_label = "High Press Trap"
+        else:
+            press_class = "MID_BLOCK_DROP_OFF"
+            press_label = "Mid-Block Drop-Off"
+
+        # Identify pressing laggards (within 4..24m, slow reaction / dropping off while teammates press)
+        max_team_close = max((m["peak_closing_mps"] for m in def_metrics), default=0.0)
+        laggards = [
+            {
+                "track_id": m["track_id"],
+                "label": m["label"],
+                "dist0_m": m["dist0_m"],
+                "mean_closing_mps": m["mean_closing_mps"],
+                "reason": "dropped_off" if m["mean_closing_mps"] < 0.0 else "late_reaction",
+            }
+            for m in def_metrics
+            if 4.0 <= m["dist0_m"] <= 24.0
+            and (m["mean_closing_mps"] < 0.5 and (max_team_close >= 1.5 or m["mean_closing_mps"] < -0.3))
+        ]
+        laggards.sort(key=lambda x: x["mean_closing_mps"])
+
+        # Cover shadows for top-4 closest pressing defenders
+        closest_defs = sorted(def_metrics, key=lambda x: x["dist0_m"])[:4]
+        cover_shadows = [
+            _compute_cover_shadows(m["player_obj"], carrier_p, teammates0, pitch_x_m, pitch_y_m)
+            for m in closest_defs
+        ]
+
+        results.append({
+            "trigger_source": tr["trigger_source"],
+            "t_sec": round(t_kf0, 2),
+            "clock": tr["clock"] or kf0.get("clock", ""),
+            "carrier_team": carrier_team,
+            "carrier_track_id": carrier_tid,
+            "carrier_label": _player_label(carrier_p),
+            "pressing_team": pressing_team,
+            "press_class": press_class,
+            "press_label": press_label,
+            "defenders_within_12m": n_within_12m,
+            "counter_press_closers": n_counter_pressers,
+            "avg_closing_mps_top3": round(avg_closing_top3, 2),
+            "defender_dynamics": [{k: v for k, v in m.items() if k != "player_obj"} for m in closest_defs],
+            "laggards": laggards[:3],
+            "cover_shadows": cover_shadows,
+        })
+
+    return results
+
+
+def enrich_tactical_timeline(
+    timeline_path: Path | str,
+    out_path: Optional[Path | str] = None,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+) -> Dict[str, Any]:
+    """
+    Runs all 3 pure-NumPy math modules on `tactical_timeline.json` (`0` API tokens, `< 1s`)
+    and writes `tactical_analysis_enriched.json`.
+    """
+    t0 = time.time()
+    tl_path = Path(timeline_path)
+    timeline = json.loads(tl_path.read_text(encoding="utf-8"))
+    meta = timeline.get("metadata", {})
+    w_img = int(meta.get("resolution", {}).get("width", 1920))
+    h_img = int(meta.get("resolution", {}).get("height", 1040))
+    keyframes = list(timeline.get("keyframes_1hz") or [])
+    cues = list(timeline.get("telestration_cues") or [])
+
+    # 1. Pressing classifier + laggards + cover shadows
+    pressing_analysis = analyze_pressing_events(timeline, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m)
+
+    # 2. Passing networks + Counterfactual Ghost simulation on key cues & high-openness moments
+    passing_networks: List[Dict[str, Any]] = []
+    counterfactual_ghosts: List[Dict[str, Any]] = []
+
+    sample_moments: List[Tuple[int, Optional[int], str, str]] = []
+    for cue in cues:
+        t_c = float((cue.get("time_range_sec") or [0.0])[0])
+        if keyframes:
+            k_i = min(range(len(keyframes)), key=lambda i: abs(float(keyframes[i].get("abs_sec", keyframes[i].get("sec", i))) - t_c))
+            sample_moments.append((k_i, cue.get("carrier_track_id", cue.get("primary_track_id")), str(cue.get("cue_type")), str(cue.get("clock", ""))))
+
+    # Also sample every ~10s across the clip so passing network & ghost opportunities are rich
+    for k_i in range(0, len(keyframes), 10):
+        if not any(abs(k_i - m[0]) <= 2 for m in sample_moments):
+            sample_moments.append((k_i, None, "periodic_snapshot", str(keyframes[k_i].get("clock", ""))))
+
+    for k_i, explicit_cid, m_type, m_clk in sorted(sample_moments, key=lambda x: x[0]):
+        kf = keyframes[k_i]
+        players = [p for p in kf.get("players", []) if not _is_ref(p) and p.get("norm_xy") is not None]
+        if len(players) < 4:
+            continue
+        cid = explicit_cid
+        if cid is None or not any(int(p["track_id"]) == int(cid) for p in players):
+            bn = kf.get("ball_norm_xy")
+            if bn is None:
+                continue
+            bm = _norm_to_meters(bn, pitch_x_m, pitch_y_m)
+            near_p = min(players, key=lambda p: float(np.linalg.norm(_norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) - bm)))
+            cid = int(near_p["track_id"])
+
+        vels = _estimate_velocities_at_index(keyframes, k_i, pitch_x_m, pitch_y_m)
+        net = compute_passing_network(players, int(cid), velocities_by_tid=vels, top_k=3, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img)
+        if not net["top_options"]:
+            continue
+        net_entry = {
+            "keyframe_sec": int(kf.get("sec", k_i)),
+            "abs_sec": float(kf.get("abs_sec", k_i)),
+            "clock": m_clk or kf.get("clock", ""),
+            "moment_type": m_type,
+            **{k: v for k, v in net.items() if k != "all_options"},
+        }
+        passing_networks.append(net_entry)
+
+        # Simulate counterfactual ghost on the best open lane (openness >= 50%)
+        top_opt = net["top_options"][0]
+        if top_opt["openness_pct"] >= 50:
+            ghost = simulate_counterfactual_ghost(
+                players=players,
+                carrier_tid=int(cid),
+                target_tid=int(top_opt["receiver_track_id"]),
+                velocities_by_tid=vels,
+                min_shift_m=3.0,
+                max_shift_m=4.5,
+                pitch_x_m=pitch_x_m,
+                pitch_y_m=pitch_y_m,
+                w_img=w_img,
+                h_img=h_img,
+            )
+            if ghost is not None and ghost["prob_drop_pct"] >= 20:
+                counterfactual_ghosts.append({
+                    "keyframe_sec": int(kf.get("sec", k_i)),
+                    "abs_sec": float(kf.get("abs_sec", k_i)),
+                    "clock": m_clk or kf.get("clock", ""),
+                    "moment_type": m_type,
+                    **ghost,
+                })
+
+    counterfactual_ghosts.sort(key=lambda g: -g["prob_drop_pct"])
+    elapsed_ms = round((time.time() - t0) * 1000.0, 1)
+
+    enriched = {
+        "metadata": meta,
+        "math_summary": {
+            "elapsed_ms": elapsed_ms,
+            "api_tokens_used": 0,
+            "pressing_events_analyzed": len(pressing_analysis),
+            "pressing_class_counts": {
+                cls: sum(1 for r in pressing_analysis if r["press_class"] == cls)
+                for cls in ("COUNTER_PRESS", "HIGH_TRAP", "MID_BLOCK_DROP_OFF")
+            },
+            "passing_networks_computed": len(passing_networks),
+            "counterfactual_ghosts_found": len(counterfactual_ghosts),
+            "best_ghost_drop_pct": counterfactual_ghosts[0]["prob_drop_pct"] if counterfactual_ghosts else 0,
+        },
+        "pressing_analysis": pressing_analysis,
+        "passing_networks": passing_networks,
+        "counterfactual_ghosts": counterfactual_ghosts,
+        "telestration_cues": cues,
+        "possession_chain": timeline.get("possession_chain", []),
+    }
+
+    target_out = Path(out_path) if out_path is not None else (tl_path.parent / "tactical_analysis_enriched.json")
+    target_out.write_text(json.dumps(enriched, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info(
+        "[Tactical Math Engine] Saved %s in %.1f ms (0 API tokens) | pressing=%d | pass_nets=%d | ghosts=%d (best drop=%d%%)",
+        target_out,
+        elapsed_ms,
+        len(pressing_analysis),
+        len(passing_networks),
+        len(counterfactual_ghosts),
+        enriched["math_summary"]["best_ghost_drop_pct"],
+    )
+    return enriched
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Pure-NumPy Tactical Math Engine (Milestone B3)")
+    ap.add_argument("--timeline", default="output/screen_rec_171709_v13_prod/tactical_timeline.json")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    enrich_tactical_timeline(Path(args.timeline), Path(args.out) if args.out else None)

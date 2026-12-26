@@ -249,3 +249,11 @@
 - **90-Min Analytics & Story Finder (`vision_pipeline/match_story_finder.py`)**: Dynamically mines `whoscored_raw_*.json` (zero hardcoded rosters, excludes shootout period `16`) into per-player profiles (`pass_accuracy_pct`, `progressive_passes`, `turnovers`, `long_ball_summary`, `pressing_recoveries`, normalized `12x8` heatmaps, and 2D pass maps), continuous `15-45s` narrative-arc stories (`turnover_counter_attack`, `press_forced_long_ball`, `progressive_buildup_switch`), 1–2 attached `4.0s` off-story receipt clips backing standout stats, and `SceneCutGuard`-backed `scan_uncut_wide_shot()` / `select_verified_stories()` (`turf_ratio >= 0.35`, `0` cuts or longest wide trim / #2 fallback).
 - **Dossier Exported**: `output/screen_rec_171709_v13_prod/match_dossier.json` (`players=30`, `stories=8`, `receipts=16`, `verified=story_01_turnover_counter_attack`).
 - **Unit Tests**: Added `tests/test_tactical_brain.py` -> **53/53 passing** (`0.778s`).
+
+## Milestone B3: Mathematical Tactical Brain (Pressing, Passing-Lane % & Counterfactual Ghost)
+- **Pure-NumPy Engine (`vision_pipeline/tactical_math_engine.py`)**: Zero-token, `< 60ms` CPU module implementing:
+  - `analyze_pressing_events()`: classifies `4.0s` post-trigger defender closing velocities into `COUNTER_PRESS` (`>= 3` closers `> 2.5 m/s` within `12m`), `HIGH_TRAP`, or `MID_BLOCK_DROP_OFF`, plus pressing laggards and per-defender cover shadows.
+  - `compute_passing_network()`: TacticAI-style `0-99%` passing-lane openness score for top-3 teammates using pass length, receiver separation velocity, and closest opponent perpendicular interception distance.
+  - `simulate_counterfactual_ghost()`: computes optimal `3.0-4.5m` shift `(start_xy -> ghost_xy)` for the nearest late defender and exact `lane_prob_before` -> `lane_prob_after` drop with valid screen/Remotion coordinates.
+- **Enriched Output**: Generated `output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json` in **`56.9 ms`** (`0` API tokens): `5` pressing events (`COUNTER_PRESS=2`, `HIGH_TRAP=1`, `MID_BLOCK_DROP_OFF=2`), `10` passing networks, `7` counterfactual ghosts (e.g., `12:07` João Cancelo `3.4m` shift cuts Tchouaméni -> Diomande lane `99% -> 0%`).
+- **Unit Tests**: Added 3 Milestone B3 test suites in `tests/test_tactical_brain.py` -> **56/56 passing** (`0.773s`).
