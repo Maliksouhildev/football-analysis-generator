@@ -88,16 +88,17 @@ class TestTacticalTimelineExport(unittest.TestCase):
                     self.assertIsNone(p["name"])
                     self.assertTrue(p["tts_label"].startswith(("a ", "the ")))
 
-        # Telestration cues check: switch_of_play, line_breaking_pass, box_entry, and high_press (3+ defs <= 120px)
+        # Telestration cues check: switch_of_play, line_breaking_pass, box_entry, and high_press (3+ opposing defs <= 120px)
         press_bodies = {
             f: [
-                {"tid": 10, "bbox": [485.0, 400.0, 515.0, 490.0]},
-                {"tid": 11, "bbox": [520.0, 400.0, 550.0, 490.0]},
-                {"tid": 12, "bbox": [450.0, 400.0, 480.0, 490.0]},
+                {"tid": 20, "bbox": [485.0, 400.0, 515.0, 490.0]},  # REA ball carrier
+                {"tid": 10, "bbox": [465.0, 400.0, 495.0, 490.0]},  # BAR presser 1
+                {"tid": 11, "bbox": [520.0, 400.0, 550.0, 490.0]},  # BAR presser 2
+                {"tid": 12, "bbox": [440.0, 400.0, 470.0, 490.0]},  # BAR presser 3
             ]
             for f in range(0, 20, 2)
         }
-        press_roles = {10: "BAR", 11: "BAR", 12: "BAR"}
+        press_roles = {20: "REA", 10: "BAR", 11: "BAR", 12: "BAR"}
         press_ball = {f: {"center": [500.0, 485.0], "predicted_only": False} for f in range(0, 20, 2)}
         cues = detect_telestration_cues(chain, press_bodies, press_roles, press_ball, fps=30.0, clip_start_sec=660.0)
         cue_types = {c["cue_type"] for c in cues}

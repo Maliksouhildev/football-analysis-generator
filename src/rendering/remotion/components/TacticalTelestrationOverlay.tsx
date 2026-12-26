@@ -3919,12 +3919,13 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
               const rawPresserIds = causeTel?.pressing_track_ids || [];
               let presserCoords = resolveTeamCoords(rawPresserIds, defTeam);
 
-              // Fallback for pressers: ONLY if pressing_track_ids were explicitly specified but failed to resolve
+              // Fallback for pressers: ONLY if pressing_track_ids were explicitly specified but failed to resolve (strictly exclude REF!)
               if (rawPresserIds.length >= 2 && presserCoords.length < 2 && catalystId && playerMap.has(catalystId)) {
                 const cPt = playerMap.get(catalystId)!;
                 const closeDefs: StructCoord[] = [];
                 playerMap.forEach((entry, id) => {
-                  if (id !== catalystId && entry.p.team === defTeam && entry.y >= 0.22 * height) {
+                  const isRefEnt = entry?.p && (entry.p.role === 'REFEREE' || entry.p.role === 'REF' || entry.p.name === 'REFEREE' || entry.p.team === 'REF');
+                  if (id !== catalystId && !isRefEnt && entry.p.team === defTeam && entry.y >= 0.22 * height) {
                     closeDefs.push(entry);
                   }
                 });
@@ -3952,7 +3953,7 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
               const structStartFrame = graphicsStart + Math.round(graphicsDuration * structThreshold);
               const structLocalFrame = Math.max(0, frame - structStartFrame);
 
-              // Helper 1: Professional animated player tag (elastic spring scale-up, radar ripple, and center pip snap)
+              // Helper 1: Professional animated player tag (elastic spring scale-up, radar ripple, and shirt number or solid pip)
               const renderTacticalPlayerTag = ({
                 id,
                 x,
@@ -3963,6 +3964,7 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
                 localFrame,
                 openDuration = 12,
                 exitFade = freezeExitFade,
+                shirtNumber,
               }: {
                 id: string;
                 x: number;
@@ -3973,6 +3975,7 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
                 localFrame: number;
                 openDuration?: number;
                 exitFade?: number;
+                shirtNumber?: string | number;
               }) => {
                 if (localFrame < 0 || exitFade <= 0) return null;
 
@@ -4039,16 +4042,30 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
                       />
                     )}
 
-                    {/* Center Target Pip 'o' (screenshot 1) */}
-                    <circle
-                      cx={0}
-                      cy={0}
-                      r={3.2 * pulse}
-                      fill={color}
-                      stroke="#ffffff"
-                      strokeWidth={1.5}
-                      filter="url(#tacticalGlow)"
-                    />
+                    {/* Actual Shirt Number Badge (if known & > 0), else clean solid pulsing dot (NEVER hollow '0' circle!) */}
+                    {shirtNumber !== undefined && String(shirtNumber).trim() !== '' && String(shirtNumber).trim() !== '0' ? (
+                      <text
+                        x={0}
+                        y={3.5}
+                        textAnchor="middle"
+                        fill="#ffffff"
+                        fontSize={10}
+                        fontWeight={900}
+                        stroke="rgba(0,0,0,0.75)"
+                        strokeWidth={2.0}
+                        paintOrder="stroke"
+                      >
+                        {String(shirtNumber).trim()}
+                      </text>
+                    ) : (
+                      <circle
+                        cx={0}
+                        cy={0}
+                        r={3.4 * pulse}
+                        fill="#ffffff"
+                        filter="url(#tacticalGlow)"
+                      />
+                    )}
                   </g>
                 );
               };
@@ -4259,6 +4276,7 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
                             color: defJerseyColor,
                             localFrame: tagLocalFrame,
                             openDuration: 12,
+                            shirtNumber: c.p.number,
                           });
                         })}
 
@@ -6038,14 +6056,14 @@ export const TacticalTelestrationOverlay: React.FC<TacticalTelestrationProps> = 
                 // Strict clamp within [8.0%, 90.0%] screen width so labels are never cut off by borders
                 headX = Math.max(0.08 * width, Math.min(0.90 * width, headX));
 
-                // Priority ranking: Highlighted (130) > Catalyst (100) > Runner (90) > Tactical Named (75) > Chain players (50)
+                // Priority ranking: Highlighted (130) > Catalyst/Passer (100) > Active Pass Receiver (98) > Runner (90) > Tactical Named (75) > Chain players (50)
                 let prio = 50;
                 if (isHighlighted) {
                   prio = 130;
                 } else if (idStr === catalystId) {
                   prio = 100;
-                } else if (idStr === primaryRunnerId) {
-                  prio = 90;
+                } else if (activeExecutedReceiverIds.has(idStr) || idStr === primaryRunnerId) {
+                  prio = 98;
                 } else if (causePlayer?.name && !isPlaceholder(causePlayer.name)) {
                   prio = 75;
                 }

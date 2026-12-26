@@ -490,66 +490,86 @@ def detect_telestration_cues(
                     "tts_hint": f"The ball is driven into the penalty box by {item['passer']['tts_label']}.",
                 })
 
-    # 2) Frame-geometry High Press cues (3+ opposing defenders within 120px of ball)
-    press_frames: List[Tuple[int, str, List[int], int]] = []
+    # 2) Frame-geometry High Press cues (3+ OPPOSING non-REF defenders within 120px of ball carrier)
+    def _is_ref_or_gk(role_s: str) -> bool:
+        ru = str(role_s or "").upper()
+        return ru == "REF" or ru == "REFEREE" or ru.startswith("GK")
+
+    press_frames: List[Tuple[int, str, str, int, List[int], int]] = []
     for f_idx in sorted_f_keys:
         b_rec = ball_cache.get(f_idx)
         if b_rec is None or b_rec.get("predicted_only"):
             continue
         bx, by = float(b_rec["center"][0]), float(b_rec["center"][1])
-        near_by_team: Dict[str, List[int]] = defaultdict(list)
+        near_players: List[Tuple[float, int, str]] = []
         for b in frame_bodies.get(f_idx, []):
             role_b = str(tid_roles.get(int(b["tid"]), "REF"))
-            if role_b == "REF" or role_b.startswith("GK"):
+            if _is_ref_or_gk(role_b):
                 continue
             cx = 0.5 * (b["bbox"][0] + b["bbox"][2])
             fy = float(b["bbox"][3])
             cy = 0.5 * (b["bbox"][1] + b["bbox"][3])
             d = min(math.hypot(cx - bx, fy - by), math.hypot(cx - bx, cy - by))
             if d <= press_radius_px:
-                near_by_team[role_b].append(int(b["tid"]))
-        for t_def, def_tids in near_by_team.items():
-            if len(def_tids) >= press_min_defenders:
-                all_near = [tid for lst in near_by_team.values() for tid in lst]
-                press_frames.append((int(f_idx), t_def, sorted(set(all_near)), len(def_tids)))
-                break
+                near_players.append((d, int(b["tid"]), role_b))
+        if not near_players:
+            continue
+        near_players.sort(key=lambda x: x[0])
+        # Actual ball carrier is the closest non-REF, non-GK player to the ball
+        _, carrier_tid, carrier_team = near_players[0]
+        # Pressing defenders MUST belong strictly to the OPPOSITE team (never carrier teammates, never REF!)
+        opp_def_tids = sorted({
+            tid_p for _, tid_p, team_p in near_players[1:]
+            if team_p != carrier_team and not _is_ref_or_gk(team_p)
+        })
+        if len(opp_def_tids) >= press_min_defenders:
+            press_team = next(
+                (team_p for _, tid_p, team_p in near_players[1:] if tid_p == opp_def_tids[0]),
+                None,
+            )
+            if press_team and press_team != carrier_team:
+                press_frames.append((int(f_idx), press_team, carrier_team, int(carrier_tid), opp_def_tids, len(opp_def_tids)))
 
     # Group contiguous high-press frames (merge gaps <= 16 video frames)
     if press_frames:
-        cur_f0, cur_f1, cur_team, cur_tids, cur_peak = press_frames[0][0], press_frames[0][0], press_frames[0][1], set(press_frames[0][2]), press_frames[0][3]
-        for f_p, t_p, tids_p, cnt_p in press_frames[1:]:
-            if f_p - cur_f1 <= 16 and t_p == cur_team:
+        def _emit_press_cue(f0_p: int, f1_p: int, p_team: str, c_team: str, c_tid: int, d_tids: Set[int], pk: int) -> Dict[str, Any]:
+            clean_defs = sorted(t for t in d_tids if t != c_tid)
+            return {
+                "cue_type": "high_press",
+                "team": p_team,
+                "carrier_team": c_team,
+                "carrier_track_id": int(c_tid),
+                "pressing_team": p_team,
+                "pressing_track_ids": clean_defs,
+                "frame_range": [f0_p, f1_p],
+                "time_range_sec": [round(clip_start_sec + f0_p / fps, 3), round(clip_start_sec + f1_p / fps, 3)],
+                "clock": _format_clock(clip_start_sec + f0_p / fps),
+                "primary_track_id": int(c_tid),
+                "track_ids": [int(c_tid)] + clean_defs,
+                "metric": {"peak_defenders_within_120px": int(pk)},
+                "description": f"{p_team} high press on {c_team} carrier ({pk} defenders within {int(press_radius_px)}px)",
+                "tts_hint": f"{p_team} swarms the {c_team} ball carrier with {pk} pressing defenders.",
+            }
+
+        cur_f0, cur_f1, cur_pt, cur_ct, cur_ctid, cur_defs, cur_peak = (
+            press_frames[0][0], press_frames[0][0], press_frames[0][1],
+            press_frames[0][2], press_frames[0][3], set(press_frames[0][4]), press_frames[0][5],
+        )
+        for f_p, pt_p, ct_p, ctid_p, dtids_p, cnt_p in press_frames[1:]:
+            if f_p - cur_f1 <= 16 and pt_p == cur_pt and ct_p == cur_ct:
                 cur_f1 = f_p
-                cur_tids.update(tids_p)
-                cur_peak = max(cur_peak, cnt_p)
+                cur_defs.update(dtids_p)
+                if cnt_p >= cur_peak:
+                    cur_peak = cnt_p
+                    cur_ctid = ctid_p
             else:
                 if cur_f1 - cur_f0 >= 4:
-                    cues.append({
-                        "cue_type": "high_press",
-                        "team": cur_team,
-                        "frame_range": [cur_f0, cur_f1],
-                        "time_range_sec": [round(clip_start_sec + cur_f0 / fps, 3), round(clip_start_sec + cur_f1 / fps, 3)],
-                        "clock": _format_clock(clip_start_sec + cur_f0 / fps),
-                        "primary_track_id": sorted(cur_tids)[0] if cur_tids else None,
-                        "track_ids": sorted(cur_tids),
-                        "metric": {"peak_defenders_within_120px": int(cur_peak)},
-                        "description": f"{cur_team} high press ({cur_peak} defenders within {int(press_radius_px)}px)",
-                        "tts_hint": f"{cur_team} swarms the ball carrier with {cur_peak} pressing defenders.",
-                    })
-                cur_f0, cur_f1, cur_team, cur_tids, cur_peak = f_p, f_p, t_p, set(tids_p), cnt_p
+                    cues.append(_emit_press_cue(cur_f0, cur_f1, cur_pt, cur_ct, cur_ctid, cur_defs, cur_peak))
+                cur_f0, cur_f1, cur_pt, cur_ct, cur_ctid, cur_defs, cur_peak = (
+                    f_p, f_p, pt_p, ct_p, ctid_p, set(dtids_p), cnt_p,
+                )
         if cur_f1 - cur_f0 >= 4:
-            cues.append({
-                "cue_type": "high_press",
-                "team": cur_team,
-                "frame_range": [cur_f0, cur_f1],
-                "time_range_sec": [round(clip_start_sec + cur_f0 / fps, 3), round(clip_start_sec + cur_f1 / fps, 3)],
-                "clock": _format_clock(clip_start_sec + cur_f0 / fps),
-                "primary_track_id": sorted(cur_tids)[0] if cur_tids else None,
-                "track_ids": sorted(cur_tids),
-                "metric": {"peak_defenders_within_120px": int(cur_peak)},
-                "description": f"{cur_team} high press ({cur_peak} defenders within {int(press_radius_px)}px)",
-                "tts_hint": f"{cur_team} swarms the ball carrier with {cur_peak} pressing defenders.",
-            })
+            cues.append(_emit_press_cue(cur_f0, cur_f1, cur_pt, cur_ct, cur_ctid, cur_defs, cur_peak))
 
     cues.sort(key=lambda c: (int(c["frame_range"][0]), c["cue_type"]))
     return cues

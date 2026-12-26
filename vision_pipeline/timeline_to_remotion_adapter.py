@@ -211,6 +211,105 @@ def select_breakdown_beats(
     return beats
 
 
+def select_sharpest_freeze_frame(
+    video_path: Path | str,
+    target_frame: int,
+    window: int = 6,
+) -> Tuple[int, float, Optional[np.ndarray]]:
+    """
+    Scans `[target_frame - window, target_frame + window]` sequentially and selects the
+    frame with the highest Laplacian variance so freeze frames are never motion-blurred.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return int(target_frame), 0.0, None
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    lo = max(0, int(target_frame) - int(window))
+    hi = min(max(0, total_f - 1), int(target_frame) + int(window))
+    best_f = max(0, min(max(0, total_f - 1), int(target_frame)))
+    best_var = -1.0
+    best_img: Optional[np.ndarray] = None
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, lo)
+    for fi in range(lo, hi + 1):
+        ok, img = cap.read()
+        if not ok or img is None:
+            break
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if var > best_var:
+            best_var = var
+            best_f = fi
+            best_img = img
+    cap.release()
+    return best_f, max(0.0, best_var), best_img
+
+
+def compute_audio_locked_segment_timing(
+    b1_sec: float,
+    b2_sec: float,
+    b3_sec: float,
+    cause_frame_idx: int,
+    has_active_graphic: bool,
+    fps: float = 30.0,
+    max_freeze_sec: float = 4.5,
+    tail_pad_sec: float = 0.45,
+) -> Dict[str, Any]:
+    """
+    Locks every beat & segment duration strictly to actual Kokoro `.wav` durations + `0.45s`
+    tail padding, caps static freezes to `<= 4.5s`, disables freezing when no graphic is
+    active, and asserts `video_segment_sec >= audio_wav_sec + 0.30`.
+    """
+    b1_s = max(0.0, float(b1_sec))
+    b2_s = max(0.0, float(b2_sec))
+    b3_s = max(0.0, float(b3_sec))
+    total_wav_sec = b1_s + b2_s + b3_s
+
+    k_frames = max(int(math.ceil((b1_s + 0.15) * fps)), int(cause_frame_idx))
+    if has_active_graphic and b2_s > 0.0:
+        max_freeze_f = int(math.floor(float(max_freeze_sec) * fps))
+        desired_freeze_f = int(math.ceil((b2_s + tail_pad_sec) * fps))
+        freeze_frames = min(max_freeze_f, desired_freeze_f)
+        # If beat_2 audio exceeds the 4.5s freeze cap, overflow plays cleanly over 0.40x active slow-mo!
+        b2_overflow_sec = max(0.0, (b2_s + tail_pad_sec) - (freeze_frames / fps))
+    else:
+        freeze_frames = 0
+        b2_overflow_sec = b2_s
+
+    post_roll_frames = int(math.ceil((b3_s + b2_overflow_sec + tail_pad_sec) * fps))
+    total_comp_frames = k_frames + freeze_frames + post_roll_frames
+    seg_dur_sec = total_comp_frames / float(fps)
+
+    # Automated hard safety assertions (Bug #1: never truncate Kokoro TTS mid-sentence!)
+    assert seg_dur_sec >= total_wav_sec + 0.30, (
+        f"Audio cutoff prevented: seg_dur={seg_dur_sec:.2f}s < wav_total={total_wav_sec:.2f}s + 0.30s"
+    )
+    assert (freeze_frames / float(fps)) <= float(max_freeze_sec) + 1e-6, (
+        f"Freeze cap exceeded: {freeze_frames / fps:.2f}s > {max_freeze_sec:.2f}s"
+    )
+
+    # Speed regimes: 1.35x routine build-up, 0.00x crisp freeze (<=4.5s), 0.40x slow-mo active play
+    k_sec = round(k_frames / fps, 3)
+    fr_sec = round(freeze_frames / fps, 3)
+    pr_sec = round(post_roll_frames / fps, 3)
+    speed_segments = [
+        {"segment_type": "FAST_TRANSIT", "rate": 1.35, "source_start_sec": 0.0, "source_end_sec": k_sec, "start_frame": 0, "end_frame": k_frames, "reason": "Routine build-up transit"},
+    ]
+    if freeze_frames > 0:
+        speed_segments.append({"segment_type": "FREEZE_HOLD", "rate": 0.0, "source_start_sec": k_sec, "source_end_sec": k_sec, "duration_sec": fr_sec, "start_frame": k_frames, "end_frame": k_frames + freeze_frames, "reason": "Sharp active tactical freeze"})
+    speed_segments.append({"segment_type": "SLOW_FOCUS", "rate": 0.40, "source_start_sec": k_sec, "source_end_sec": round(k_sec + pr_sec, 3), "start_frame": k_frames + freeze_frames, "end_frame": total_comp_frames, "reason": "Slow-motion active execution"})
+
+    return {
+        "cause_frame_idx": k_frames,
+        "freeze_frames": freeze_frames,
+        "post_roll_frames": post_roll_frames,
+        "total_composition_frames": total_comp_frames,
+        "duration_sec": round(seg_dur_sec, 4),
+        "b2_overflow_sec": round(b2_overflow_sec, 4),
+        "speed_segments": speed_segments,
+    }
+
+
 def _extract_clean_raw_subclip_and_freeze(
     raw_video_path: Path,
     clip_start_sec: float,
@@ -219,8 +318,9 @@ def _extract_clean_raw_subclip_and_freeze(
     out_clip_mp4: Path,
     out_freeze_jpg: Path,
     fps: float = 30.0,
-) -> int:
-    """Slices a clean raw H.264 sub-clip (zero overlays) and extracts the exact freeze JPEG."""
+    sharp_window: int = 6,
+) -> Tuple[int, int, float]:
+    """Slices a clean raw H.264 sub-clip and extracts the SHARPEST freeze JPEG within `+-6` frames."""
     out_clip_mp4.parent.mkdir(parents=True, exist_ok=True)
     out_freeze_jpg.parent.mkdir(parents=True, exist_ok=True)
 
@@ -244,13 +344,11 @@ def _extract_clean_raw_subclip_and_freeze(
 
     cap = cv2.VideoCapture(str(out_clip_mp4))
     total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    safe_k = max(0, min(max(0, total_f - 1), int(local_cause_frame)))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, safe_k)
-    ok, frame = cap.read()
     cap.release()
-    if ok and frame is not None:
-        cv2.imwrite(str(out_freeze_jpg), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-    return total_f
+    best_local_f, best_lap_var, best_img = select_sharpest_freeze_frame(out_clip_mp4, local_cause_frame, window=sharp_window)
+    if best_img is not None:
+        cv2.imwrite(str(out_freeze_jpg), best_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return total_f, best_local_f, best_lap_var
 
 
 def _build_dense_track_lookup(
@@ -476,6 +574,8 @@ def build_clip_tracks_and_telestration(
                 is_gk=is_gk,
             )
             is_foc = tid in focal_set
+            raw_num = ident["shirt_no"]
+            safe_num = int(raw_num) if (raw_num is not None and str(raw_num).isdigit() and int(raw_num) > 0) else ""
             items.append({
                 "track_id": int(tid),
                 "team": side,
@@ -485,7 +585,8 @@ def build_clip_tracks_and_telestration(
                 "bbox": bb_rem,  # [ymin, xmin, ymax, xmax] in 1920x1080 cover space!
                 "name": ident["name"] or "",  # Never hallucinate UNKNOWN player names!
                 "short_name": ident["short_name"],
-                "number": ident["shirt_no"] if ident["shirt_no"] is not None else "",
+                "number": safe_num,
+                "shirt_no": safe_num if safe_num != "" else None,
                 "role": ident["role"],
                 "label": ident["badge_label"] if is_foc else "",
                 "name_pos": ident["badge_label"] if is_foc else "",
@@ -508,12 +609,45 @@ def build_clip_tracks_and_telestration(
                 ball_carrier_per_frame[str(loc_f)] = int(closest["track_id"])
 
     # 3) Focused cause-frame telestration data (`catalyst`, `runner`, `structural_network`, `vectors`, `exploit_zone`)
-    cause_items = {int(it["track_id"]): it for it in tracks_per_frame.get(str(local_cause_f), [])}
+    cause_items = {
+        int(it["track_id"]): it
+        for it in tracks_per_frame.get(str(local_cause_f), [])
+        if str(it.get("team_short", "")).upper() != "REF" and str(it.get("role", "")).upper() != "REF"
+    }
     cat_item = cause_items.get(prim_tid) if prim_tid is not None else None
     other_focal = [cause_items[t] for t in focal_tids if t in cause_items and t != prim_tid]
-    runner_item = other_focal[0] if other_focal else None
 
-    pressing_tids = [int(it["track_id"]) for it in other_focal if ctype == "high_press"]
+    # Hard B1 Invariant #3 & #4: Pressing defenders MUST be opposing team (!= carrier) and NEVER REF!
+    if ctype == "high_press" and cat_item is not None:
+        cat_team_id = cat_item["team"]
+        pressing_defenders = [
+            it for it in cause_items.values()
+            if it["track_id"] != cat_item["track_id"]
+            and it["team"] != cat_team_id
+            and str(it.get("team_short", "")).upper() != "REF"
+            and str(it.get("role", "")).upper() != "REF"
+            and math.hypot(it["x_pct"] - cat_item["x_pct"], it["y_pct"] - cat_item["y_pct"]) <= 18.0
+        ]
+        pressing_defenders.sort(key=lambda it: math.hypot(it["x_pct"] - cat_item["x_pct"], it["y_pct"] - cat_item["y_pct"]))
+        other_focal = pressing_defenders[:4]
+        pressing_tids = [int(it["track_id"]) for it in other_focal]
+        focal_tids = [int(cat_item["track_id"])] + pressing_tids
+        assert all(d["team"] != cat_team_id and str(d.get("team_short", "")).upper() != "REF" for d in other_focal)
+    else:
+        pressing_tids = []
+
+    runner_item = other_focal[0] if other_focal else None
+    # B1 Invariant #5: On pass/switch arrows, ALWAYS enable Dual Passer + Receiver badges & rings!
+    if ctype != "high_press" and cat_item is not None:
+        cat_item["showRing"] = True
+        cat_item["showBeam"] = True
+        cat_item["showBadge"] = True
+        if runner_item is not None:
+            runner_item["showRing"] = True
+            runner_item["showBeam"] = False
+            runner_item["showBadge"] = True
+            runner_item["is_receiver"] = True
+
     vectors: List[Dict[str, Any]] = []
     structural_network: Optional[Dict[str, Any]] = None
     exploit_zone: Optional[Dict[str, Any]] = None
@@ -526,19 +660,21 @@ def build_clip_tracks_and_telestration(
     )
 
     if ctype == "high_press" and cat_item is not None and other_focal:
+        press_team_lbl = other_focal[0]["team_short"]
         press_pts = [[it["x_pct"], it["y_pct"]] for it in other_focal[:4]]
         if len(press_pts) >= 3:
             structural_network = {
                 "type": "PRESSING_TRAP",
                 "track_ids": [int(it["track_id"]) for it in other_focal[:4]],
                 "closed_polygon": True,
-                "unit_label": f"{cue.get('team', '')} PRESS TRAP ({len(other_focal[:4])})",
+                "unit_label": f"{press_team_lbl} PRESS ({len(other_focal[:4])})",
                 "vertices_pct": press_pts,
             }
         for p_it in other_focal[:4]:
             vectors.append({
                 "type": "PLAYER_RUN_DASHED",
                 "from_track_id": int(p_it["track_id"]),
+                "to_track_id": int(cat_item["track_id"]),
                 "name_pos": p_it["label"],
                 "from_pct": [p_it["x_pct"], p_it["y_pct"]],
                 "to_pct": [cat_item["x_pct"], cat_item["y_pct"]],
@@ -546,7 +682,7 @@ def build_clip_tracks_and_telestration(
                 "was_taken": True,
                 "label": "PRESS",
             })
-        vacated_label = f"{cue.get('team', '')} PRESS ZONE"
+        vacated_label = f"{press_team_lbl} PRESS ZONE"
         exploit_zone = {
             "label": vacated_label,
             "vertices_pct": [
@@ -570,6 +706,9 @@ def build_clip_tracks_and_telestration(
         vectors.append({
             "type": "AERIAL_BALL_ARC" if is_aerial else "GROUND_PASS_SOLID",
             "from_track_id": int(cat_item["track_id"]),
+            "to_track_id": int(runner_item["track_id"]) if runner_item is not None else None,
+            "from_label": cat_item["label"],
+            "to_label": runner_item["label"] if runner_item is not None else "",
             "name_pos": cat_item["label"],
             "from_pct": from_xy,
             "to_pct": to_xy,
@@ -705,31 +844,31 @@ def _build_grounded_offline_3beat_script(
 
     if ctype == "high_press":
         n_def = int(metric.get("peak_defenders_within_120px", 3))
-        b1 = f"Minute {clock}, {cue_tname} springs the press."
-        s1 = f"{cat_spoken} receives tight to the line."
-        s2 = f"{n_def} {cue_tname} defenders step in to close every lane."
-        s3 = f"Passing angles vanish around the ball."
-        s4 = f"{cat_spoken} is forced to release under heavy pressure."
-        b2 = f"[highlight:{cat_spoken}] {s1} {s2} {s3} {s4}"
-        b3 = f"Play accelerates away as {cue_tname} fights to win possession."
+        b1 = f"Minute {clock}, {cue_tname} presses high."
+        s1 = f"{cat_spoken} is under pressure."
+        s2 = f"{n_def} {cue_tname} defenders close in."
+        s3 = f"Passing lanes tighten fast."
+        s4 = f"Quick release required."
+        b2 = f"[highlight:{cat_spoken}] {s1} {s2}"
+        b3 = f"Play bursts out as {cue_tname} hunts the ball."
     elif ctype == "switch_of_play":
         span = int(round(float(metric.get("lateral_y_span", 35.0))))
-        b1 = f"Minute {clock}, space opens across the pitch."
-        s1 = f"{passer_spoken} lifts his head on the ball."
-        s2 = f"Defenders shift narrow toward the strong side."
-        s3 = f"The far touchline opens across {span} pitch units."
-        s4 = f"{passer_spoken} switches play directly to {rec_spoken}."
-        b2 = f"[highlight:{passer_spoken}] {s1} {s2} {s3} {s4} [run_vectors]"
-        b3 = f"{rec_spoken} collects with momentum into open grass."
+        b1 = f"Minute {clock}, wide space opens."
+        s1 = f"{passer_spoken} spots {rec_spoken}."
+        s2 = f"Defenders narrow too far."
+        s3 = f"{span} units open across."
+        s4 = f"Switch played to {rec_spoken}."
+        b2 = f"[highlight:{passer_spoken}] {s1} {s4} [run_vectors]"
+        b3 = f"{rec_spoken} attacks the open grass ahead."
     else:
         gain = int(round(float(metric.get("forward_x_gain", 40.0))))
-        b1 = f"Minute {clock}, look at this forward option."
-        s1 = f"{passer_spoken} shapes to play vertically."
-        s2 = f"The midfield line stays flat on the edge."
-        s3 = f"A channel opens straight ahead for {gain} units."
-        s4 = f"{passer_spoken} drives the ball forward toward {rec_spoken}."
-        b2 = f"[highlight:{passer_spoken}] {s1} {s2} {s3} {s4} [candidate_passes]"
-        b3 = f"That vertical ball breaks the press and advances play."
+        b1 = f"Minute {clock}, vertical lane opens."
+        s1 = f"{passer_spoken} drives forward."
+        s2 = f"Midfield line stays flat."
+        s3 = f"{gain} units gained ahead."
+        s4 = f"Ball played to {rec_spoken}."
+        b2 = f"[highlight:{passer_spoken}] {s1} {s4} [candidate_passes]"
+        b3 = f"That line-breaking pass speeds up the attack."
 
     return {
         "beat_1_setup": b1,
@@ -888,7 +1027,7 @@ def build_remotion_masterclass_payload(
         cid = beat["clip_id"]
         out_clip_mp4 = clips_dir / f"{cid}.mp4"
         out_freeze_jpg = frames_dir / f"{cid}_cause.jpg"
-        actual_clip_frames = _extract_clean_raw_subclip_and_freeze(
+        actual_clip_frames, best_local_f, best_lap_var = _extract_clean_raw_subclip_and_freeze(
             raw_video_path=raw_video_path,
             clip_start_sec=beat["clip_start_sec_in_video"],
             clip_duration_sec=beat["clip_duration_sec"],
@@ -896,7 +1035,10 @@ def build_remotion_masterclass_payload(
             out_clip_mp4=out_clip_mp4,
             out_freeze_jpg=out_freeze_jpg,
             fps=fps,
+            sharp_window=6,
         )
+        beat = {**beat, "local_cause_frame": best_local_f, "cause_abs_frame": beat["clip_start_frame"] + best_local_f, "freeze_laplacian_var": round(best_lap_var, 1)}
+        logger.info("[Adapter] %s sharpest freeze selected: local_f=%d (Laplacian=%.1f)", cid, best_local_f, best_lap_var)
 
         dense_tracks = _build_dense_track_lookup(st_h, beat["clip_start_frame"], beat["clip_end_frame"], max_interp_gap=6)
         built = build_clip_tracks_and_telestration(
@@ -1006,12 +1148,31 @@ def build_remotion_masterclass_payload(
                     tg for tg in locked_beats[b_key_f]["visual_cue_tags"] if _is_valid_cue_tag(tg)
                 ]
 
-        # Exact freeze frame alignment anchored on the physical cue frame K
-        freeze_frames = max(150, int(math.ceil((b2_ms / 1000.0 + 0.5) * fps)))
-        max_avail_post = max(15, actual_clip_frames - K - 2)
-        post_roll_frames = min(max_avail_post, max(90, int(math.ceil((b3_ms / 1000.0) * fps)) + 6))
-        total_comp_frames = K + freeze_frames + post_roll_frames
-        seg_dur = round(total_comp_frames / fps, 4)
+        # Exact audio-locked timing: NEVER cut off Kokoro TTS mid-sentence + cap freeze <= 4.5s!
+        has_active_graphic = bool(
+            cause_tel.get("focal_track_ids")
+            or cause_tel.get("vectors")
+            or cause_tel.get("structural_network")
+        )
+        b1_sec_val = float(locked_beats.get("beat_1_setup", {}).get("duration_sec", b1_ms / 1000.0))
+        b2_sec_val = float(locked_beats.get("beat_2_cause", {}).get("duration_sec", b2_ms / 1000.0))
+        b3_sec_val = float(locked_beats.get("beat_3_effect", {}).get("duration_sec", b3_ms / 1000.0))
+        timing = compute_audio_locked_segment_timing(
+            b1_sec=b1_sec_val,
+            b2_sec=b2_sec_val,
+            b3_sec=b3_sec_val,
+            cause_frame_idx=K,
+            has_active_graphic=has_active_graphic,
+            fps=fps,
+            max_freeze_sec=4.5,
+            tail_pad_sec=0.45,
+        )
+        K = int(timing["cause_frame_idx"])
+        freeze_frames = int(timing["freeze_frames"])
+        post_roll_frames = int(timing["post_roll_frames"])
+        total_comp_frames = int(timing["total_composition_frames"])
+        seg_dur = float(timing["duration_sec"])
+        speed_segments = timing["speed_segments"]
 
         b1_info = locked_beats.get("beat_1_setup", {})
         b2_info = locked_beats.get("beat_2_cause", {})
@@ -1063,6 +1224,9 @@ def build_remotion_masterclass_payload(
             "step_1_frames": s1_f, "step_2_frames": s2_f, "step_3_frames": s3_f, "step_4_frames": s4_f,
             "step_boundaries_frames": step_bounds_f,
             "beat_2_steps": script_beats.get("beat_2_steps", {}),
+            "speed_segments": speed_segments,
+            "speedSegments": speed_segments,
+            "freeze_laplacian_var": beat.get("freeze_laplacian_var", 0.0),
         })
 
         cue_title = beat["cue_type"].replace("_", " ").upper()
@@ -1123,6 +1287,9 @@ def build_remotion_masterclass_payload(
             "step_1_frames": s1_f, "step_2_frames": s2_f, "step_3_frames": s3_f, "step_4_frames": s4_f,
             "step_boundaries_frames": step_bounds_f,
             "beat_2_steps": script_beats.get("beat_2_steps", {}),
+            "speed_segments": speed_segments,
+            "speedSegments": speed_segments,
+            "freeze_laplacian_var": beat.get("freeze_laplacian_var", 0.0),
         }
         segments.append(seg)
 
