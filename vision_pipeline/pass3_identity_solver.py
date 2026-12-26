@@ -91,6 +91,238 @@ def _whoscored_xy_to_screen_norm(x_ws: float, y_ws: float, attack_sign: int) -> 
     return max(0.0, min(1.0, xn)), max(0.0, min(1.0, yn))
 
 
+def _ev_match_sec(ev: Dict[str, Any]) -> float:
+    """Computes monotonic match timestamp in seconds from WhoScored event fields."""
+    m = int(ev.get("minute") or 0)
+    s = int(ev.get("second") or 0)
+    return float(m * 60 + s)
+
+
+def parse_active_xi_timeline(ws_json_path: Path | Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Parses WhoScored `SubstitutionOn`, `SubstitutionOff`, and `Card` (`Red`/`SecondYellow`)
+    events into a dynamic Active-XI timeline per team so candidate pools and appearance banks
+    swap cleanly at the exact match timestamp.
+    """
+    raw = (
+        json.loads(Path(ws_json_path).read_text(encoding="utf-8"))
+        if not isinstance(ws_json_path, dict)
+        else ws_json_path
+    )
+    pmap = {int(k): str(v) for k, v in raw.get("playerIdNameDictionary", {}).items()}
+
+    teams_by_id: Dict[int, str] = {}
+    players_by_id: Dict[int, Dict[str, Any]] = {}
+    starters_by_team: Dict[str, List[Dict[str, Any]]] = {}
+    all_roster_by_team: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    substitutions: List[Dict[str, Any]] = []
+    red_cards: List[Dict[str, Any]] = []
+
+    for side in ("home", "away"):
+        t = raw[side]
+        team_id = int(t["teamId"])
+        tname = str(t.get("name", side.title()))
+        short = tname[:3].upper()
+        teams_by_id[team_id] = short
+        starters_by_team[short] = []
+        all_roster_by_team[short] = {}
+
+        for p in t.get("players", []):
+            pid = int(p["playerId"]) if p.get("playerId") is not None else None
+            if pid is None:
+                continue
+            pos_str = str(p.get("position", "?"))
+            rec = {
+                "player_id": pid,
+                "name": str(p.get("name") or pmap.get(pid, "Unknown")),
+                "shirtNo": p.get("shirtNo"),
+                "shirt_no": p.get("shirtNo"),
+                "position": pos_str,
+                "is_gk": pos_str.upper() == "GK",
+                "is_starter": bool(p.get("isFirstEleven")),
+                "team_short": short,
+            }
+            players_by_id[pid] = rec
+            all_roster_by_team[short][pid] = rec
+            if rec["is_starter"]:
+                starters_by_team[short].append(rec)
+
+    # Track per-player active interval [from_sec, until_sec)
+    player_windows: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for short, starters in starters_by_team.items():
+        for rec in starters:
+            player_windows[(short, int(rec["player_id"]))] = {
+                "active_from_sec": 0.0,
+                "active_until_sec": None,
+                "shirt_no": rec.get("shirtNo"),
+                "name": rec["name"],
+            }
+
+    events_sorted = sorted(
+        (ev for ev in raw.get("events", []) if isinstance(ev, dict)),
+        key=lambda e: (_ev_match_sec(e), int(e.get("eventId") or 0)),
+    )
+
+    for ev in events_sorted:
+        ev_type = str(ev.get("type", {}).get("displayName", ""))
+        tid_raw = ev.get("teamId")
+        if tid_raw is None or int(tid_raw) not in teams_by_id:
+            continue
+        tshort = teams_by_id[int(tid_raw)]
+        pid_raw = ev.get("playerId")
+        if pid_raw is None:
+            continue
+        pid = int(pid_raw)
+        t_sec = _ev_match_sec(ev)
+        exp_min = int(ev.get("expandedMinute") or ev.get("minute") or 0)
+        pinfo = players_by_id.get(pid, {
+            "player_id": pid,
+            "name": pmap.get(pid, "Unknown"),
+            "shirtNo": None,
+            "shirt_no": None,
+            "position": "SUB",
+            "is_gk": False,
+            "team_short": tshort,
+        })
+        quals = {
+            str(q.get("type", {}).get("displayName", "")): q.get("value")
+            for q in ev.get("qualifiers", [])
+            if isinstance(q, dict)
+        }
+        jersey_q = quals.get("JerseyNumber")
+        if jersey_q is not None and pinfo.get("shirtNo") is None:
+            pinfo["shirtNo"] = int(jersey_q) if str(jersey_q).isdigit() else jersey_q
+            pinfo["shirt_no"] = pinfo["shirtNo"]
+
+        if ev_type == "SubstitutionOff":
+            substitutions.append({
+                "kind": "SubstitutionOff",
+                "team_short": tshort,
+                "player_id": pid,
+                "name": pinfo["name"],
+                "shirt_no": pinfo.get("shirtNo"),
+                "related_player_id": int(ev["relatedPlayerId"]) if ev.get("relatedPlayerId") is not None else None,
+                "match_sec": t_sec,
+                "minute": int(ev.get("minute") or 0),
+                "second": int(ev.get("second") or 0),
+                "expanded_minute": exp_min,
+            })
+            w = player_windows.setdefault((tshort, pid), {
+                "active_from_sec": 0.0,
+                "active_until_sec": None,
+                "shirt_no": pinfo.get("shirtNo"),
+                "name": pinfo["name"],
+            })
+            w["active_until_sec"] = t_sec
+
+        elif ev_type == "SubstitutionOn":
+            pos_q = quals.get("PlayerPosition")
+            if pos_q and str(pinfo.get("position", "")).upper() in ("", "?", "SUB"):
+                pinfo["position"] = str(pos_q)
+            substitutions.append({
+                "kind": "SubstitutionOn",
+                "team_short": tshort,
+                "player_id": pid,
+                "name": pinfo["name"],
+                "shirt_no": pinfo.get("shirtNo"),
+                "position": pinfo.get("position", "SUB"),
+                "related_player_id": int(ev["relatedPlayerId"]) if ev.get("relatedPlayerId") is not None else None,
+                "match_sec": t_sec,
+                "minute": int(ev.get("minute") or 0),
+                "second": int(ev.get("second") or 0),
+                "expanded_minute": exp_min,
+            })
+            player_windows[(tshort, pid)] = {
+                "active_from_sec": t_sec,
+                "active_until_sec": None,
+                "shirt_no": pinfo.get("shirtNo"),
+                "name": pinfo["name"],
+            }
+            all_roster_by_team[tshort][pid] = pinfo
+
+        elif ev_type == "Card":
+            card_name = str(ev.get("cardType", {}).get("displayName", ""))
+            is_send_off = (
+                card_name in ("Red", "SecondYellow")
+                or "Red" in quals
+                or "SecondYellow" in quals
+            )
+            if is_send_off:
+                kind = "SecondYellow" if ("SecondYellow" in quals or card_name == "SecondYellow") else "Red"
+                red_cards.append({
+                    "kind": kind,
+                    "team_short": tshort,
+                    "player_id": pid,
+                    "name": pinfo["name"],
+                    "shirt_no": pinfo.get("shirtNo"),
+                    "match_sec": t_sec,
+                    "minute": int(ev.get("minute") or 0),
+                    "second": int(ev.get("second") or 0),
+                    "expanded_minute": exp_min,
+                })
+                w = player_windows.setdefault((tshort, pid), {
+                    "active_from_sec": 0.0,
+                    "active_until_sec": None,
+                    "shirt_no": pinfo.get("shirtNo"),
+                    "name": pinfo["name"],
+                })
+                if w["active_until_sec"] is None or t_sec < float(w["active_until_sec"]):
+                    w["active_until_sec"] = t_sec
+
+    windows_by_shirt: Dict[Tuple[str, str], Tuple[float, Optional[float]]] = {}
+    for (tshort, _), w in player_windows.items():
+        sno = w.get("shirt_no")
+        if sno is not None:
+            windows_by_shirt[(tshort, str(sno).strip())] = (
+                float(w["active_from_sec"]),
+                float(w["active_until_sec"]) if w["active_until_sec"] is not None else None,
+            )
+
+    return {
+        "teams_by_id": teams_by_id,
+        "starters_by_team": starters_by_team,
+        "all_roster_by_team": all_roster_by_team,
+        "substitutions": substitutions,
+        "red_cards": red_cards,
+        "player_windows": player_windows,
+        "windows_by_shirt": windows_by_shirt,
+    }
+
+
+def get_active_xi_at_time(
+    timeline: Dict[str, Any],
+    team_short: str,
+    match_sec: float,
+) -> List[Dict[str, Any]]:
+    """Returns the exact active player dicts on the pitch for `team_short` at `match_sec`."""
+    tshort = str(team_short).upper()
+    t = float(match_sec)
+    roster = timeline.get("all_roster_by_team", {}).get(tshort, {})
+    active: List[Dict[str, Any]] = []
+    for (ts, pid), w in timeline.get("player_windows", {}).items():
+        if ts != tshort:
+            continue
+        start_t = float(w.get("active_from_sec", 0.0))
+        end_t = w.get("active_until_sec")
+        if t >= start_t and (end_t is None or t < float(end_t)):
+            p = roster.get(pid)
+            if p is not None:
+                active.append(dict(p))
+    active.sort(key=lambda r: (0 if r.get("is_gk") else 1, int(r.get("shirtNo") or 999)))
+    return active
+
+
+def sync_bank_with_timeline(bank: Any, timeline: Dict[str, Any]) -> None:
+    """Applies parsed Active-XI substitution/red-card windows onto a `PlayerAppearanceBank`."""
+    if bank is None or not timeline:
+        return
+    for (tshort, sno), (start_t, end_t) in timeline.get("windows_by_shirt", {}).items():
+        key = (tshort, sno)
+        if key in bank.entries:
+            bank.entries[key]["active_from_sec"] = float(start_t)
+            bank.entries[key]["active_until_sec"] = float(end_t) if end_t is not None else None
+
+
 def auto_lock_goalkeepers(
     tid_roles: Dict[int, str],
     track_history: Dict[int, List[Tuple[int, List[float], str]]],
@@ -1520,29 +1752,91 @@ def run_pass3b_identity(
     api_key: Optional[str] = None,
     certain_thresh: float = 0.85,
     probable_thresh: float = 0.60,
+    appearance_bank: Optional[Any] = None,
+    track_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    tid_roles: Optional[Dict[int, str]] = None,
+    isolated_obs_by_tid: Optional[Dict[int, Dict[int, Dict[str, Any]]]] = None,
+    active_xi_timeline: Optional[Dict[str, Any]] = None,
+    clip_start_sec: Optional[float] = None,
+    fps: Optional[float] = None,
 ) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[str, Any]]:
     """
-    Runs Pass 3B (Constrained-Pool Vision Scoring + Global Hungarian Elimination) on top
-    of a Pass 3A manifest and returns `(new_certain_by_tid, probable_by_tid, summary)`.
+    Runs Pass 3B (optional Wave-2 OSNet Appearance Bank Rescue -> Constrained-Pool Vision
+    Scoring -> Global Hungarian Elimination) on top of a Pass 3A manifest and returns
+    `(new_certain_by_tid, probable_by_tid, summary)`.
     """
     new_certain: Dict[int, Dict[str, Any]] = {}
     new_probable: Dict[int, Dict[str, Any]] = {}
     team_summaries: Dict[str, Any] = {}
     total_dup = 0
+    wave2_summary: Dict[str, Any] = {"enabled": False, "rescued_total": 0, "api_calls": 0}
+
+    # Seed bank + sync Active-XI windows and run zero-token Wave-2 rescue BEFORE Vision API!
+    working_certain = dict(certain_by_tid)
+    if appearance_bank is not None and track_embs:
+        win_by_shirt = active_xi_timeline.get("windows_by_shirt") if active_xi_timeline else None
+        appearance_bank.seed_from_certain_tracks(
+            certain_by_tid=working_certain,
+            track_embs=track_embs,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            active_windows_by_key=win_by_shirt,
+        )
+        if active_xi_timeline:
+            sync_bank_with_timeline(appearance_bank, active_xi_timeline)
+
+        all_unnamed: List[int] = []
+        for tshort in [manifest["home_short"], manifest["away_short"]]:
+            pm_b = manifest["p_position_matrix"].get(tshort, {})
+            for tid_u in pm_b.get("track_ids", []):
+                if int(tid_u) not in working_certain:
+                    all_unnamed.append(int(tid_u))
+        eff_roles = tid_roles or {
+            int(tid_u): ts
+            for ts in [manifest["home_short"], manifest["away_short"]]
+            for tid_u in manifest["p_position_matrix"].get(ts, {}).get("track_ids", [])
+        }
+        w2_cert, w2_prob, w2_stats = appearance_bank.wave2_rescue_fragments(
+            unnamed_track_ids=all_unnamed,
+            track_history=track_history,
+            tid_roles=eff_roles,
+            track_embs=track_embs,
+            locked_by_tid=working_certain,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            clip_start_sec=clip_start_sec,
+            fps=fps,
+        )
+        wave2_summary = {"enabled": True, **w2_stats}
+        working_certain.update(w2_cert)
+        new_certain.update(w2_cert)
+        new_probable.update(w2_prob)
+        logger.info(
+            "[Pass 3B Wave-2 Bank Rescue] +%d CERTAIN, +%d PROBABLE (0 API tokens, dups=%d)",
+            len(w2_cert),
+            len(w2_prob),
+            w2_stats["same_frame_duplicate_names"],
+        )
 
     for tshort in [manifest["home_short"], manifest["away_short"]]:
         pm_block = manifest["p_position_matrix"].get(tshort, {})
-        track_ids = [int(x) for x in pm_block.get("track_ids", [])]
+        raw_track_ids = [int(x) for x in pm_block.get("track_ids", [])]
         candidates = list(manifest["remaining_candidates"].get(tshort, []))
         strip_p = Path(manifest["strip_files"][tshort]) if tshort in manifest.get("strip_files", {}) else None
-        p_mat = np.asarray(pm_block.get("matrix", []), dtype=np.float64)
+        raw_p_mat = np.asarray(pm_block.get("matrix", []), dtype=np.float64)
+
+        # Skip tracks already rescued with high confidence (CERTAIN/PROBABLE) in Wave-2 to save tokens
+        keep_indices = [
+            idx for idx, tid_u in enumerate(raw_track_ids)
+            if tid_u not in new_certain and tid_u not in new_probable
+        ]
+        track_ids = [raw_track_ids[idx] for idx in keep_indices]
+        p_mat = raw_p_mat[keep_indices, :] if (raw_p_mat.ndim == 2 and keep_indices) else np.empty((0, len(candidates)))
 
         if not track_ids or not candidates or strip_p is None or not strip_p.is_file():
             team_summaries[tshort] = {"skipped": True, "tracks_in": len(track_ids), "candidates_in": len(candidates)}
             continue
 
         locked_by_shirt: Dict[str, str] = {}
-        for l_info in certain_by_tid.values():
+        for l_info in working_certain.values():
             if str(l_info.get("team_short")) != tshort:
                 continue
             sno = l_info.get("shirtNo", l_info.get("shirt_no"))
@@ -1566,7 +1860,7 @@ def run_pass3b_identity(
             p_position_mat=p_mat,
             vision_scores=v_scores,
             track_history=track_history,
-            certain_by_tid=certain_by_tid,
+            certain_by_tid={**working_certain, **new_probable},
             certain_thresh=certain_thresh,
             probable_thresh=probable_thresh,
             locked_player_by_shirt=locked_by_shirt,
@@ -1579,9 +1873,20 @@ def run_pass3b_identity(
             elif rec["tier"] == "PROBABLE":
                 new_probable[tid_k] = rec
 
+    # Update bank with newly locked CERTAIN identities from Pass 3B Vision
+    if appearance_bank is not None and track_embs and new_certain:
+        win_by_shirt = active_xi_timeline.get("windows_by_shirt") if active_xi_timeline else None
+        appearance_bank.seed_from_certain_tracks(
+            certain_by_tid=new_certain,
+            track_embs=track_embs,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            active_windows_by_key=win_by_shirt,
+        )
+
     all_ids = {**certain_by_tid, **new_certain, **new_probable}
     unique_players = sorted({str(v["name"]) for v in all_ids.values()})
     summary = {
+        "wave2_bank_rescue": wave2_summary,
         "teams": team_summaries,
         "new_certain_tracks": len(new_certain),
         "new_probable_tracks": len(new_probable),

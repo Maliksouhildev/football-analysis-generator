@@ -1426,6 +1426,8 @@ def run_full_pipeline(
     cache_data: Optional[Dict[str, Any]] = None
     raw_track_embs: Dict[int, Dict[int, np.ndarray]] = defaultdict(dict)
     isolated_obs_by_tid: Dict[int, Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    scene_cut_frames: List[int] = []
+    scene_cut_telemetry: Dict[str, Any] = {}
     player_tracker_used = player_tracker
 
     if reuse_cache is not None and Path(reuse_cache).is_file():
@@ -1441,6 +1443,7 @@ def run_full_pipeline(
         raw_track_hists = cache_data.get("raw_track_hists", {})
         raw_track_embs = cache_data.get("raw_track_embs", {})
         isolated_obs_by_tid = cache_data.get("isolated_obs_by_tid", {})
+        scene_cut_frames = [int(x) for x in cache_data.get("scene_cut_frames", [])]
         cum_pan = cache_data["cum_pan"]
         player_tracker_used = str(cache_data.get("player_tracker", player_tracker))
     else:
@@ -1475,8 +1478,12 @@ def run_full_pipeline(
         pan_x, pan_y = 0.0, 0.0
         cut_frame = total_frames
         frame_area = w_img * h_img
+        from vision_pipeline.scene_cut_guard import SceneCutGuard
+        scene_guard = SceneCutGuard(min_turf_ratio=0.25, min_players=5, non_tactical_min_frames=10)
         cached_p1_top_profile: Optional[np.ndarray] = None
         p1_prof_cnt = 0
+        bm_method_active = "deepocsort" if player_tracker == "boxmot_deepocsort" else "botsort"
+        turf_ratio_eval = 1.0
 
         for f_idx in range(total_frames):
             ok, frame = cap.read()
@@ -1506,6 +1513,8 @@ def run_full_pipeline(
 
             hsv_full = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
             turf_mask = cv2.inRange(hsv_full, (30, 25, 20), (90, 255, 255))
+            turf_roi_slice = turf_mask[mask_top:mask_bottom, :]
+            turf_ratio_eval = float(np.count_nonzero(turf_roi_slice)) / float(max(1, turf_roi_slice.size))
 
             max_area_ratio = 0.0
             tracked_bodies: List[Dict[str, Any]] = []
@@ -1581,6 +1590,29 @@ def run_full_pipeline(
                             continue
                         tracked_bodies.append({"tid": int(tid), "bbox": [x1, y1, x2, y2], "conf": float(conf)})
 
+            # Scene-Cut & Non-Tactical Replay Guard (multi-minute / 90-min broadcast safety)
+            shot_dec = scene_guard.evaluate_frame(
+                frame_idx=f_idx,
+                frame_bgr=frame,
+                detected_players=len(tracked_bodies),
+                turf_ratio=turf_ratio_eval,
+                mask_top=mask_top,
+                mask_bottom=mask_bottom,
+            )
+            if shot_dec.is_cut:
+                prev_small_gray = None
+                pan_x, pan_y = 0.0, 0.0
+                if boxmot_inst is not None:
+                    boxmot_inst = BoxMOTPlayerTracker(
+                        stride=stride, method=bm_method_active, cmc_method="sparseOptFlow", det_thresh=0.15, fps=fps
+                    )
+                logger.info(
+                    "[SceneCutGuard] Camera cut @ f=%d (%.1fs) -> shot=%d, ball_seg=%d (%s)",
+                    f_idx, f_idx / fps, shot_dec.shot_id, shot_dec.ball_segment_id, shot_dec.reason,
+                )
+            if shot_dec.skip_frame:
+                continue
+
             # Isolated-frame center-torso kit & Lab/HSV histogram extraction (max_peer_iou < 0.10)
             iso_obs = extract_isolated_torso_obs(
                 frame, turf_mask, tracked_bodies, iou_thresh=0.10, pitch_top_profile=cached_p1_top_profile
@@ -1608,6 +1640,10 @@ def run_full_pipeline(
                 break
 
         cap.release()
+        scene_cut_telemetry = scene_guard.finalize(max(0, total_frames - 1))
+        scene_cut_frames = list(scene_cut_telemetry.get("cut_frames", []))
+        if scene_cut_frames or scene_cut_telemetry.get("skipped_non_tactical_count", 0) > 0:
+            logger.info("[SceneCutGuard] Summary: %s", scene_cut_telemetry)
 
     # Post-Pass-1 Step A: GSI (Gaussian-Smoothed Interpolation) in video_frame units (<=6f flicker gaps only; hide longer gaps!)
     gsi_history, gsi_stats = apply_gsi_interpolation(
@@ -1943,6 +1979,7 @@ def run_full_pipeline(
             )
         logger.info("Saved v9 Pass 1 + Pass 2A raw-candidate cache -> %s", cache_out)
 
+    from vision_pipeline.scene_cut_guard import apply_cut_segment_breaks
     ball_physics_source = "wasb" if ("wasb" in str(ball_backend_used).lower() and "hybrid" not in str(ball_backend_used).lower()) else "yolo"
     ball_cache, ball_stats = solve_ball_trajectory(
         frame_order=sorted_f_keys,
@@ -1956,6 +1993,9 @@ def run_full_pipeline(
         throw_in_frames=throw_in_frames,
         source=ball_physics_source,
     )
+    if scene_cut_frames:
+        ball_cache = apply_cut_segment_breaks(ball_cache, scene_cut_frames)
+        ball_stats["scene_cuts_applied"] = len(scene_cut_frames)
     ball_stats["roi320_hits"] = ext_stats.get("roi320_hits", 0)
     ball_stats["full_searches"] = ext_stats.get("full_searches", 0)
     ball_stats["hand_crops"] = ext_stats.get("hand_crops", 0)
@@ -2505,15 +2545,20 @@ def run_full_pipeline(
         logger.info("  %s", line)
 
     # =========================================================================
-    # PASS 3: Pass 3A GK 1-of-1 Auto-Lock + Pass 3B Constrained-Pool Vision & Hungarian Solver
+    # PASS 3: Pass 3A GK 1-of-1 Auto-Lock + Wave-2 OSNet Bank + Pass 3B Vision/Hungarian
     # =========================================================================
     from vision_pipeline.pass3_identity_solver import (
         auto_lock_goalkeepers,
         compute_formation_priors,
         extract_track_contact_sheets,
         load_pass3_api_key,
+        parse_active_xi_timeline,
         run_pass3b_identity,
     )
+    from vision_pipeline.player_appearance_bank import PlayerAppearanceBank
+
+    active_xi_timeline = parse_active_xi_timeline(ws_json_path)
+    appearance_bank = PlayerAppearanceBank(ema_alpha=0.25)
 
     gk_locks, excluded_gks_by_team, gk_status = auto_lock_goalkeepers(
         tid_roles=tid_team_short,
@@ -2593,6 +2638,13 @@ def run_full_pipeline(
             vision_cache_path=eff_vision_cache,
             certain_thresh=0.85,
             probable_thresh=0.60,
+            appearance_bank=appearance_bank,
+            track_embs=stitched_embs,
+            tid_roles=tid_team_short,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            active_xi_timeline=active_xi_timeline,
+            clip_start_sec=clip_start_sec,
+            fps=fps,
         )
         pass3b_summary["enabled"] = True
         certain_tid_info.update(new_cert_3b)
@@ -2614,7 +2666,7 @@ def run_full_pipeline(
             pass3b_summary["same_frame_duplicate_names"],
         )
     else:
-        logger.info("[Pass 3B] Skipped (no pass3_vision_cache.json and GEMINI_API_KEY unset).")
+        logger.info("[Pass 3B] Skipped (no pass3_vision_cache.json and PASS3_GEMINI_API_KEY unset).")
 
     # Global post-Pass-3 same-frame duplicate player-name audit across ALL CERTAIN + PROBABLE tracks
     same_frame_dup_count = 0
