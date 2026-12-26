@@ -257,3 +257,13 @@
   - `simulate_counterfactual_ghost()`: computes optimal `3.0-4.5m` shift `(start_xy -> ghost_xy)` for the nearest late defender and exact `lane_prob_before` -> `lane_prob_after` drop with valid screen/Remotion coordinates.
 - **Enriched Output**: Generated `output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json` in **`56.9 ms`** (`0` API tokens): `5` pressing events (`COUNTER_PRESS=2`, `HIGH_TRAP=1`, `MID_BLOCK_DROP_OFF=2`), `10` passing networks, `7` counterfactual ghosts (e.g., `12:07` João Cancelo `3.4m` shift cuts Tchouaméni -> Diomande lane `99% -> 0%`).
 - **Unit Tests**: Added 3 Milestone B3 test suites in `tests/test_tactical_brain.py` -> **56/56 passing** (`0.773s`).
+
+## Milestone B4: Broadcast-Quality AI Tactical Director
+- **Tactical Director (`vision_pipeline/tactical_director.py`)**: Builds a concise 5-beat Tifo / The Athletic style storyboard grounded in `match_dossier.json` and `tactical_analysis_enriched.json`:
+  - **Strict Natural Football Language**: Hard jargon ban list (`"units"`, `"pitch units"`, `"Minute XX:XX"`, `"TRACK"`, `"ST<id>"`, `"seg="`) enforced via `sanitize_football_narration()` and `find_jargon_violations()` on both live LLM and offline fallback narration.
+  - **Standalone Live LLM + Caching**: Uses `.env` `PASS3_GEMINI_API_KEY` (`gemini-2.5-flash`, 1 call per video, 3-attempt backoff, strict schema validation, cached to `director_storyboard.json`; never reads machine `GEMINI_API_KEY`). Falls back cleanly to a natural-English offline director when unset.
+  - **Playback & Audio Locking**: Validates `playback_mode` (`speed_1.4x`, `normal_1.0x`, `slowmo_0.4x`, `freeze` only with active `visual_layers` and `<= 4.5s` cap), synthesizes local CPU Kokoro TTS (`bm_george`) WAVs, and asserts `segment_duration_sec >= audio_duration_sec + 0.30`.
+- **Generated Storyboard & Audio (`output/screen_rec_171709_v13_prod/`)**:
+  - `director_storyboard.json` (`5` beats, `0` jargon violations, `offline_tifo_director` fallback): setup (`speed_1.4x`), `11:37` Barcelona immediate counter-press (`freeze`), `12:07` Tchouaméni -> Diomande `99%` open lane (`slowmo_0.4x`), `12:07` Cancelo `3.5m` ghost shift `99% -> 0%` (`freeze`), `23:28` Dean Huijsen `6/7` long balls lost receipt (`normal_1.0x`).
+  - `director_audio/*.wav`: `5` Kokoro TTS WAVs (`bm_george`, `71.27s` total, all segments locked with `>= 0.45s` tail pad).
+- **Unit Tests**: Added `test_b4_director_zero_jargon_schema_and_caching` in `tests/test_tactical_brain.py` -> **57/57 passing** (`0.839s`).

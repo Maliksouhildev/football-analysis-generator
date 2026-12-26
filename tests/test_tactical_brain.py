@@ -20,6 +20,13 @@ from vision_pipeline.tactical_math_engine import (
     enrich_tactical_timeline,
     simulate_counterfactual_ghost,
 )
+from vision_pipeline.tactical_director import (
+    ALLOWED_PLAYBACK_MODES,
+    ALLOWED_VISUAL_LAYERS,
+    find_jargon_violations,
+    generate_director_storyboard,
+    sanitize_football_narration,
+)
 
 REAL_WS_JSON = Path("output/el_clasico_1993934/whoscored_raw_1993934.json")
 
@@ -228,6 +235,41 @@ class TestTacticalBrain(unittest.TestCase):
         self.assertTrue(0.0 <= gx <= 1920.0 and 0.0 <= gy <= 1040.0)
         sx, sy = ghost["start_screen_xy"]
         self.assertTrue(0.0 <= sx <= 1920.0 and 0.0 <= sy <= 1040.0)
+
+    def test_b4_director_zero_jargon_schema_and_caching(self):
+        from unittest import mock
+
+        dirty = "Minute 11:15, TRACK: ST142 plays 52 units across 37 pitch units on seg=0."
+        clean = sanitize_football_narration(dirty)
+        self.assertEqual(find_jargon_violations(clean), [])
+        self.assertNotIn("ST142", clean)
+        self.assertNotIn("units", clean.lower())
+
+        dos_p = Path("output/screen_rec_171709_v13_prod/match_dossier.json")
+        enr_p = Path("output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
+        if not (dos_p.is_file() and enr_p.is_file()):
+            self.skipTest("v13_prod dossier/enriched outputs not present")
+
+        with tempfile.TemporaryDirectory() as td:
+            sb_p = Path(td) / "director_storyboard.json"
+            with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
+                sb = generate_director_storyboard(dos_p, enr_p, out_path=sb_p, api_key="")
+            self.assertTrue(sb_p.is_file())
+            self.assertGreaterEqual(len(sb["beats"]), 4)
+            for b in sb["beats"]:
+                self.assertEqual(find_jargon_violations(b["narration_text"]), [], f"Jargon found in: {b['narration_text']}")
+                self.assertIn(b["playback_mode"], ALLOWED_PLAYBACK_MODES)
+                self.assertLessEqual(b["freeze_max_sec"], 4.5)
+                if b["playback_mode"] == "freeze":
+                    self.assertGreaterEqual(len(b["visual_layers"]), 1)
+                for ly in b["visual_layers"]:
+                    self.assertIn(ly, ALLOWED_VISUAL_LAYERS)
+
+            # Second call MUST hit cache (0 HTTP calls even with a key!)
+            with mock.patch("vision_pipeline.tactical_director.requests.post") as mock_post:
+                sb2 = generate_director_storyboard(dos_p, enr_p, out_path=sb_p, api_key="never-called-key")
+            mock_post.assert_not_called()
+            self.assertEqual(sb2["beats"][0]["beat_id"], sb["beats"][0]["beat_id"])
 
 
 if __name__ == "__main__":
