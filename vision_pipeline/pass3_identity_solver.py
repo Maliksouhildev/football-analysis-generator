@@ -1015,6 +1015,104 @@ def _split_strip_into_batches(
     return batches
 
 
+_PLACEHOLDER_KEY = "your_free_ai_studio_key_here"
+_DEFAULT_DOTENV = Path(__file__).resolve().parent.parent / ".env"
+
+
+def load_pass3_api_key(dotenv_path: Optional[Path] = None) -> str:
+    """
+    Loads `PASS3_GEMINI_API_KEY` from environment or `.env` file (via `python-dotenv`
+    if installed, else a minimal built-in parser). NEVER reads machine-level `GEMINI_API_KEY`
+    so IDE / Antigravity Pro authentication stays untouched.
+    """
+    env_val = os.environ.get("PASS3_GEMINI_API_KEY", "").strip()
+    if env_val and env_val != _PLACEHOLDER_KEY:
+        return env_val
+
+    target_env = Path(dotenv_path) if dotenv_path is not None else _DEFAULT_DOTENV
+    if not target_env.is_file():
+        return ""
+
+    raw_val = ""
+    try:
+        from dotenv import dotenv_values  # type: ignore
+
+        raw_val = str(dotenv_values(str(target_env)).get("PASS3_GEMINI_API_KEY") or "").strip()
+    except ImportError:
+        try:
+            for line in target_env.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                if k.strip() == "PASS3_GEMINI_API_KEY":
+                    val = v.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1].strip()
+                    raw_val = val
+                    break
+        except Exception as exc:
+            logger.warning("[Pass 3B] Could not parse .env file %s: %s", target_env, exc)
+            return ""
+
+    if not raw_val or raw_val == _PLACEHOLDER_KEY:
+        return ""
+    return raw_val
+
+
+def _validate_vision_batch_schema(
+    parsed: Any,
+    valid_tids: Set[str],
+    valid_candidates: Set[str],
+) -> Tuple[bool, Dict[str, Any]]:
+    """Strict JSON schema validator for Pass 3B Gemini Vision batch responses."""
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("tracks"), dict):
+        return False, {}
+
+    cleaned: Dict[str, Any] = {}
+    for tid_k, entry in parsed["tracks"].items():
+        tk = str(tid_k).strip()
+        if tk not in valid_tids or not isinstance(entry, dict):
+            continue
+        scores_in = entry.get("scores")
+        if not isinstance(scores_in, dict):
+            return False, {}
+        obs_digits = entry.get("observed_digits")
+        if obs_digits is not None:
+            obs_digits = str(obs_digits).strip()
+            if obs_digits.lower() in ("", "null", "none"):
+                obs_digits = None
+        obs_traits = entry.get("observed_traits")
+        obs_traits_str = str(obs_traits) if obs_traits is not None else ""
+
+        clean_scores: Dict[str, Dict[str, Optional[float]]] = {}
+        for cname, cval in scores_in.items():
+            cn = str(cname)
+            if cn not in valid_candidates or not isinstance(cval, dict):
+                continue
+            p_num_raw = cval.get("p_number")
+            if p_num_raw is None or (isinstance(p_num_raw, str) and p_num_raw.strip().lower() in ("", "null", "none")):
+                p_num: Optional[float] = None
+            else:
+                try:
+                    p_num = _clamp01(float(p_num_raw))
+                except (TypeError, ValueError):
+                    return False, {}
+            p_vis_raw = cval.get("p_visual", 0.0)
+            try:
+                p_vis = _clamp01(float(p_vis_raw) if p_vis_raw is not None else 0.0)
+            except (TypeError, ValueError):
+                return False, {}
+            clean_scores[cn] = {"p_number": p_num, "p_visual": p_vis}
+
+        cleaned[tk] = {
+            "observed_digits": obs_digits,
+            "observed_traits": obs_traits_str,
+            "scores": clean_scores,
+        }
+    return True, cleaned
+
+
 def score_team_strips_gemini(
     team_short: str,
     strip_image_path: Path,
@@ -1024,14 +1122,16 @@ def score_team_strips_gemini(
     cache_path: Optional[Path] = None,
     api_key: Optional[str] = None,
     max_tracks_per_call: int = 15,
+    dotenv_path: Optional[Path] = None,
+    max_retries: int = 3,
+    base_backoff_sec: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Constrained-Pool Gemini Vision Scorer (1-2 batched calls per team, zero hardcoded rosters):
       - Reads `pass3_vision_cache.json` first so re-runs cost 0 API calls.
-      - Sends ONLY the remaining unallocated `N` players for `team_short` (`shirt_no`, `name`, `position`).
-      - Scores each track strip against each remaining candidate on `p_number` (`0..1` or `null`),
-        `p_visual` (hair style/color, skin tone, sleeves, socks/boots — explicitly NO pixel height),
-        `observed_digits`, and `observed_traits`.
+      - Loads `PASS3_GEMINI_API_KEY` from `.env` / environment (never touches `GEMINI_API_KEY`).
+      - Defaults to `gemini-2.5-flash` with 3-attempt exponential backoff and strict JSON schema validation.
+      - If `PASS3_GEMINI_API_KEY` is missing, logs a warning and falls back cleanly to local `P_position`.
     """
     cache_data: Dict[str, Any] = {}
     if cache_path is not None and Path(cache_path).is_file():
@@ -1041,17 +1141,22 @@ def score_team_strips_gemini(
             logger.warning("Failed to read Pass 3 Vision cache %s (%s); ignoring cache.", cache_path, exc)
             cache_data = {}
 
+    eff_key = api_key if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
+
     cached_team = cache_data.get(team_short)
     if isinstance(cached_team, dict) and isinstance(cached_team.get("tracks"), dict):
         cached_tracks = cached_team["tracks"]
-        if all(str(tid) in cached_tracks for tid in track_ids) or (len(cached_tracks) > 0 and not api_key):
+        if all(str(tid) in cached_tracks for tid in track_ids) or (len(cached_tracks) > 0 and not eff_key):
             logger.info("[Pass 3B] Reusing cached Vision scores for %s (%d tracks) -> 0 API calls", team_short, len(cached_tracks))
             return cached_team
 
-    eff_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
     if not eff_key:
-        logger.warning("[Pass 3B] GEMINI_API_KEY not set and no cache entry for %s; returning empty Vision scores.", team_short)
-        return {"team_short": team_short, "source": "none_no_api_key", "candidates": [c["name"] for c in candidates], "tracks": {}}
+        logger.warning(
+            "[Pass 3B] PASS3_GEMINI_API_KEY not configured in environment or .env for %s; "
+            "falling back cleanly to local P_position priors (no API call).",
+            team_short,
+        )
+        return {"team_short": team_short, "source": "fallback_p_position_no_key", "candidates": [c["name"] for c in candidates], "tracks": {}}
 
     if not track_ids or not candidates:
         return {"team_short": team_short, "source": "empty_pool", "candidates": [c["name"] for c in candidates], "tracks": {}}
@@ -1060,6 +1165,7 @@ def score_team_strips_gemini(
         {"shirt_no": c.get("shirt_no"), "name": c["name"], "position": c.get("position", "?")}
         for c in candidates
     ]
+    valid_cand_names = {str(c["name"]) for c in candidates}
     locked_note = (
         f"Already-locked teammates' shirt numbers (DO NOT score them as remaining candidates, "
         f"but if you clearly read one of these digits on a strip, report it honestly in observed_digits): "
@@ -1071,13 +1177,14 @@ def score_team_strips_gemini(
     merged_tracks: Dict[str, Any] = {}
     url_models = [
         "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
         "gemini-flash-latest",
     ]
     used_model = "unknown"
 
     for b_idx, (b_tids, jpg_bytes) in enumerate(batches, 1):
+        valid_tid_strs = {str(t) for t in b_tids}
         b64_img = base64.b64encode(jpg_bytes).decode("utf-8")
         prompt = (
             f"You are analyzing cropped broadcast football track strips for team {team_short}.\n"
@@ -1117,31 +1224,56 @@ def score_team_strips_gemini(
         batch_ok = False
         for model_name in url_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={eff_key}"
-            try:
-                resp = requests.post(url, json=payload, timeout=60)
-                if resp.status_code in (404, 429, 503):
-                    logger.warning("[Pass 3B] %s batch %d/%d: %s HTTP %s; failing over...", team_short, b_idx, len(batches), model_name, resp.status_code)
-                    time.sleep(1.5)
-                    continue
-                if resp.status_code != 200:
-                    continue
-                raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw_txt)
-                t_block = parsed.get("tracks", {})
-                if isinstance(t_block, dict):
-                    merged_tracks.update(t_block)
-                used_model = model_name
-                batch_ok = True
-                logger.info("[Pass 3B] %s batch %d/%d succeeded via %s (%d tracks)", team_short, b_idx, len(batches), model_name, len(t_block))
+            for attempt in range(max(1, int(max_retries))):
+                try:
+                    resp = requests.post(url, json=payload, timeout=60)
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        wait_s = float(base_backoff_sec) * (2.0 ** attempt)
+                        logger.warning(
+                            "[Pass 3B] %s batch %d/%d: %s HTTP %s (attempt %d/%d); backoff %.1fs...",
+                            team_short, b_idx, len(batches), model_name, resp.status_code, attempt + 1, max_retries, wait_s,
+                        )
+                        if attempt + 1 < max_retries:
+                            time.sleep(wait_s)
+                        continue
+                    if resp.status_code == 404:
+                        logger.warning("[Pass 3B] %s batch %d/%d: %s HTTP 404; switching model...", team_short, b_idx, len(batches), model_name)
+                        break
+                    if resp.status_code != 200:
+                        logger.warning("[Pass 3B] %s batch %d/%d: %s HTTP %s; skipping model.", team_short, b_idx, len(batches), model_name, resp.status_code)
+                        break
+                    raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = json.loads(raw_txt)
+                    schema_ok, clean_block = _validate_vision_batch_schema(parsed, valid_tid_strs, valid_cand_names)
+                    if not schema_ok:
+                        logger.warning(
+                            "[Pass 3B] %s batch %d/%d: %s returned invalid JSON schema (attempt %d/%d).",
+                            team_short, b_idx, len(batches), model_name, attempt + 1, max_retries,
+                        )
+                        if attempt + 1 < max_retries:
+                            time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
+                        continue
+                    merged_tracks.update(clean_block)
+                    used_model = model_name
+                    batch_ok = True
+                    logger.info("[Pass 3B] %s batch %d/%d succeeded via %s (%d validated tracks)", team_short, b_idx, len(batches), model_name, len(clean_block))
+                    break
+                except Exception as exc:
+                    wait_s = float(base_backoff_sec) * (2.0 ** attempt)
+                    logger.warning(
+                        "[Pass 3B] %s batch %d/%d model %s error (attempt %d/%d): %s",
+                        team_short, b_idx, len(batches), model_name, attempt + 1, max_retries, exc,
+                    )
+                    if attempt + 1 < max_retries:
+                        time.sleep(wait_s)
+            if batch_ok:
                 break
-            except Exception as exc:
-                logger.warning("[Pass 3B] %s batch %d/%d model %s error: %s", team_short, b_idx, len(batches), model_name, exc)
         if not batch_ok:
-            logger.warning("[Pass 3B] %s batch %d/%d failed on all Gemini models.", team_short, b_idx, len(batches))
+            logger.warning("[Pass 3B] %s batch %d/%d failed on all Gemini models; local P_position will apply.", team_short, b_idx, len(batches))
 
     team_result = {
         "team_short": team_short,
-        "source": f"gemini:{used_model}",
+        "source": f"gemini:{used_model}" if merged_tracks else "fallback_p_position_failed",
         "candidates": [c["name"] for c in candidates],
         "batches": len(batches),
         "tracks": merged_tracks,

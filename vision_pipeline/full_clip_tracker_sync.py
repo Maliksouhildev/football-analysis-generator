@@ -2511,6 +2511,7 @@ def run_full_pipeline(
         auto_lock_goalkeepers,
         compute_formation_priors,
         extract_track_contact_sheets,
+        load_pass3_api_key,
         run_pass3b_identity,
     )
 
@@ -2536,7 +2537,7 @@ def run_full_pipeline(
     # Resolve Pass 3B Vision cache path (explicit flag or <out_dir>/pass3_vision_cache.json)
     eff_vision_cache = Path(pass3_vision_cache) if pass3_vision_cache is not None else (out_dir / "pass3_vision_cache.json")
     has_p3b_cache = eff_vision_cache.is_file()
-    has_api_key = bool(os.environ.get("GEMINI_API_KEY", ""))
+    has_api_key = bool(load_pass3_api_key())
 
     if has_p3b_cache or has_api_key:
         strips_dir = Path(pass3_strips_dir) if pass3_strips_dir is not None else (out_dir / "pass3_strips")

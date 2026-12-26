@@ -207,3 +207,9 @@
 ### Verification (`output/screen_rec_171709_v12_pass3/tactical_timeline.json`)
 - **Unit tests**: **`38/38` passing (`0.200s`)** across `test_tactical_timeline.py`, `test_pass3_identity.py`, and `test_tracker_upgrades.py`.
 - **Timeline checks**: `monotonic=True`, `unknown_hallucinations=0`, `644.6 KB`, `31` possession-chain events (`CERTAIN=26`, `PROBABLE=4`, `UNKNOWN=1`), `84` 1 Hz keyframes (avg `15.5` players/s), `7` telestration cues (`high_press=5`, `line_breaking_pass=1`, `switch_of_play=1`).
+
+## Milestone P1: GitHub Safety Snapshot & Universal Match Autonomy
+- **Baseline Tag**: Verified `.gitignore` excludes `output/`, `output/**/*.mp4`, `output/**/*.pkl`, `output/**/*.jpg`, `*.pkl`, and `.env`; created annotated tag `v12-pass3-baseline` on `9a1a0c4` and pushed to `origin`.
+- **Autonomous Pass 3B Vision (`.env` `PASS3_GEMINI_API_KEY`)**: Added `load_pass3_api_key()` (reads `PASS3_GEMINI_API_KEY` from env/`.env` only; never reads machine-level `GEMINI_API_KEY`), `_validate_vision_batch_schema()`, default `gemini-2.5-flash` with 3-attempt exponential backoff, preserved `pass3_vision_cache.json` reuse, and clean `fallback_p_position_no_key` fallback when unset. Documented `PASS3_GEMINI_API_KEY` in `.env.example`. Wired `full_clip_tracker_sync.py` Pass 3B trigger to `load_pass3_api_key()`.
+- **Zero-Hardcoding Audit (`vision_pipeline/*.py`)**: Core v12 + Pass 3 + timeline pipeline confirmed dynamic; cleaned remaining legacy hardcoded club/player strings in `local_detector.py`, `hybrid_engine.py`, `vision_engine.py`, and `api_server.py`.
+- **Unit Tests**: Added `test_pass3_dotenv_key_loading_backoff_schema_and_nokey_fallback` in `tests/test_pass3_identity.py` -> **39/39 passing**.

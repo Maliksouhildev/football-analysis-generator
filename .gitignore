@@ -3,8 +3,12 @@ node_modules/
 .n8n-sync-events.jsonl
 .n8n-state.json
 output/
+output/**/*.mp4
+output/**/*.pkl
+output/**/*.jpg
 __pycache__/
 *.pyc
+*.pkl
 
 *.pt
 *_openvino_model/

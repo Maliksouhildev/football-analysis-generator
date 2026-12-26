@@ -78,37 +78,29 @@ class TacticalAPIHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode("utf-8"))
 
     def _handle_search_telegram(self, body: Dict[str, Any]):
-        home = body.get("home_team", "Galatasaray")
-        away = body.get("away_team", "Barcelona")
-        test_dir = os.path.join(REPO_ROOT, "test_data")
-
-        # Pick appropriate test fixture frames
-        if "madrid" in str(home + away).lower():
-            t0 = os.path.join(test_dir, "realmadrid_mancity_t0.jpg")
-            t1 = os.path.join(test_dir, "realmadrid_mancity_t1.jpg")
-        else:
-            t0 = os.path.join(test_dir, "galatasaray_barcelona_t0.jpg")
-            t1 = os.path.join(test_dir, "galatasaray_barcelona_t1.jpg")
+        home = body.get("home_team", "Home")
+        away = body.get("away_team", "Away")
+        video_path = body.get("video_path", "")
+        resolved_url = body.get("download_url", "")
 
         self._set_headers(200)
         self.wfile.write(json.dumps({
             "status": "success",
-            "message": f"Found replay footage for {home} vs {away}",
-            "video_path": t0.replace("\\", "/"),
-            "resolved_url": t1.replace("\\", "/"),
+            "message": f"Resolved replay footage for {home} vs {away}",
+            "video_path": str(video_path).replace("\\", "/"),
+            "resolved_url": str(resolved_url).replace("\\", "/"),
             "source": "telegram_replay_finder"
         }).encode("utf-8"))
 
     def _handle_analyze(self, body: Dict[str, Any]):
-        home = body.get("home_team", "Galatasaray")
-        away = body.get("away_team", "Barcelona")
+        home = body.get("home_team", "Home")
+        away = body.get("away_team", "Away")
         match_name = f"{home} vs {away}"
 
-        test_dir = os.path.join(REPO_ROOT, "test_data")
         output_dir = os.path.join(REPO_ROOT, "output")
 
-        t0_path = body.get("video_path") or os.path.join(test_dir, "galatasaray_barcelona_t0.jpg")
-        t1_path = body.get("download_url") or os.path.join(test_dir, "galatasaray_barcelona_t1.jpg")
+        t0_path = body.get("video_path") or ""
+        t1_path = body.get("download_url") or ""
         pipeline_type = body.get("pipeline", "hybrid")
 
         try:

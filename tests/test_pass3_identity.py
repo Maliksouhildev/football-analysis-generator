@@ -9,11 +9,13 @@ import numpy as np
 from unittest import mock
 
 from vision_pipeline.pass3_identity_solver import (
+    _validate_vision_batch_schema,
     _whoscored_xy_to_screen_norm,
     auto_lock_goalkeepers,
     classify_confidence_tier,
     compute_formation_priors,
     extract_track_contact_sheets,
+    load_pass3_api_key,
     score_team_strips_gemini,
     solve_team_assignment,
 )
@@ -367,6 +369,109 @@ class TestPass3IdentityPrep(unittest.TestCase):
         )
         self.assertEqual(assigned_lock, {})
         self.assertEqual(diag_lock["locked_shirt_skips"], 1)
+
+    def test_pass3_dotenv_key_loading_backoff_schema_and_nokey_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dotenv_p = td_p / ".env"
+
+            # 1) Never reads machine-level GEMINI_API_KEY; ignores placeholder
+            dotenv_p.write_text('PASS3_GEMINI_API_KEY="your_free_ai_studio_key_here"\n', encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "should-not-use"}, clear=True):
+                self.assertEqual(load_pass3_api_key(dotenv_path=dotenv_p), "")
+
+            # 2) Reads quoted and unquoted PASS3_GEMINI_API_KEY from .env
+            dotenv_p.write_text('PASS3_GEMINI_API_KEY="AIzaTestQuotedKey123"\n', encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "should-not-use"}, clear=True):
+                self.assertEqual(load_pass3_api_key(dotenv_path=dotenv_p), "AIzaTestQuotedKey123")
+
+            dotenv_p.write_text("PASS3_GEMINI_API_KEY=AIzaTestUnquoted456\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {}, clear=True):
+                self.assertEqual(load_pass3_api_key(dotenv_path=dotenv_p), "AIzaTestUnquoted456")
+
+            # 3) Graceful no-key fallback (0 HTTP calls, warning logged)
+            strip_p = td_p / "HOME_unknown_strips.jpg"
+            strip_img = np.full((300, 948, 3), 40, dtype=np.uint8)
+            cv2.imwrite(str(strip_p), strip_img)
+            cands = [{"name": "Player Alpha", "shirt_no": 9, "position": "FW"}]
+
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "ignored-pro-key"}, clear=True), \
+                 mock.patch("vision_pipeline.pass3_identity_solver.requests.post") as mock_post, \
+                 self.assertLogs("vision_pipeline.pass3_identity_solver", level="WARNING") as log_ctx:
+                fb = score_team_strips_gemini(
+                    team_short="HOM",
+                    strip_image_path=strip_p,
+                    track_ids=[77],
+                    candidates=cands,
+                    cache_path=td_p / "no_cache.json",
+                    dotenv_path=td_p / "missing.env",
+                )
+            mock_post.assert_not_called()
+            self.assertEqual(fb["source"], "fallback_p_position_no_key")
+            self.assertEqual(fb["tracks"], {})
+            self.assertTrue(any("PASS3_GEMINI_API_KEY" in msg for msg in log_ctx.output))
+
+            # 4) Strict JSON schema validator rejects malformed responses & accepts p_number: null
+            ok_bad1, _ = _validate_vision_batch_schema({"nope": 1}, {"77"}, {"Player Alpha"})
+            ok_bad2, _ = _validate_vision_batch_schema({"tracks": {"77": {"scores": "bad"}}}, {"77"}, {"Player Alpha"})
+            ok_bad3, _ = _validate_vision_batch_schema(
+                {"tracks": {"77": {"scores": {"Player Alpha": {"p_number": "not-a-float", "p_visual": 0.5}}}}},
+                {"77"},
+                {"Player Alpha"},
+            )
+            self.assertFalse(ok_bad1)
+            self.assertFalse(ok_bad2)
+            self.assertFalse(ok_bad3)
+
+            ok_good, cleaned = _validate_vision_batch_schema(
+                {"tracks": {"77": {"observed_digits": None, "observed_traits": "short dark hair",
+                                   "scores": {"Player Alpha": {"p_number": None, "p_visual": 1.4}}}}},
+                {"77"},
+                {"Player Alpha"},
+            )
+            self.assertTrue(ok_good)
+            self.assertIsNone(cleaned["77"]["scores"]["Player Alpha"]["p_number"])
+            self.assertAlmostEqual(cleaned["77"]["scores"]["Player Alpha"]["p_visual"], 1.0)
+
+            # 5) 3-attempt exponential backoff on transient HTTP 429 -> 200 on gemini-2.5-flash
+            resp_429 = mock.Mock(status_code=429)
+            resp_200 = mock.Mock(status_code=200)
+            resp_200.json.return_value = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "tracks": {
+                                    "77": {
+                                        "observed_digits": "9",
+                                        "observed_traits": "short hair",
+                                        "scores": {"Player Alpha": {"p_number": 0.92, "p_visual": 0.85}},
+                                    }
+                                }
+                            })
+                        }]
+                    }
+                }]
+            }
+            cache_p = td_p / "pass3_vision_cache.json"
+            with mock.patch("vision_pipeline.pass3_identity_solver.requests.post", side_effect=[resp_429, resp_429, resp_200]) as mock_post, \
+                 mock.patch("vision_pipeline.pass3_identity_solver.time.sleep") as mock_sleep:
+                res = score_team_strips_gemini(
+                    team_short="HOM",
+                    strip_image_path=strip_p,
+                    track_ids=[77],
+                    candidates=cands,
+                    cache_path=cache_p,
+                    dotenv_path=dotenv_p,
+                    max_retries=3,
+                    base_backoff_sec=0.5,
+                )
+            self.assertEqual(mock_post.call_count, 3)
+            self.assertIn("gemini-2.5-flash", mock_post.call_args_list[0][0][0])
+            self.assertEqual([c[0][0] for c in mock_sleep.call_args_list], [0.5, 1.0])
+            self.assertEqual(res["source"], "gemini:gemini-2.5-flash")
+            self.assertEqual(res["tracks"]["77"]["observed_digits"], "9")
+            self.assertTrue(cache_p.is_file())
 
 
 if __name__ == "__main__":

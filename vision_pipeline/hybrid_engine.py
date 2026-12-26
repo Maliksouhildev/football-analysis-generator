@@ -125,7 +125,7 @@ class HybridTacticalEngine:
         self,
         t0_image_path: str,
         t1_image_path: str,
-        match_name: str = "Galatasaray vs Barcelona"
+        match_name: str = "Home vs Away"
     ) -> Dict[str, Any]:
         """
         Executes complete hybrid reverse-timeline analysis:
@@ -356,9 +356,9 @@ Return JSON:
   "carrier_player_id": "P2",
   "pass_prediction": {{
     "passer_player_id": "P2",
-    "passer_name_predicted": "Pedri",
+    "passer_name_predicted": "<Player Name>",
     "predicted_receiver_id": "P5",
-    "predicted_receiver_name": "Ferran Torres",
+    "predicted_receiver_name": "<Receiver Name>",
     "pass_type": "through ball",
     "tactical_intent": "line-breaking pass behind defensive line",
     "confidence_percent": 96.0

@@ -236,9 +236,9 @@ Return a JSON object with this exact structure:
   ],
   "pass_prediction": {{
     "passer_player_id": "P1",
-    "passer_name_predicted": "Pedri",
+    "passer_name_predicted": "<Player Name>",
     "predicted_receiver_id": "P2",
-    "predicted_receiver_name": "Ferran Torres",
+    "predicted_receiver_name": "<Receiver Name>",
     "pass_origin_norm": [x, y],
     "pass_destination_norm": [x, y],
     "pass_type": "through ball / ground pass / lofted switch / cutback",
@@ -270,7 +270,7 @@ Return a JSON object with this exact structure:
         self,
         t0_image_path: str,
         t1_image_path: str,
-        match_name: str = "Galatasaray vs Barcelona",
+        match_name: str = "Home vs Away",
         model_override: Optional[str] = None,
         temp_override: Optional[float] = None
     ) -> Dict[str, Any]:

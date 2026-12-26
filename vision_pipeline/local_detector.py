@@ -456,32 +456,32 @@ class LocalPlayerDetector:
                 # 1. Yellow (Referee) - neon yellow, lime, or bright yellow
                 if (avg_s > 60 and avg_v > 130 and 26 <= avg_h <= 65 and avg_r > 140 and avg_g > 140 and avg_b < 120):
                     return "Yellow (Referee)"
-                # 2. Orange / Neon Orange (Real Madrid GK Lunin)
+                # 2. Orange / Neon Orange (Goalkeeper kit)
                 elif avg_s > 60 and avg_v > 130 and 5 <= avg_h <= 25:
-                    return "Orange (Goalkeeper / Lunin)"
-                # 3. Neon Green / Fluorescent (FC Barcelona GK Peña)
+                    return "Orange (Goalkeeper)"
+                # 3. Neon Green / Fluorescent (Goalkeeper kit)
                 elif avg_s > 60 and avg_v > 120 and 32 <= avg_h <= 75 and avg_g > avg_r + 15:
-                    return "Neon Green (Goalkeeper / Peña)"
-                # 4. White (Real Madrid / Köln / Home)
+                    return "Neon Green (Goalkeeper)"
+                # 4. White / Light kit
                 elif avg_v > 165 and avg_s <= 55:
-                    return "White (Home / Real Madrid)"
-                # 5. Sky Blue / Dark Blue (Away / Hertha / Man City / Barcelona)
+                    return "White (Light Kit)"
+                # 5. Sky Blue / Dark Blue kit
                 elif avg_b > avg_r and avg_b > avg_g - 5 and (avg_h >= 75 or avg_b >= 105):
                     if avg_v > 180:
-                        return "Sky Blue (Manchester City)"
-                    return "Dark Blue (Away / FC Barcelona)"
-                # 6. Blaugrana / Burgundy (Barcelona / Galatasaray)
+                        return "Sky Blue Kit"
+                    return "Dark Blue Kit"
+                # 6. Maroon / Burgundy / Navy-Red kit
                 elif (avg_r > avg_b + 20 and avg_b > avg_g - 10) or (avg_r > avg_g + 25 and avg_b > avg_g + 10):
-                    return "Blaugrana (Away / FC Barcelona)"
-                # 7. Red / Burgundy (Home / Galatasaray)
+                    return "Maroon/Blue Kit"
+                # 7. Red / Burgundy kit
                 elif avg_r > avg_b + 30 and avg_r > avg_g + 20:
-                    return "Red (Home / Galatasaray)"
-                # 8. Yellow / Red (Galatasaray)
+                    return "Red Kit"
+                # 8. Yellow / Red striped kit
                 elif avg_r > 140 and avg_g > 100 and avg_b < 60:
-                    return "Yellow/Red (Galatasaray)"
-                # 9. Dark / Black
+                    return "Yellow/Red Kit"
+                # 9. Dark / Black kit
                 elif avg_v < 75:
-                    return "Dark / Black"
+                    return "Dark / Black Kit"
         except Exception:
             pass
 
@@ -498,11 +498,11 @@ class LocalPlayerDetector:
         if avg_r > 150 and avg_g > 150 and avg_b < 115:
             return "Yellow (Referee)"
         elif avg_r > 190 and avg_g > 190 and avg_b > 190:
-            return "White (Home / Köln)"
+            return "White (Light Kit)"
         elif avg_b > avg_r and avg_b > avg_g:
-            return "Dark Blue (Hertha BSC / Away)"
+            return "Dark Blue Kit"
         elif avg_r > avg_b + 25:
-            return "Red (Home / Galatasaray)"
+            return "Red Kit"
         else:
             return "Multicolor / Striped"
 
