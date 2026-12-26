@@ -36,7 +36,14 @@ from scipy.optimize import linear_sum_assignment
 from ultralytics import YOLO
 
 from vision_pipeline.ball_carrier_detector import StatefulBallTracker, TiledBallCarrierDetector
-from vision_pipeline.ball_physics_engine import solve_ball_trajectory
+from vision_pipeline.ball_detector_wasb import WASBBallDetector, load_external_ball_json
+from vision_pipeline.ball_physics_engine import compute_pitch_top_profile, solve_ball_trajectory
+from vision_pipeline.player_tracker_boxmot import BoxMOTPlayerTracker, apply_gsi_interpolation
+from vision_pipeline.team_kit_classifier import (
+    assign_gk_team_roles,
+    extract_isolated_torso_obs,
+    split_cross_team_flips_and_assign_roles,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("vision_pipeline.full_clip_tracker_sync")
@@ -44,6 +51,22 @@ logger = logging.getLogger("vision_pipeline.full_clip_tracker_sync")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BOTSORT_CFG = REPO_ROOT / "configs" / "botsort_football.yaml"
 DEFAULT_PLAYER_OV_MODEL = REPO_ROOT / "models" / "yolov8n_openvino_model"
+
+
+def validate_raw_video_input(video_path: str, allow_rendered: bool = False) -> None:
+    """Raw-Frame Integrity Guard: prevents Pass 1 / Pass 2A from accidentally running on rendered overlays."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+    if allow_rendered:
+        return
+    name_l = vp.name.lower()
+    parts_l = [p.lower() for p in vp.parts]
+    if name_l.startswith("tracked_") or ("output" in parts_l and "tracked" in name_l):
+        raise ValueError(
+            f"Raw-Frame Integrity Guard rejected rendered/annotated video input '{video_path}'. "
+            "Pass the clean raw broadcast clip to --video (or pass --allow-rendered to override)."
+        )
 
 
 def resolve_default_player_model() -> str:
@@ -276,14 +299,19 @@ def stitch_tracklets(
     max_sprint_px_per_sec: float = 240.0,
     track_hists: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
     min_torso_cosine: float = 0.75,
+    track_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    min_osnet_cosine: float = 0.55,
+    out_merged_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
 ) -> Tuple[Dict[int, List[Tuple[int, List[float], str]]], Dict[int, str], Dict[int, set]]:
     """
-    Tightened global velocity-extrapolated + appearance-gated Hungarian tracklet stitching:
+    Tightened global velocity-extrapolated + appearance/ReID-gated Hungarian tracklet stitching:
+    - Hard cross-team veto: groups strictly by immutable kit bucket (`LIGHT`/`DARK`/`GK`/`REF`).
     - Restricts gap to <= 1.0s (default max_gap_frames = int(round(fps))) and pan-compensated
       extrapolated distance to <= min(80.0, 35.0 + 45.0 * gap_sec).
-    - Requires torso HSV histogram cosine similarity >= min_torso_cosine when histograms exist.
-    - Returns (stitched_history, stitched_kit, stitch_boundaries) where stitch_boundaries[tid]
-      holds the seam frames of every merge so identity propagation halts at stitch seams.
+    - Requires torso HSV histogram cosine >= min_torso_cosine AND (when available) OSNet ReID
+      cosine >= min_osnet_cosine.
+    - Returns (stitched_history, stitched_kit, stitch_boundaries); if `out_merged_embs` dict is
+      provided, populates `{root_tid: {f: emb}}` in-place for downstream Guard 4 crossing checks.
     """
     if max_gap_frames is None:
         max_gap_frames = max(1, int(round(1.0 * fps)))
@@ -320,6 +348,15 @@ def stitch_tracklets(
             hist_start = _avg_hist(s_hists)
             hist_end = _avg_hist(e_hists)
 
+        emb_start = None
+        emb_end = None
+        if track_embs is not None and tid in track_embs:
+            te = track_embs[tid]
+            s_embs = [te[pt[0]] for pt in start_slice if pt[0] in te]
+            e_embs = [te[pt[0]] for pt in end_slice if pt[0] in te]
+            emb_start = _avg_hist(s_embs)
+            emb_end = _avg_hist(e_embs)
+
         by_kit[maj_kb].append({
             "tid": tid,
             "kit": maj_kb,
@@ -333,6 +370,8 @@ def stitch_tracklets(
             "h_end": h_end,
             "hist_start": hist_start,
             "hist_end": hist_end,
+            "emb_start": emb_start,
+            "emb_end": emb_end,
         })
 
     parent: Dict[int, int] = {tid: tid for tid in track_history.keys()}
@@ -362,14 +401,14 @@ def stitch_tracklets(
                 if not (1 <= gap_frames <= max_gap_frames):
                     continue
                 gap_sec = gap_frames / fps
-                if gap_sec > 1.0 + 1e-6:
+                if gap_sec > (max_gap_frames / fps) + 1e-6:
                     continue
 
                 pred_x = a["p_end"][0] + a["v_end"][0] * gap_sec
                 pred_y = a["p_end"][1] + a["v_end"][1] * gap_sec
                 extrapolated_dist = math.hypot(pred_x - b["p_start"][0], pred_y - b["p_start"][1])
 
-                max_dist = min(80.0, 35.0 + 45.0 * gap_sec)
+                max_dist = min(105.0, 35.0 + 48.0 * gap_sec) if (track_embs is not None) else min(80.0, 35.0 + 45.0 * gap_sec)
                 if extrapolated_dist > max_dist:
                     continue
 
@@ -382,7 +421,13 @@ def stitch_tracklets(
                     cos_sim = float(np.dot(a["hist_end"], b["hist_start"]))
                     if cos_sim < min_torso_cosine:
                         continue
-                    app_pen = (1.0 - cos_sim) * 40.0
+                    app_pen += (1.0 - cos_sim) * 40.0
+
+                if a["emb_end"] is not None and b["emb_start"] is not None:
+                    emb_cos = float(np.dot(a["emb_end"], b["emb_start"]))
+                    if emb_cos < min_osnet_cosine:
+                        continue
+                    app_pen += (1.0 - emb_cos) * 35.0
 
                 cost_matrix[i, j] = extrapolated_dist + h_diff * 2.0 + app_pen
 
@@ -398,7 +443,10 @@ def stitch_tracklets(
     stitched: Dict[int, List[Tuple[int, List[float], str]]] = defaultdict(list)
     for tid, hist in track_history.items():
         if hist:
-            stitched[find(tid)].extend(hist)
+            root_tid = find(tid)
+            stitched[root_tid].extend(hist)
+            if out_merged_embs is not None and track_embs is not None and tid in track_embs:
+                out_merged_embs.setdefault(root_tid, {}).update(track_embs[tid])
 
     stitch_boundaries: Dict[int, set] = defaultdict(set)
     for src_tid, f_end_a, f_start_b in seam_edges:
@@ -411,8 +459,11 @@ def stitch_tracklets(
         by_f: Dict[int, Tuple[int, List[float], str]] = {}
         for item in hist:
             by_f[item[0]] = item
-        stitched[root_tid] = [by_f[f] for f in sorted(by_f.keys())]
-        stitched_kit[root_tid] = Counter(item[2] for item in stitched[root_tid]).most_common(1)[0][0]
+        ordered = [by_f[f] for f in sorted(by_f.keys())]
+        imm_kb = Counter(item[2] for item in ordered).most_common(1)[0][0]
+        # Stamp ONE immutable kit across every frame of the stitched track -> 0 team flashing
+        stitched[root_tid] = [(f, bbox, imm_kb) for f, bbox, _ in ordered]
+        stitched_kit[root_tid] = imm_kb
 
     return stitched, stitched_kit, stitch_boundaries
 
@@ -471,13 +522,21 @@ def compute_bounded_span(
     fps: float = 30.0,
     max_gap_sec: float = 0.5,
     max_same_team_iou: float = 0.25,
+    track_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    crossing_iou_thresh: float = 0.35,
+    min_crossing_osnet_cos: float = 0.65,
+    halt_at_stitch_seams: bool = True,
 ) -> List[int]:
     """
-    Computes bounded safe propagation span [prop_start, prop_end] walking backward and forward
-    from anchor_frame, halting at:
-      1. Any stitch seam boundary in stitch_boundaries[tid]
-      2. Any occlusion gap > max_gap_sec (0.5s)
-      3. Any same-kit crossing overlap with IoU > max_same_team_iou (0.25)
+    Computes safe propagation span [prop_start, prop_end] walking backward and forward from anchor_frame:
+      - Legacy mode (`track_embs is None`): halts at stitch seams, gaps > `max_gap_sec`, or any
+        same-kit overlap with `IoU > max_same_team_iou`.
+      - ReID Guard 4 mode (`track_embs` provided for `tid`): propagates unbroken backward/forward
+        across camera visibility, halting ONLY on:
+          1. Unbridged occlusion gap > `max_gap_sec` (default 1.5s in v9),
+          2. Optional stitch seam (if `halt_at_stitch_seams=True`), OR
+          3. Guard 4: same-kit peer overlap with `IoU > crossing_iou_thresh` (0.35) AND OSNet
+             embedding cosine similarity across that crossing dropping below `min_crossing_osnet_cos` (0.65).
     """
     hist = stitched_history.get(tid, [])
     if not hist:
@@ -488,20 +547,61 @@ def compute_bounded_span(
     kb = stitched_kit.get(tid, "DARK")
     seams = stitch_boundaries.get(tid, set())
     max_gap_f = max_gap_sec * fps
+    emb_map = (track_embs.get(tid, {}) if track_embs is not None else {})
+    use_reid_guard = bool(track_embs is not None and len(emb_map) > 0)
 
     # Locate anchor index (or closest frame in track history)
     anchor_idx = min(range(len(frames)), key=lambda i: abs(frames[i] - anchor_frame))
 
-    def has_same_team_crossing(f_idx: int) -> bool:
+    def max_same_team_peer_iou(f_idx: int) -> float:
         self_box = bboxes[f_idx]
+        best_iou = 0.0
         for peer in frame_bodies.get(f_idx, []):
             if peer["tid"] == tid:
                 continue
             if peer.get("kit_bucket") != kb:
                 continue
-            if _bbox_iou(self_box, peer["bbox"]) > max_same_team_iou:
-                return True
-        return False
+            iou = _bbox_iou(self_box, peer["bbox"])
+            if iou > best_iou:
+                best_iou = iou
+        return best_iou
+
+    peer_iou_arr = [max_same_team_peer_iou(f) for f in frames]
+
+    def _crossing_breaks_osnet(cross_idx: int, direction: int) -> bool:
+        """
+        Guard 4: compares mean OSNet embedding on the anchor-side of the crossing against the
+        far-side (walking in `direction` = -1 backward or +1 forward). Returns True (HALT) if
+        cosine similarity drops below `min_crossing_osnet_cos` (0.65).
+        """
+        # Anchor-side embeddings: up to 3 clean frames strictly on the anchor side of cross_idx
+        pre_embs: List[np.ndarray] = []
+        k = cross_idx - direction
+        while 0 <= k < len(frames) and len(pre_embs) < 3 and abs(frames[k] - frames[cross_idx]) <= int(round(1.0 * fps)):
+            if peer_iou_arr[k] <= crossing_iou_thresh and frames[k] in emb_map:
+                pre_embs.append(emb_map[frames[k]])
+            k -= direction
+        if not pre_embs and frames[anchor_idx] in emb_map:
+            pre_embs.append(emb_map[frames[anchor_idx]])
+
+        # Skip through contiguous crossing frames to find far-side post-crossing embeddings
+        j = cross_idx
+        while 0 <= j < len(frames) and peer_iou_arr[j] > crossing_iou_thresh:
+            j += direction
+        post_embs: List[np.ndarray] = []
+        while 0 <= j < len(frames) and len(post_embs) < 3 and abs(frames[j] - frames[cross_idx]) <= int(round(1.0 * fps)):
+            if peer_iou_arr[j] <= crossing_iou_thresh and frames[j] in emb_map:
+                post_embs.append(emb_map[frames[j]])
+            j += direction
+        if not post_embs and frames[cross_idx] in emb_map:
+            post_embs.append(emb_map[frames[cross_idx]])
+
+        pre_avg = _avg_hist(pre_embs)
+        post_avg = _avg_hist(post_embs)
+        if pre_avg is None or post_avg is None:
+            return False
+        cos_sim = float(np.dot(pre_avg, post_avg))
+        return cos_sim < float(min_crossing_osnet_cos)
 
     # Walk backward from anchor_idx
     start_idx = anchor_idx
@@ -510,10 +610,14 @@ def compute_bounded_span(
         f_curr = frames[i]
         if (f_prev - f_curr) > max_gap_f:
             break
-        if f_prev in seams or f_curr in seams:
+        if halt_at_stitch_seams and (f_prev in seams or f_curr in seams):
             break
-        if has_same_team_crossing(f_curr):
-            break
+        if use_reid_guard:
+            if peer_iou_arr[i] > crossing_iou_thresh and _crossing_breaks_osnet(i, direction=-1):
+                break
+        else:
+            if peer_iou_arr[i] > max_same_team_iou:
+                break
         start_idx = i
 
     # Walk forward from anchor_idx
@@ -523,10 +627,14 @@ def compute_bounded_span(
         f_curr = frames[i]
         if (f_curr - f_prev) > max_gap_f:
             break
-        if f_prev in seams or f_curr in seams:
+        if halt_at_stitch_seams and (f_prev in seams or f_curr in seams):
             break
-        if has_same_team_crossing(f_curr):
-            break
+        if use_reid_guard:
+            if peer_iou_arr[i] > crossing_iou_thresh and _crossing_breaks_osnet(i, direction=+1):
+                break
+        else:
+            if peer_iou_arr[i] > max_same_team_iou:
+                break
         end_idx = i
 
     return [frames[start_idx], frames[end_idx]]
@@ -812,18 +920,22 @@ def split_conflicting_tracks(
     shirt_lookup: Dict[str, Any],
     stitch_boundaries: Optional[Dict[int, set]] = None,
     fps: float = 30.0,
+    track_embs: Optional[Dict[int, Dict[int, np.ndarray]]] = None,
+    prop_max_gap_sec: float = 0.5,
+    halt_at_stitch_seams: bool = True,
+    crossing_iou_thresh: float = 0.35,
+    min_crossing_osnet_cos: float = 0.65,
 ) -> Tuple[Dict[int, Dict[str, Any]], int, int]:
     """
-    Hard Conflict Quarantine + Anti-Poisoning Splitting + Bounded Propagation:
+    Hard Conflict Quarantine + Anti-Poisoning Splitting + Hard Cross-Team Veto + Bounded/ReID Propagation:
     - Never allows a single track ID to hold two different player identities.
+    - Hard Cross-Team Veto: rejects any anchor whose WhoScored team_short contradicts the track's
+      immutable isolated-frame `tid_team_short` (allowing `GK_<team>` only for GK events).
     - If a track receives anchors for 2+ different players:
         * Searches inside (t1, t2) for a real uncertainty frame: stitch seam, occlusion gap > 0.3s,
           or same-kit peer crossing (dist < 80px or IoU > 0.15).
-        * If ALL pairs have a real uncertainty/crossing split frame, splits the track cleanly into
-          distinct track IDs.
-        * Otherwise QUARANTINES the track and strips CERTAIN status from every anchor on it.
-    - Computes bounded propagation span [prop_start, prop_end] halting at stitch seams,
-      occlusion gaps > 0.5s, and same-kit crossings (IoU > 0.25).
+        * Splits cleanly if all pairs have a real uncertainty frame; otherwise quarantines the track.
+    - Computes safe propagation span [prop_start, prop_end] via `compute_bounded_span` (including Guard 4).
     Returns (certain_tid_info, conflict_splits, quarantined_tracks).
     """
     if stitch_boundaries is None:
@@ -833,13 +945,28 @@ def split_conflicting_tracks(
     quarantined_tracks = 0
     next_tid = (max(stitched_history.keys()) + 1000) if stitched_history else 10000
 
+    def _team_matches_role(track_role: str, ev_team: str, is_gk: bool) -> bool:
+        if track_role == ev_team:
+            return not is_gk or not track_role.startswith("GK_")
+        if is_gk and (track_role == f"GK_{ev_team}" or track_role == "GK"):
+            return True
+        return False
+
     for orig_tid, anchor_list in list(anchors_by_tid.items()):
         if not anchor_list or orig_tid not in stitched_history:
             continue
 
-        anchor_list.sort(key=lambda a: a["frame"])
+        track_role = str(tid_team_short.get(orig_tid, "REF"))
+        valid_anchors = [
+            a for a in anchor_list
+            if _team_matches_role(track_role, str(a["touch"]["team_short"]), bool(a["touch"].get("is_gk")))
+        ]
+        if not valid_anchors:
+            continue
+
+        valid_anchors.sort(key=lambda a: a["frame"])
         grouped: List[Dict[str, Any]] = []
-        for a in anchor_list:
+        for a in valid_anchors:
             if not grouped or grouped[-1]["touch"]["player"] != a["touch"]["player"]:
                 grouped.append(a)
             elif a["dist"] < grouped[-1]["dist"]:
@@ -850,13 +977,26 @@ def split_conflicting_tracks(
             w = a["touch"]
             hist = stitched_history[orig_tid]
             prop_span = compute_bounded_span(
-                orig_tid, a["frame"], stitched_history, stitch_boundaries, frame_bodies, stitched_kit, fps=fps
+                orig_tid,
+                a["frame"],
+                stitched_history,
+                stitch_boundaries,
+                frame_bodies,
+                stitched_kit,
+                fps=fps,
+                max_gap_sec=prop_max_gap_sec,
+                track_embs=track_embs,
+                crossing_iou_thresh=crossing_iou_thresh,
+                min_crossing_osnet_cos=min_crossing_osnet_cos,
+                halt_at_stitch_seams=halt_at_stitch_seams,
             )
             certain_tid_info[orig_tid] = {
                 "tid": orig_tid,
                 "name": w["player"],
                 "shirtNo": shirt_lookup.get(w["player"]),
                 "team_short": w["team_short"],
+                "track_role": track_role,
+                "is_gk": bool(w.get("is_gk")),
                 "dist": a["dist"],
                 "consec": int(a.get("consec", 1)),
                 "impulse": float(a.get("impulse", 0.0)),
@@ -952,6 +1092,8 @@ def split_conflicting_tracks(
             stitch_boundaries[seg_tid] = {f for f in seams if f in seg_frames}
 
             if seg_tid != orig_tid:
+                if track_embs is not None and orig_tid in track_embs:
+                    track_embs[seg_tid] = {f: e for f, e in track_embs[orig_tid].items() if f in seg_frames}
                 for f_idx in seg_frames:
                     for b in frame_bodies.get(f_idx, []):
                         if b["tid"] == orig_tid:
@@ -959,13 +1101,26 @@ def split_conflicting_tracks(
 
             w = anchor["touch"]
             prop_span = compute_bounded_span(
-                seg_tid, anchor["frame"], stitched_history, stitch_boundaries, frame_bodies, stitched_kit, fps=fps
+                seg_tid,
+                anchor["frame"],
+                stitched_history,
+                stitch_boundaries,
+                frame_bodies,
+                stitched_kit,
+                fps=fps,
+                max_gap_sec=prop_max_gap_sec,
+                track_embs=track_embs,
+                crossing_iou_thresh=crossing_iou_thresh,
+                min_crossing_osnet_cos=min_crossing_osnet_cos,
+                halt_at_stitch_seams=halt_at_stitch_seams,
             )
             certain_tid_info[seg_tid] = {
                 "tid": seg_tid,
                 "name": w["player"],
                 "shirtNo": shirt_lookup.get(w["player"]),
                 "team_short": w["team_short"],
+                "track_role": team_short,
+                "is_gk": bool(w.get("is_gk")),
                 "dist": anchor["dist"],
                 "consec": int(anchor.get("consec", 1)),
                 "impulse": float(anchor.get("impulse", 0.0)),
@@ -1132,6 +1287,47 @@ Using visible jersey numbers, hair/skin/build cues, and pitch position relative 
     return {}
 
 
+def _merge_hybrid_ball_candidates(
+    wasb_cands: Dict[int, List[Dict[str, Any]]],
+    yolo_cands: Dict[int, List[Dict[str, Any]]],
+    frame_order: List[int],
+    match_dist_px: float = 16.0,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Fuses 3-frame temporal WASB-SBDT peaks with native-res YOLO peaks per frame."""
+    merged: Dict[int, List[Dict[str, Any]]] = {}
+    for f in frame_order:
+        w_list = [dict(c) for c in wasb_cands.get(f, [])]
+        y_list = [dict(c) for c in yolo_cands.get(f, [])]
+        out_f: List[Dict[str, Any]] = []
+        used_y: Set[int] = set()
+        for wc in w_list:
+            best_j = -1
+            best_d = match_dist_px
+            for j, yc in enumerate(y_list):
+                if j in used_y:
+                    continue
+                d = math.hypot(wc["cx"] - yc["cx"], wc["cy"] - yc["cy"])
+                if d <= best_d:
+                    best_d = d
+                    best_j = j
+            if best_j >= 0:
+                used_y.add(best_j)
+                yc = y_list[best_j]
+                out_f.append({
+                    **yc,
+                    "conf": min(0.99, max(float(wc["conf"]), float(yc["conf"])) + 0.18),
+                    "source": "wasb+yolo",
+                })
+            else:
+                out_f.append(wc)
+        for j, yc in enumerate(y_list):
+            if j not in used_y:
+                out_f.append(yc)
+        out_f.sort(key=lambda c: float(c["conf"]), reverse=True)
+        merged[f] = out_f
+    return merged
+
+
 def run_full_pipeline(
     video_path: str,
     ws_json_path: Path,
@@ -1142,11 +1338,18 @@ def run_full_pipeline(
     tracker_cfg: Optional[Path] = None,
     reuse_cache: Optional[Path] = None,
     skip_video: bool = False,
+    player_tracker: str = "boxmot",
+    ball_backend: str = "wasb",
+    ball_json: Optional[Path] = None,
+    allow_rendered: bool = False,
+    reuse_ball_cache: Optional[Path] = None,
+    fuse_ball_cache: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t_start = time.time()
+    validate_raw_video_input(video_path, allow_rendered=allow_rendered)
     out_dir.mkdir(parents=True, exist_ok=True)
     botsort_cfg_path = Path(tracker_cfg) if tracker_cfg else DEFAULT_BOTSORT_CFG
-    if not botsort_cfg_path.is_file():
+    if player_tracker == "botsort" and not botsort_cfg_path.is_file():
         raise FileNotFoundError(f"Custom BoT-SORT config not found: {botsort_cfg_path}")
 
     cap = cv2.VideoCapture(video_path)
@@ -1170,6 +1373,10 @@ def run_full_pipeline(
     )
 
     cache_data: Optional[Dict[str, Any]] = None
+    raw_track_embs: Dict[int, Dict[int, np.ndarray]] = defaultdict(dict)
+    isolated_obs_by_tid: Dict[int, Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    player_tracker_used = player_tracker
+
     if reuse_cache is not None and Path(reuse_cache).is_file():
         logger.info("Loading Pass 1 + Pass 2A raw-candidate cache from %s ...", reuse_cache)
         with open(reuse_cache, "rb") as fh:
@@ -1180,18 +1387,34 @@ def run_full_pipeline(
         h_img = int(cache_data.get("h_img", h_img))
         cut_frame = int(cache_data["cut_frame"])
         raw_track_history = cache_data["raw_track_history"]
-        raw_track_hists = cache_data["raw_track_hists"]
+        raw_track_hists = cache_data.get("raw_track_hists", {})
+        raw_track_embs = cache_data.get("raw_track_embs", {})
+        isolated_obs_by_tid = cache_data.get("isolated_obs_by_tid", {})
         cum_pan = cache_data["cum_pan"]
+        player_tracker_used = str(cache_data.get("player_tracker", player_tracker))
     else:
         # =========================================================================
-        # PASS 1: Stride=2 BoT-SORT (botsort_football.yaml, conf=0.15) + Pan + Hungarian Stitching
+        # PASS 1: BoxMOT DeepOCSORT + OpenVINO OSNet (iou=0.72) OR legacy BoT-SORT
+        # Strictly sequential frame reading (ZERO cap.set backward seeks!)
         # =========================================================================
         player_model_path = resolve_default_player_model()
-        logger.info(
-            f"Pass 1: Running BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, stride={stride}, conf=0.15) "
-            "+ camera-pan estimation..."
-        )
         body_model = YOLO(player_model_path, task="detect")
+        boxmot_inst: Optional[BoxMOTPlayerTracker] = None
+        if player_tracker in ("boxmot", "boxmot_botsort", "boxmot_deepocsort"):
+            bm_method = "deepocsort" if player_tracker == "boxmot_deepocsort" else "botsort"
+            boxmot_inst = BoxMOTPlayerTracker(stride=stride, method=bm_method, det_thresh=0.15, fps=fps)
+            player_tracker_used = f"boxmot_{bm_method}_{boxmot_inst.encoder.backend_name}"
+            logger.info(
+                f"Pass 1: Running BoxMOT {bm_method.upper()} + OSNet ({Path(player_model_path).name}, "
+                f"iou=0.72, stride={stride}, max_age={boxmot_inst.max_age}) + pitch-mask + isolated-frame kit sampling..."
+            )
+        else:
+            player_tracker_used = "botsort_legacy"
+            logger.info(
+                f"Pass 1: Running legacy BoT-SORT ({Path(player_model_path).name}, {botsort_cfg_path.name}, "
+                f"stride={stride}, conf=0.15, iou=0.72)..."
+            )
+
         raw_track_history = defaultdict(list)
         raw_track_hists = defaultdict(dict)
         cum_pan = {}
@@ -1199,15 +1422,23 @@ def run_full_pipeline(
         pan_x, pan_y = 0.0, 0.0
         cut_frame = total_frames
         frame_area = w_img * h_img
+        cached_p1_top_profile: Optional[np.ndarray] = None
+        p1_prof_cnt = 0
 
-        for f_idx in range(0, total_frames, stride):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        for f_idx in range(total_frames):
             ok, frame = cap.read()
             if not ok:
                 break
+            if f_idx % stride != 0:
+                continue
+
             work = frame.copy()
             work[:45, :] = 0
             work[880:, :] = 0
+
+            if cached_p1_top_profile is None or (p1_prof_cnt % 8 == 0):
+                cached_p1_top_profile = compute_pitch_top_profile(frame, mask_top=45, mask_bottom=880)
+            p1_prof_cnt += 1
 
             small_gray = cv2.resize(cv2.cvtColor(work[160:860, :], cv2.COLOR_BGR2GRAY), (w_img // 4, 700 // 4))
             if prev_small_gray is not None:
@@ -1220,34 +1451,88 @@ def run_full_pipeline(
             hsv_full = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
             turf_mask = cv2.inRange(hsv_full, (30, 25, 20), (90, 255, 255))
 
-            res = body_model.track(
-                work,
-                persist=True,
-                tracker=str(botsort_cfg_path),
-                classes=[0],
-                conf=0.15,
-                imgsz=960,
-                verbose=False,
-            )[0]
-
             max_area_ratio = 0.0
-            if res.boxes is not None and len(res.boxes) > 0:
-                boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-                confs = res.boxes.conf.cpu().numpy()
-                tids = res.boxes.id.cpu().numpy().astype(int) if res.boxes.id is not None else [-1] * len(boxes_xyxy)
-                for box, conf, tid in zip(boxes_xyxy, confs, tids):
-                    if tid == -1:
-                        continue
-                    x1, y1, x2, y2 = map(float, box)
-                    if y2 < 65 or y1 > 870:
-                        continue
-                    area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
-                    max_area_ratio = max(max_area_ratio, area_ratio)
-                    kb = classify_kit_dynamic(frame, turf_mask, x1, y1, x2, y2)
-                    raw_track_history[int(tid)].append((f_idx, [x1, y1, x2, y2], kb))
-                    thist = extract_torso_hsv_hist(frame, x1, y1, x2, y2)
-                    if thist is not None:
-                        raw_track_hists[int(tid)][f_idx] = thist
+            tracked_bodies: List[Dict[str, Any]] = []
+            emb_by_tid: Dict[int, np.ndarray] = {}
+
+            def _is_on_pitch_person(x1_p: float, y1_p: float, x2_p: float, y2_p: float) -> bool:
+                if y2_p < 165.0 or y1_p > 870.0:
+                    return False
+                if cached_p1_top_profile is not None:
+                    cx_p = 0.5 * (x1_p + x2_p)
+                    idx_p = int(round(max(0.0, min(1.0, cx_p / max(1.0, float(w_img)))) * (len(cached_p1_top_profile) - 1)))
+                    top_y_p = float(cached_p1_top_profile[idx_p])
+                    if y2_p < top_y_p - 12.0:
+                        return False
+                return True
+
+            if boxmot_inst is not None:
+                res = body_model.predict(
+                    work,
+                    classes=[0],
+                    conf=0.15,
+                    iou=0.72,
+                    imgsz=960,
+                    verbose=False,
+                )[0]
+                dets_list = []
+                if res.boxes is not None and len(res.boxes) > 0:
+                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                    confs = res.boxes.conf.cpu().numpy()
+                    for box, conf in zip(boxes_xyxy, confs):
+                        x1, y1, x2, y2 = map(float, box)
+                        if y2 < 65 or y1 > 870:
+                            continue
+                        area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                        max_area_ratio = max(max_area_ratio, area_ratio)
+                        if not _is_on_pitch_person(x1, y1, x2, y2):
+                            continue
+                        dets_list.append([x1, y1, x2, y2, float(conf), 0.0])
+                dets_arr = np.asarray(dets_list, dtype=np.float32) if dets_list else np.empty((0, 6), dtype=np.float32)
+                tracked_bodies, emb_by_tid = boxmot_inst.update(dets_arr, frame)
+            else:
+                res = body_model.track(
+                    work,
+                    persist=True,
+                    tracker=str(botsort_cfg_path),
+                    classes=[0],
+                    conf=0.15,
+                    iou=0.72,
+                    imgsz=960,
+                    verbose=False,
+                )[0]
+                if res.boxes is not None and len(res.boxes) > 0:
+                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                    confs = res.boxes.conf.cpu().numpy()
+                    tids = res.boxes.id.cpu().numpy().astype(int) if res.boxes.id is not None else [-1] * len(boxes_xyxy)
+                    for box, conf, tid in zip(boxes_xyxy, confs, tids):
+                        if tid == -1:
+                            continue
+                        x1, y1, x2, y2 = map(float, box)
+                        if y2 < 65 or y1 > 870:
+                            continue
+                        area_ratio = ((x2 - x1) * (y2 - y1)) / frame_area
+                        max_area_ratio = max(max_area_ratio, area_ratio)
+                        tracked_bodies.append({"tid": int(tid), "bbox": [x1, y1, x2, y2], "conf": float(conf)})
+
+            # Isolated-frame center-torso kit & Lab/HSV histogram extraction (max_peer_iou < 0.10)
+            iso_obs = extract_isolated_torso_obs(frame, turf_mask, tracked_bodies, iou_thresh=0.10)
+            for tb in tracked_bodies:
+                tid = int(tb["tid"])
+                bbox = tb["bbox"]
+                obs = iso_obs.get(tid, {})
+                kb = str(obs.get("kit", "DARK"))
+                raw_track_history[tid].append((f_idx, bbox, kb))
+                isolated_obs_by_tid[tid][f_idx] = {
+                    "kit": kb,
+                    "is_isolated": bool(obs.get("is_isolated", False)),
+                    "max_peer_iou": float(obs.get("max_peer_iou", 0.0)),
+                    "lab": obs.get("lab"),
+                }
+                if obs.get("hist") is not None:
+                    raw_track_hists[tid][f_idx] = obs["hist"]
+                if tid in emb_by_tid:
+                    raw_track_embs[tid][f_idx] = emb_by_tid[tid]
 
             if max_area_ratio > 0.08:
                 cut_frame = f_idx
@@ -1256,22 +1541,72 @@ def run_full_pipeline(
 
         cap.release()
 
-    stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
+    # Post-Pass-1 Step A: GSI (Gaussian-Smoothed Interpolation) in video_frame units -> 0 flicker gaps!
+    gsi_history, gsi_stats = apply_gsi_interpolation(
         raw_track_history,
+        stride=stride,
+        max_gap_frames=12,
+        tau=6.0,
+        min_track_hits=4,
+    )
+
+    # Post-Pass-1 Step B: Isolated-Frame Cross-Team Flip Splitter + Immutable Per-Track Kit Stamping
+    if isolated_obs_by_tid:
+        clean_history, clean_hists, clean_embs, _, cross_team_flip_splits = split_cross_team_flips_and_assign_roles(
+            track_history=gsi_history,
+            isolated_obs_by_tid=isolated_obs_by_tid,
+            track_hists=raw_track_hists,
+            track_embs=raw_track_embs,
+            confirm_window=3,
+        )
+    else:
+        clean_history = gsi_history
+        clean_hists = raw_track_hists
+        clean_embs = raw_track_embs
+        cross_team_flip_splits = 0
+
+    # Post-Pass-1 Step C: Velocity + Torso + OSNet ReID Gated Hungarian Stitching (Hard Cross-Team Veto)
+    stitched_embs: Dict[int, Dict[int, np.ndarray]] = {}
+    stitch_max_gap_f = max(1, int(round((1.5 if clean_embs else 1.0) * fps)))
+    stitched_history, stitched_kit, stitch_boundaries = stitch_tracklets(
+        clean_history,
         cum_pan,
         fps=fps,
-        max_gap_frames=max(1, int(round(1.0 * fps))),
+        max_gap_frames=stitch_max_gap_f,
         max_sprint_px_per_sec=240.0,
-        track_hists=raw_track_hists,
+        track_hists=clean_hists,
         min_torso_cosine=0.75,
+        track_embs=clean_embs if clean_embs else None,
+        min_osnet_cosine=0.60,
+        out_merged_embs=stitched_embs,
+    )
+    # Re-run GSI once more on stitched tracks so <=12f stitch seams also have zero flicker gaps
+    stitched_history, post_stitch_gsi = apply_gsi_interpolation(
+        stitched_history,
+        stride=stride,
+        max_gap_frames=12,
+        tau=6.0,
+        min_track_hits=4,
+    )
+    # Re-stamp single immutable kit on any newly interpolated stitched boxes
+    for stid in list(stitched_history.keys()):
+        imm_kb = stitched_kit.get(stid, "DARK")
+        stitched_history[stid] = [(f, bbox, imm_kb) for f, bbox, _ in stitched_history[stid]]
+    stitched_kit = {stid: stitched_kit[stid] for stid in stitched_history.keys()}
+
+    per_track_team_flashes = sum(
+        1 for hist in stitched_history.values() if len({item[2] for item in hist}) > 1
     )
     avg_track_duration_sec = (
         float(np.mean([(hist[-1][0] - hist[0][0]) / fps for hist in stitched_history.values() if hist]))
         if stitched_history else 0.0
     )
     logger.info(
-        f"[Pass 1 Summary] Raw tracklets: {len(raw_track_history)} -> Stitched ST<id>: {len(stitched_history)} "
-        f"| Avg track duration: {avg_track_duration_sec:.2f}s (cut @ frame {cut_frame})"
+        f"[Pass 1 Summary ({player_tracker_used})] Raw tracks: {len(raw_track_history)} -> GSI: {len(gsi_history)} "
+        f"(flicker gaps {gsi_stats['flicker_gaps_before']}->{post_stitch_gsi['flicker_gaps_after']}, "
+        f"interp={gsi_stats['gsi_interpolated_boxes'] + post_stitch_gsi['gsi_interpolated_boxes']}) "
+        f"-> FlipSplits: {cross_team_flip_splits} -> Stitched ST<id>: {len(stitched_history)} "
+        f"| Avg dur: {avg_track_duration_sec:.2f}s | TeamFlashes: {per_track_team_flashes} (cut @ f={cut_frame})"
     )
 
     frame_bodies: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -1291,7 +1626,7 @@ def run_full_pipeline(
             })
 
     # =========================================================================
-    # PASS 2A: Hybrid Multi-Hypothesis Detector + Physics-First Offline DAG Solver (with Disk Cache)
+    # PASS 2A: WASB-SBDT (3-Frame Temporal) / YOLO / Hybrid / External JSON + Physics DAG
     # =========================================================================
     sorted_f_keys = sorted(frame_bodies.keys())
     restart_frames = [
@@ -1310,30 +1645,27 @@ def run_full_pipeline(
             if lo <= f_k <= hi:
                 throw_in_frames.add(f_k)
 
-    if cache_data is not None and "raw_ball_candidates" in cache_data:
-        raw_ball_candidates = cache_data["raw_ball_candidates"]
-        pitch_top_profiles = cache_data.get("pitch_top_profiles", {})
-        ext_stats = cache_data.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img})
-        logger.info("Pass 2A: Reusing cached raw ball candidates (%d frames) -> running offline physics DAG solver...", len(raw_ball_candidates))
-    else:
-        ball_det = TiledBallCarrierDetector(ball_conf=0.12)
-        logger.info(
-            f"Pass 2A: Extracting ball candidates across {len(sorted_f_keys)} strided frames "
-            f"using {Path(ball_det.model_path).name} (periodic full-1280 + top-2 ROI320 + throw-in hand crops)..."
-        )
-        raw_ball_candidates, pitch_top_profiles, ext_stats = ball_det.extract_ball_candidates_clip(
-            video_path=video_path,
-            frame_order=sorted_f_keys,
-            player_data_by_frame=frame_bodies,
-            cum_pan=cum_pan,
-            stride=stride,
-            mask_top=45,
-            mask_bottom=880,
-            reacquire_miss_frames=6,
-            full_sweep_interval=8,
-            restart_frames=restart_frames,
-            throw_in_frames=throw_in_frames,
-        )
+    ball_backend_used = ball_backend
+    if reuse_ball_cache is not None and Path(reuse_ball_cache).is_file():
+        logger.info("Pass 2A: Reusing precomputed ball candidates from %s ...", reuse_ball_cache)
+        with open(reuse_ball_cache, "rb") as fh_b:
+            b_cache = pickle.load(fh_b)
+        raw_ball_candidates = b_cache["raw_ball_candidates"]
+        pitch_top_profiles = b_cache.get("pitch_top_profiles", {})
+        ext_stats = dict(b_cache.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img}))
+        ball_backend_used = str(ext_stats.get("backend", b_cache.get("ball_backend", ball_backend)))
+        if fuse_ball_cache is not None and Path(fuse_ball_cache).is_file():
+            logger.info("Pass 2A: Fusing secondary ball cache %s -> HYBRID (WASB + YOLO)...", fuse_ball_cache)
+            with open(fuse_ball_cache, "rb") as fh_f:
+                f_cache = pickle.load(fh_f)
+            raw_ball_candidates = _merge_hybrid_ball_candidates(
+                raw_ball_candidates, f_cache["raw_ball_candidates"], sorted_f_keys
+            )
+            if not pitch_top_profiles:
+                pitch_top_profiles = f_cache.get("pitch_top_profiles", {})
+            ext_stats["backend"] = f"hybrid_{ball_backend_used}_yolo"
+            ball_backend_used = ext_stats["backend"]
+        # Save combined v9 cache to out_dir for <3s future tuning
         cache_out = out_dir / "pass12_cache.pkl"
         with open(cache_out, "wb") as fh:
             pickle.dump(
@@ -1343,8 +1675,12 @@ def run_full_pipeline(
                     "h_img": h_img,
                     "stride": stride,
                     "cut_frame": cut_frame,
+                    "player_tracker": player_tracker_used,
+                    "ball_backend": ball_backend_used,
                     "raw_track_history": dict(raw_track_history),
                     "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
+                    "raw_track_embs": {k: dict(v) for k, v in raw_track_embs.items()},
+                    "isolated_obs_by_tid": {k: dict(v) for k, v in isolated_obs_by_tid.items()},
                     "cum_pan": cum_pan,
                     "raw_ball_candidates": raw_ball_candidates,
                     "pitch_top_profiles": pitch_top_profiles,
@@ -1353,7 +1689,140 @@ def run_full_pipeline(
                 fh,
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
-        logger.info("Saved Pass 1 + Pass 2A raw-candidate cache -> %s", cache_out)
+        logger.info("Saved combined v9 Pass 1 + Pass 2A cache -> %s", cache_out)
+    elif ball_json is not None and Path(ball_json).is_file():
+        logger.info("Pass 2A: Loading precomputed external ball detections from %s ...", ball_json)
+        raw_ball_candidates = load_external_ball_json(Path(ball_json))
+        if cache_data is not None and "pitch_top_profiles" in cache_data:
+            pitch_top_profiles = cache_data["pitch_top_profiles"]
+        else:
+            pitch_top_profiles = {}
+            cap_p = cv2.VideoCapture(video_path)
+            target_set_p = set(sorted_f_keys)
+            max_fp = max(target_set_p) if target_set_p else 0
+            cached_prof = None
+            cnt_p = 0
+            for fp in range(max_fp + 1):
+                ok_p, fr_p = cap_p.read()
+                if not ok_p:
+                    break
+                if fp in target_set_p:
+                    if cached_prof is None or (cnt_p % 8 == 0):
+                        cached_prof = compute_pitch_top_profile(fr_p, mask_top=45, mask_bottom=880)
+                    pitch_top_profiles[fp] = cached_prof
+                    cnt_p += 1
+            cap_p.release()
+        ext_stats = {"roi320_hits": 0, "full_searches": len(raw_ball_candidates), "hand_crops": 0, "w_img": w_img, "h_img": h_img, "backend": "external_json"}
+        ball_backend_used = "external_json"
+    elif cache_data is not None and "raw_ball_candidates" in cache_data:
+        raw_ball_candidates = cache_data["raw_ball_candidates"]
+        pitch_top_profiles = cache_data.get("pitch_top_profiles", {})
+        ext_stats = cache_data.get("ext_stats", {"roi320_hits": 0, "full_searches": 0, "hand_crops": 0, "w_img": w_img, "h_img": h_img})
+        ball_backend_used = str(ext_stats.get("backend", cache_data.get("ball_backend", ball_backend)))
+        logger.info("Pass 2A: Reusing cached raw ball candidates (%d frames, backend=%s) -> running offline physics DAG solver...", len(raw_ball_candidates), ball_backend_used)
+    else:
+        if ball_backend == "wasb":
+            wasb_det = WASBBallDetector(conf_thresh=0.12)
+            logger.info(
+                f"Pass 2A: Running 3-frame temporal WASB-SBDT ({Path(wasb_det.model_path).name}) "
+                f"sequentially across {len(sorted_f_keys)} strided frames..."
+            )
+            raw_ball_candidates, pitch_top_profiles, ext_stats = wasb_det.extract_ball_candidates_clip(
+                video_path=video_path,
+                frame_order=sorted_f_keys,
+                player_data_by_frame=frame_bodies,
+                cum_pan=cum_pan,
+                stride=stride,
+                mask_top=45,
+                mask_bottom=880,
+                throw_in_frames=throw_in_frames,
+            )
+            ball_backend_used = str(ext_stats.get("backend", "wasb_openvino"))
+        elif ball_backend == "hybrid":
+            wasb_det = WASBBallDetector(conf_thresh=0.12)
+            yolo_det = TiledBallCarrierDetector(ball_conf=0.12)
+            logger.info(
+                f"Pass 2A: Running HYBRID (3-frame WASB-SBDT + native-res YOLO {Path(yolo_det.model_path).name}) "
+                f"across {len(sorted_f_keys)} strided frames..."
+            )
+            wasb_cands, pitch_top_profiles, w_stats = wasb_det.extract_ball_candidates_clip(
+                video_path=video_path,
+                frame_order=sorted_f_keys,
+                player_data_by_frame=frame_bodies,
+                cum_pan=cum_pan,
+                stride=stride,
+                mask_top=45,
+                mask_bottom=880,
+                throw_in_frames=throw_in_frames,
+            )
+            yolo_cands, y_profiles, y_stats = yolo_det.extract_ball_candidates_clip(
+                video_path=video_path,
+                frame_order=sorted_f_keys,
+                player_data_by_frame=frame_bodies,
+                cum_pan=cum_pan,
+                stride=stride,
+                mask_top=45,
+                mask_bottom=880,
+                reacquire_miss_frames=6,
+                full_sweep_interval=8,
+                restart_frames=restart_frames,
+                throw_in_frames=throw_in_frames,
+            )
+            raw_ball_candidates = _merge_hybrid_ball_candidates(wasb_cands, yolo_cands, sorted_f_keys)
+            if not pitch_top_profiles:
+                pitch_top_profiles = y_profiles
+            ext_stats = {
+                **y_stats,
+                "wasb_triplets": w_stats.get("wasb_triplets", 0),
+                "backend": f"hybrid_{w_stats.get('backend', 'wasb')}_yolo",
+            }
+            ball_backend_used = ext_stats["backend"]
+        else:
+            ball_det = TiledBallCarrierDetector(ball_conf=0.12)
+            logger.info(
+                f"Pass 2A: Extracting ball candidates across {len(sorted_f_keys)} strided frames "
+                f"using {Path(ball_det.model_path).name} (periodic full-1280 + top-2 ROI320 + throw-in hand crops)..."
+            )
+            raw_ball_candidates, pitch_top_profiles, ext_stats = ball_det.extract_ball_candidates_clip(
+                video_path=video_path,
+                frame_order=sorted_f_keys,
+                player_data_by_frame=frame_bodies,
+                cum_pan=cum_pan,
+                stride=stride,
+                mask_top=45,
+                mask_bottom=880,
+                reacquire_miss_frames=6,
+                full_sweep_interval=8,
+                restart_frames=restart_frames,
+                throw_in_frames=throw_in_frames,
+            )
+            ext_stats["backend"] = "yolo_openvino"
+            ball_backend_used = "yolo_openvino"
+
+        cache_out = out_dir / "pass12_cache.pkl"
+        with open(cache_out, "wb") as fh:
+            pickle.dump(
+                {
+                    "fps": fps,
+                    "w_img": w_img,
+                    "h_img": h_img,
+                    "stride": stride,
+                    "cut_frame": cut_frame,
+                    "player_tracker": player_tracker_used,
+                    "ball_backend": ball_backend_used,
+                    "raw_track_history": dict(raw_track_history),
+                    "raw_track_hists": {k: dict(v) for k, v in raw_track_hists.items()},
+                    "raw_track_embs": {k: dict(v) for k, v in raw_track_embs.items()},
+                    "isolated_obs_by_tid": {k: dict(v) for k, v in isolated_obs_by_tid.items()},
+                    "cum_pan": cum_pan,
+                    "raw_ball_candidates": raw_ball_candidates,
+                    "pitch_top_profiles": pitch_top_profiles,
+                    "ext_stats": ext_stats,
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        logger.info("Saved v9 Pass 1 + Pass 2A raw-candidate cache -> %s", cache_out)
 
     ball_cache, ball_stats = solve_ball_trajectory(
         frame_order=sorted_f_keys,
@@ -1662,6 +2131,22 @@ def run_full_pipeline(
     assert best_dp_tuple is not None
     _, _, home_attack_sign, aligned_choices, baseline_offset_sec = best_dp_tuple
 
+    # Assign distinct GK_<TEAM> roles now that home_attack_sign is resolved (never merged into outfield BAR/REA!)
+    tid_team_short = assign_gk_team_roles(
+        stitched_kit=stitched_kit,
+        stitched_history=stitched_history,
+        kit_to_team=kit_to_team,
+        home_short=home_short,
+        away_short=away_short,
+        home_attack_sign=home_attack_sign,
+        w_img=w_img,
+    )
+    gk_tracks_list = [
+        {"tid": int(tid_k), "role": role_k}
+        for tid_k, role_k in sorted(tid_team_short.items())
+        if str(role_k).startswith("GK")
+    ]
+
     anchors_by_tid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     anchor_events_log: List[str] = []
     anchor_records: List[Dict[str, Any]] = []
@@ -1714,6 +2199,7 @@ def run_full_pipeline(
         for p in rosters[side]["active_players"]:
             shirt_lookup[p["name"]] = p.get("shirtNo")
 
+    use_v9_reid_prop = bool(stitched_embs)
     certain_tid_info, conflict_splits, quarantined_tracks = split_conflicting_tracks(
         anchors_by_tid=anchors_by_tid,
         stitched_history=stitched_history,
@@ -1723,7 +2209,21 @@ def run_full_pipeline(
         shirt_lookup=shirt_lookup,
         stitch_boundaries=stitch_boundaries,
         fps=fps,
+        track_embs=stitched_embs if use_v9_reid_prop else None,
+        prop_max_gap_sec=1.5 if use_v9_reid_prop else 0.5,
+        halt_at_stitch_seams=not use_v9_reid_prop,
+        crossing_iou_thresh=0.35,
+        min_crossing_osnet_cos=0.65,
     )
+
+    # Audit cross-team CERTAIN mismatches (must be strictly 0)
+    cross_team_certain_mismatches = 0
+    for tid_k, info_k in certain_tid_info.items():
+        role_k = str(tid_team_short.get(tid_k, "REF"))
+        ev_t = str(info_k["team_short"])
+        ok_match = (role_k == ev_t) or (bool(info_k.get("is_gk")) and role_k in (f"GK_{ev_t}", "GK"))
+        if not ok_match:
+            cross_team_certain_mismatches += 1
 
     # Sync post-split / post-quarantine track IDs back onto anchor_records and anchor_events_log
     final_anchor_lines: List[str] = []
@@ -1878,7 +2378,10 @@ def run_full_pipeline(
                 ):
                     info = certain_tid_info[tid]
                     no_str = f" #{info['shirtNo']}" if info.get("shirtNo") else ""
-                    draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({info['team_short']})", (0, 230, 0), 3)
+                    role_tag = tshort if str(tshort).startswith("GK_") else info["team_short"]
+                    draw_head_badge(frame, b["bbox"], f"CERTAIN: {info['name']}{no_str} ({role_tag})", (0, 230, 0), 3)
+                elif str(tshort).startswith("GK"):
+                    draw_head_badge(frame, b["bbox"], f"TRACK: ST{tid} ({tshort})", (180, 255, 80), 2)
                 elif tid in gemini_guesses:
                     g = gemini_guesses[tid]
                     no_str = f" #{g['shirtNo']}" if g.get("shirtNo") else ""
@@ -1945,11 +2448,24 @@ def run_full_pipeline(
         "elapsed_sec": round(time.time() - t_start, 1),
         "cut_frame": cut_frame,
         "stride": stride,
+        "player_tracker_backend": player_tracker_used,
+        "ball_backend": ball_backend_used,
         "raw_fragments": len(raw_track_history),
         "stitched_tracks": len(stitched_history),
+        "gsi_stats": {
+            "flicker_gaps_before": int(gsi_stats["flicker_gaps_before"]),
+            "flicker_gaps_after": int(post_stitch_gsi["flicker_gaps_after"]),
+            "gsi_interpolated_boxes": int(gsi_stats["gsi_interpolated_boxes"] + post_stitch_gsi["gsi_interpolated_boxes"]),
+            "pruned_short_tracks": int(gsi_stats["pruned_short_tracks"]),
+        },
+        "cross_team_flip_splits": int(cross_team_flip_splits),
+        "per_track_team_flashes": int(per_track_team_flashes),
+        "cross_team_certain_mismatches": int(cross_team_certain_mismatches),
+        "gk_tracks": gk_tracks_list,
         "avg_track_duration_sec": round(avg_track_duration_sec, 2),
         "ball_coverage_pct": ball_coverage_pct,
         "ball_clip_coverage_pct": ball_stats.get("coverage_pct", 0.0),
+        "wasb_triplets": int(ext_stats.get("wasb_triplets", 0)),
         "roi320_hits": ball_stats.get("roi320_hits", 0),
         "full_searches": ball_stats.get("full_searches", 0),
         "hand_crops": ball_stats.get("hand_crops", 0),
@@ -1987,13 +2503,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", required=True)
     parser.add_argument("--whoscored", required=True)
-    parser.add_argument("--out", default="output/screen_rec_171709_v8_physics")
+    parser.add_argument("--out", default="output/screen_rec_171709_v9_wasb_boxmot")
     parser.add_argument("--start-sec", type=float, default=660.0)
     parser.add_argument("--stride", type=int, default=2)
     parser.add_argument("--max-seconds", type=float, default=None)
     parser.add_argument("--tracker-cfg", default=None)
     parser.add_argument("--reuse-cache", default=None, help="Path to existing pass12_cache.pkl for <3s physics/DP re-runs")
     parser.add_argument("--skip-video", action="store_true", help="Skip MP4 encoding for rapid tuning iterations")
+    parser.add_argument("--player-tracker", choices=["boxmot", "boxmot_botsort", "boxmot_deepocsort", "botsort"], default="boxmot", help="Pass 1 player tracker backend")
+    parser.add_argument("--ball-backend", choices=["wasb", "yolo", "hybrid"], default="wasb", help="Pass 2A ball detector backend")
+    parser.add_argument("--ball-json", default=None, help="Optional precomputed external ball detections JSON path")
+    parser.add_argument("--reuse-ball-cache", default=None, help="Reuse raw_ball_candidates from an existing pass12_cache.pkl")
+    parser.add_argument("--fuse-ball-cache", default=None, help="Optional second pass12_cache.pkl to fuse into HYBRID (WASB+YOLO)")
+    parser.add_argument("--allow-rendered", action="store_true", help="Override Raw-Frame Integrity Guard")
     args = parser.parse_args()
     run_full_pipeline(
         args.video,
@@ -2005,4 +2527,10 @@ if __name__ == "__main__":
         Path(args.tracker_cfg) if args.tracker_cfg else None,
         Path(args.reuse_cache) if args.reuse_cache else None,
         args.skip_video,
+        player_tracker=args.player_tracker,
+        ball_backend=args.ball_backend,
+        ball_json=Path(args.ball_json) if args.ball_json else None,
+        allow_rendered=args.allow_rendered,
+        reuse_ball_cache=Path(args.reuse_ball_cache) if args.reuse_ball_cache else None,
+        fuse_ball_cache=Path(args.fuse_ball_cache) if args.fuse_ball_cache else None,
     )

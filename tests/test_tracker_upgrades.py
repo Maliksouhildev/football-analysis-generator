@@ -1,8 +1,11 @@
 from pathlib import Path
+import json
+import tempfile
 import unittest
 import numpy as np
 
 from vision_pipeline.ball_carrier_detector import StatefulBallTracker
+from vision_pipeline.ball_detector_wasb import decode_wasb_heatmap_peaks, load_external_ball_json
 from vision_pipeline.ball_physics_engine import (
     BallTracklet,
     fit_ballistic_parabola,
@@ -19,6 +22,12 @@ from vision_pipeline.full_clip_tracker_sync import (
     load_whoscored_context,
     split_conflicting_tracks,
     stitch_tracklets,
+    validate_raw_video_input,
+)
+from vision_pipeline.player_tracker_boxmot import apply_gsi_interpolation
+from vision_pipeline.team_kit_classifier import (
+    assign_gk_team_roles,
+    split_cross_team_flips_and_assign_roles,
 )
 
 
@@ -417,6 +426,169 @@ class TestTrackerUpgrades(unittest.TestCase):
         self.assertTrue(touches[3]["is_header"])     # #04 11:07 Bernardo Silva HeadPass
         self.assertTrue(touches[7]["is_gk"])         # #08 11:15 Andrii Lunin GK
         self.assertTrue(touches[8]["is_header"])     # #09 11:19 Gerard Martín Head Clearance
+
+    def test_gsi_eliminates_flicker_gaps_and_prunes_ghosts(self):
+        # Track 1 has an 8-video-frame gap (f=10 -> f=18) at stride=2 -> GSI must fill f=12,14,16 smoothly!
+        # Track 2 has only 2 hits (< min_track_hits=4) -> pruned as ghost fragment.
+        raw = {
+            1: [
+                (0, [100.0, 200.0, 130.0, 290.0], "LIGHT"),
+                (2, [104.0, 200.0, 134.0, 290.0], "LIGHT"),
+                (4, [108.0, 200.0, 138.0, 290.0], "LIGHT"),
+                (6, [112.0, 200.0, 142.0, 290.0], "LIGHT"),
+                (8, [116.0, 200.0, 146.0, 290.0], "LIGHT"),
+                (10, [120.0, 200.0, 150.0, 290.0], "LIGHT"),
+                (18, [136.0, 200.0, 166.0, 290.0], "LIGHT"),
+                (20, [140.0, 200.0, 170.0, 290.0], "LIGHT"),
+            ],
+            2: [
+                (0, [500.0, 300.0, 530.0, 390.0], "DARK"),
+                (2, [502.0, 300.0, 532.0, 390.0], "DARK"),
+            ],
+        }
+        out, stats = apply_gsi_interpolation(raw, stride=2, max_gap_frames=12, tau=6.0, min_track_hits=4)
+        self.assertNotIn(2, out)
+        self.assertEqual(stats["pruned_short_tracks"], 1)
+        self.assertEqual(stats["flicker_gaps_before"], 1)
+        self.assertEqual(stats["flicker_gaps_after"], 0)
+        self.assertEqual(stats["gsi_interpolated_boxes"], 3)
+        by_f = {f: bbox for f, bbox, _ in out[1]}
+        self.assertIn(14, by_f)
+        self.assertAlmostEqual(by_f[14][0], 128.0, delta=1.5)
+
+    def test_isolated_frame_team_classifier_splits_cross_team_flip_and_gk_roles(self):
+        # Track 7 starts as LIGHT (REA, f=0..10), overlaps at f=12 (max_peer_iou=0.45), then flips to DARK (BAR, f=14..24)
+        # Must split at f=12 into 2 immutable tracks with 0 team flashes!
+        hist = {
+            7: [(f, [100.0 + f, 200.0, 130.0 + f, 290.0], "LIGHT" if f <= 12 else "DARK") for f in range(0, 26, 2)],
+            99: [(f, [100.0, 300.0, 140.0, 400.0], "GK") for f in range(0, 12, 2)],
+        }
+        iso_obs = {
+            7: {
+                f: {
+                    "kit": "LIGHT" if f <= 10 else ("DARK" if f >= 14 else "LIGHT"),
+                    "is_isolated": f != 12,
+                    "max_peer_iou": 0.45 if f == 12 else 0.0,
+                }
+                for f in range(0, 26, 2)
+            },
+            99: {f: {"kit": "GK", "is_isolated": True, "max_peer_iou": 0.0} for f in range(0, 12, 2)},
+        }
+        new_hist, _, _, new_kits, flip_splits = split_cross_team_flips_and_assign_roles(
+            hist, iso_obs, confirm_window=3
+        )
+        self.assertEqual(flip_splits, 1)
+        self.assertEqual(len(new_hist), 3)  # track 7 split into 2 + track 99 GK
+        self.assertEqual(new_kits[7], "LIGHT")
+        split_tids = [t for t in new_hist if t not in (7, 99)]
+        self.assertEqual(len(split_tids), 1)
+        self.assertEqual(new_kits[split_tids[0]], "DARK")
+        # 0 per-track flashes
+        for tid_k, h_k in new_hist.items():
+            self.assertEqual(len({kb for _, _, kb in h_k}), 1)
+        # GK role separation: home_attack_sign=+1 -> home defends left (x<960) so GK at x=120 is GK_BAR
+        roles = assign_gk_team_roles(new_kits, new_hist, {"LIGHT": "REA", "DARK": "BAR"}, "BAR", "REA", home_attack_sign=+1, w_img=1920)
+        self.assertEqual(roles[99], "GK_BAR")
+        self.assertEqual(roles[7], "REA")
+        self.assertEqual(roles[split_tids[0]], "BAR")
+
+    def test_hard_cross_team_stitch_and_anchor_veto(self):
+        # LIGHT track 1 ends at f=10, DARK track 2 starts at f=14 at exact same coords -> MUST NOT STITCH!
+        cum_pan = {f: (0.0, 0.0) for f in range(0, 30)}
+        raw = {
+            1: [(f, [100.0, 200.0, 130.0, 290.0], "LIGHT") for f in range(0, 12, 2)],
+            2: [(f, [100.0, 200.0, 130.0, 290.0], "DARK") for f in range(14, 24, 2)],
+        }
+        stitched, kits, _ = stitch_tracklets(raw, cum_pan, fps=30.0)
+        self.assertEqual(len(stitched), 2)
+        self.assertEqual(kits[1], "LIGHT")
+        self.assertEqual(kits[2], "DARK")
+
+        # Hard cross-team anchor veto: REA anchor targeting BAR track 2 must be rejected
+        frame_bodies = {f: [{"tid": 2, "bbox": [100.0, 200.0, 130.0, 290.0], "kit_bucket": "DARK"}] for f in range(14, 24, 2)}
+        certain, _, _ = split_conflicting_tracks(
+            anchors_by_tid={2: [{"frame": 18, "dist": 8.0, "consec": 2, "impulse": 20.0, "touch": {"player": "Dean Huijsen", "team_short": "REA", "clock": "11:12"}}]},
+            stitched_history=stitched,
+            stitched_kit=kits,
+            tid_team_short={1: "REA", 2: "BAR"},
+            frame_bodies=frame_bodies,
+            shirt_lookup={"Dean Huijsen": 24},
+            fps=30.0,
+        )
+        self.assertNotIn(2, certain)
+
+    def test_guard4_osnet_crossing_propagation_halt_vs_continue(self):
+        # Track 50 anchored at f=10 crosses same-team peer 51 at f=20 (IoU > 0.35).
+        # Case A: OSNet embedding stays identical across crossing (cos=1.0 >= 0.65) -> propagates unbroken to f=30!
+        # Case B: OSNet embedding switches to orthogonal player after crossing (cos=0.0 < 0.65) -> halts before f=20!
+        hist = {
+            50: [(f, [100.0, 200.0, 140.0, 300.0], "DARK") for f in range(0, 32, 2)],
+        }
+        frame_bodies = {}
+        for f in range(0, 32, 2):
+            bodies = [{"tid": 50, "bbox": [100.0, 200.0, 140.0, 300.0], "kit_bucket": "DARK"}]
+            if f == 20:
+                # Overlapping same-team peer with IoU ~ 0.60 > 0.35
+                bodies.append({"tid": 51, "bbox": [110.0, 200.0, 150.0, 300.0], "kit_bucket": "DARK"})
+            frame_bodies[f] = bodies
+
+        e_a = np.zeros(512, dtype=np.float32)
+        e_a[0] = 1.0
+        e_b = np.zeros(512, dtype=np.float32)
+        e_b[1] = 1.0
+
+        embs_same = {50: {f: e_a for f in range(0, 32, 2)}}
+        span_same = compute_bounded_span(
+            50, 10, hist, {50: set()}, frame_bodies, {50: "DARK"}, fps=30.0,
+            max_gap_sec=1.5, track_embs=embs_same, crossing_iou_thresh=0.35, min_crossing_osnet_cos=0.65,
+            halt_at_stitch_seams=False,
+        )
+        self.assertEqual(span_same, [0, 30])
+
+        embs_swap = {50: {f: (e_a if f < 20 else e_b) for f in range(0, 32, 2)}}
+        span_swap = compute_bounded_span(
+            50, 10, hist, {50: set()}, frame_bodies, {50: "DARK"}, fps=30.0,
+            max_gap_sec=1.5, track_embs=embs_swap, crossing_iou_thresh=0.35, min_crossing_osnet_cos=0.65,
+            halt_at_stitch_seams=False,
+        )
+        self.assertEqual(span_swap, [0, 18])
+
+    def test_wasb_heatmap_peak_decoding_and_external_json(self):
+        # Create synthetic 288x512 heatmap with 2 peaks:
+        #   - One ad-board peak at hm_y=10 (above pitch_top_profile y=260) -> MUST be filtered out!
+        #   - One on-pitch peak at hm_y=144, hm_x=256 (center of crop [166..874] -> y=520, x=960) -> MUST be decoded!
+        hm = np.zeros((288, 512), dtype=np.float32)
+        hm[10, 200] = 0.92
+        hm[144, 256] = 0.78
+        prof = np.full(32, 260.0, dtype=np.float32)
+        peaks = decode_wasb_heatmap_peaks(
+            hm, orig_w=1920, orig_h=1040, conf_thresh=0.12, max_peaks=5,
+            mask_top=45, mask_bottom=880, pitch_top_profile=prof, above_pitch_margin_px=18.0,
+            crop_y0=166, crop_y1=874,
+        )
+        self.assertEqual(len(peaks), 1)
+        self.assertAlmostEqual(peaks[0]["cx"], 960.0, delta=6.0)
+        self.assertAlmostEqual(peaks[0]["cy"], 520.0, delta=6.0)
+        self.assertAlmostEqual(peaks[0]["conf"], 0.78, delta=0.01)
+
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "balls.json"
+            jp.write_text(json.dumps({"10": [{"cx": 500.0, "cy": 400.0, "conf": 0.85}]}), encoding="utf-8")
+            loaded = load_external_ball_json(jp)
+            self.assertIn(10, loaded)
+            self.assertAlmostEqual(loaded[10][0]["cx"], 500.0)
+
+    def test_raw_frame_integrity_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "tracked_el_clasico.mp4"
+            bad.write_bytes(b"fake")
+            with self.assertRaises(ValueError):
+                validate_raw_video_input(str(bad), allow_rendered=False)
+            # Explicit override allowed
+            validate_raw_video_input(str(bad), allow_rendered=True)
+            good = Path(td) / "raw_match.mp4"
+            good.write_bytes(b"fake")
+            validate_raw_video_input(str(good), allow_rendered=False)
 
 
 if __name__ == "__main__":

@@ -66,3 +66,34 @@
   - Clock offset `dt`: **`mean = -0.76s, std = 0.22s, [-1.27s, -0.33s]`** (span **`0.93s`**) (PASS)
   - Ball physics: **`max_step_world_jump = 92.9px`** (`<= 140px` PASS), `142` apron rejects, `142` spare-ball rejects, `28` isolated cleats killed, `11` dead-ball resets, kit confidence **`86.7%`** (`472` votes).
   - Visual confirmation: `#01` João Cancelo (`ST13` hands @ `f=4`, zero cone spare-ball lock!), `#02` Pedri (`ST14` @ `f=40`, zero 700px boot teleport!), `#07` Huijsen (`ST184`), `#12` Arda Güler (`ST367` @ `11:26.1`), `#28` Marc Cucurella (`ST793` @ `12:09.1`).
+
+---
+
+## 2026-12-26 (v9) — BoxMOT BotSort (SOF + OpenVINO OSNet) + GSI + Isolated-Frame Kit Classifier + 3-Frame WASB-SBDT
+
+### Root Causes Permanently Eliminated (from Visual Audit of `v8_final`)
+1. **Track Explosion (`~883` IDs / `353` flicker gaps) & Crowd Box Merging**: Upgraded YOLO person NMS to `iou=0.72` (preserves overlapping duel boxes), added pitch-top crowd filtering, replaced motion-only tracking with `BoxMOT BotSort` (`cmc_method="sof"`, `with_reid=True`, OpenVINO dynamic-batch `osnet_x0_25_msmt17`), and ran Guard 1 RBF Gaussian-Smoothed Interpolation (`GSI`, `max_gap_frames=12`, `tau=6.0` in `video_frame` units).
+2. **Cross-Team Identity Swaps (`Dean Huijsen` REA -> `Raphinha` BAR) & Team Flashing**: Sampled turf-masked center torso crops (`x: 25%..75%, y: 20%..55%`) strictly on isolated frames (`max_peer_iou < 0.10`), split tracks at highest-IoU crossing frames on confirmed flips (requiring peer overlap `IoU >= 0.08` or OSNet drop `< 0.70`), stamped one immutable role per track (`BAR`, `REA`, `GK_BAR`, `GK_REA`, `REF`), and enforced a hard cross-team stitch + anchor veto.
+3. **White-Cleat Locks & Hard-Shot Motion Blur**: Integrated 3-frame temporal `WASB-SBDT` (`wasb_soccer_best.pth.tar`, `strict=True`, exported to OpenVINO IR `wasb_soccer.xml`) with strictly sequential `collections.deque(maxlen=3)` reading (Guard 2) + dynamic pitch-band cropping `[0.16*h, 0.84*h]` and hybrid fusion with native-resolution YOLO candidates (`--ball-backend wasb|yolo|hybrid` + `--ball-json` + free Colab/Kaggle T4 GPU offload script).
+4. **Short Backward/Forward Propagation**: Upgraded `compute_bounded_span` with Guard 4 OSNet crossing verification (propagates unbroken across full camera visibility, halting only on unbridged gaps `> 1.5s`, cross-team splits, or same-team overlaps `IoU > 0.35` with OSNet cosine `< 0.65`).
+
+### New & Updated Modules
+- **`vision_pipeline/player_tracker_boxmot.py` [NEW]**: `BoxMOTPlayerTracker` (`BotSort` SOF CMC + `DeepOcSort` option), dynamic-batch OpenVINO `OSNetEmbeddingExtractor` (with ONNXRuntime / PyTorch CPU fallbacks — Guard 3), NumPy 2.x compatibility shim, and `apply_gsi_interpolation` (Guard 1).
+- **`vision_pipeline/team_kit_classifier.py` [NEW]**: `classify_torso_center_crop`, `extract_isolated_torso_obs`, `split_cross_team_flips_and_assign_roles`, and `assign_gk_team_roles` (`GK_BAR`/`GK_REA` separation).
+- **`vision_pipeline/ball_detector_wasb.py` [NEW]**: Exact `WASBHRNet` (`strict=True`), OpenVINO IR exporter, strictly sequential 3-frame `WASBBallDetector` (Guard 2), `decode_wasb_heatmap_peaks`, and `load_external_ball_json`.
+- **`scripts/colab_extract_wasb_boxmot.py` [NEW]**: Free Colab/Kaggle T4 GPU offload script writing portable `pass12_cache.pkl`.
+- **`vision_pipeline/full_clip_tracker_sync.py`**: Raw-Frame Integrity Guard (`validate_raw_video_input`), `--player-tracker`, `--ball-backend`, `--ball-json`, `--reuse-ball-cache`, `--fuse-ball-cache`, OSNet-gated stitching, Guard 4 propagation, and distinct `GK_*` rendering.
+- **`scripts/extract_anchor_audit.py` & `tests/test_tracker_upgrades.py`**: Added all 5 v9 hard exit criteria + spot-check frame extraction + `20/20` unit tests.
+
+### Black-Box Verification (`output/screen_rec_171709_v9_final/`, 83.5s El Clasico clip)
+| Exit Criterion | Before (`v8` / baseline) | Upgraded (`v9_final`) | Status |
+| :--- | :--- | :--- | :--- |
+| Track fragmentation (`ST<id> <= 200`) | `~883` (`460` raw) | **`189`** (`-78.6%`, avg dur **`8.26s`**) | **PASS** |
+| GSI 1–12f box flicker gaps | `353` | **`0`** (`769` boxes smoothed) | **PASS** |
+| Cross-team `CERTAIN` swaps (`Huijsen`/`Raphinha`) | Present (`ST805`/`ST766`) | **`0`** (`31` overlap-verified flip splits) | **PASS** |
+| Per-track team flashes / GK separation | Flashing / merged | **`0` flashes**, `GK_BAR` (`ST708`) isolated | **PASS** |
+| Conflicting track IDs / `impulse==0` / weak `c=1` | `0 / 0 / 0` | **`0 / 0 / 0`** | **PASS** |
+| Off-screen GK (`#08` Andrii Lunin) | `ABSTAIN` | **`ABSTAIN`** | **PASS** |
+| Clock offset `dt` (`std <= 0.35s`) | `std=0.22s` | **`mean=-0.95s, std=0.30s`** (`17/31` locked) | **PASS** |
+| Ball physics (`max_step_jump <= 140px`) | `92.9px` | **`92.9px`** (`78.9%` window cov, `27` cleats killed) | **PASS** |
+| Unit tests (`tests/test_tracker_upgrades.py`) | `14/14` | **`20/20` OK (`0.056s`)** | **PASS** |

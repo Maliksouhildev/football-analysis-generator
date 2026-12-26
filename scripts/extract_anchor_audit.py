@@ -124,7 +124,7 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             f"| {pname:22s} ({team}) | d={dist:4.1f}px c={consec} imp={imp:5.1f} | {fname}"
         )
 
-    # Also extract early-sequence frames (0:00..0:06) to visually verify 0 spare-ball locks & 0 teleport lines
+    # Also extract early-sequence frames (0:00..0:06) + v9 visual spot-checks (Huijsen crossing & late-clip duels)
     early_dir = audit_dir / "early_check"
     early_dir.mkdir(exist_ok=True)
     for old_e in early_dir.glob("early_*.jpg"):
@@ -134,6 +134,18 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
         ok_e, fr_e = vid.read()
         if ok_e:
             cv2.imwrite(str(early_dir / f"early_f{ef:04d}.jpg"), fr_e)
+
+    spot_dir = audit_dir / "spot_checks"
+    spot_dir.mkdir(exist_ok=True)
+    for old_s in spot_dir.glob("spot_*.jpg"):
+        old_s.unlink()
+    total_v_frames = int(vid.get(cv2.CAP_PROP_FRAME_COUNT))
+    for sf in (356, 360, 364, 368, 374, 384, 1900, 1960, 2020, 2080):
+        if sf < total_v_frames:
+            vid.set(cv2.CAP_PROP_POS_FRAMES, sf)
+            ok_s, fr_s = vid.read()
+            if ok_s:
+                cv2.imwrite(str(spot_dir / f"spot_f{sf:04d}.jpg"), fr_s)
 
     vid.release()
 
@@ -161,13 +173,31 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
     off_span = off_max - off_min if offsets else 0.0
 
     max_step_jump = float(report.get("max_step_world_jump_px", 0.0))
+    stitched_tracks_cnt = int(report.get("stitched_tracks", 0))
+    gsi_stats = report.get("gsi_stats", {})
+    gsi_gaps_before = int(gsi_stats.get("flicker_gaps_before", 0))
+    gsi_gaps_after = int(gsi_stats.get("flicker_gaps_after", 0))
+    cross_team_mismatches = int(report.get("cross_team_certain_mismatches", 0))
+    per_track_flashes = int(report.get("per_track_team_flashes", 0))
+    gk_tracks = report.get("gk_tracks", [])
     summary = {
         "audit_dir": str(audit_dir),
         "extracted_screenshots": extracted,
+        "player_tracker_backend": report.get("player_tracker_backend", "unknown"),
+        "ball_backend": report.get("ball_backend", "unknown"),
         "total_events": len(records),
         "locked_events": len(locked_records),
         "abstained_events": len(abstained_records),
         "quarantined_events": len(quarantined_records),
+        "raw_fragments": int(report.get("raw_fragments", 0)),
+        "stitched_tracks": stitched_tracks_cnt,
+        "avg_track_duration_sec": float(report.get("avg_track_duration_sec", 0.0)),
+        "gsi_flicker_gaps_before": gsi_gaps_before,
+        "gsi_flicker_gaps_after": gsi_gaps_after,
+        "cross_team_flip_splits": int(report.get("cross_team_flip_splits", 0)),
+        "cross_team_certain_mismatches": cross_team_mismatches,
+        "per_track_team_flashes": per_track_flashes,
+        "gk_tracks": gk_tracks,
         "conflicting_track_ids": conflicting_tids,
         "zero_impulse_locks": len(zero_impulse_locks),
         "weak_c1_gt25px_locks": len(weak_c1_locks),
@@ -191,22 +221,31 @@ def run_audit(out_root: Path, start_sec: float = 660.0) -> Dict[str, Any]:
             "span": round(off_span, 3),
         },
         "pass_criteria": {
+            "track_fragmentation_le_200": stitched_tracks_cnt <= 200,
+            "zero_gsi_flicker_gaps": gsi_gaps_after == 0,
+            "zero_cross_team_certain_mismatches": cross_team_mismatches == 0,
+            "zero_per_track_team_flashes": per_track_flashes == 0,
             "zero_conflicting_tids": len(conflicting_tids) == 0,
             "zero_zero_impulse_locks": len(zero_impulse_locks) == 0,
             "zero_weak_c1_locks": len(weak_c1_locks) == 0,
+            "dt_std_le_0_35": off_std <= 0.35,
             "no_cross_pitch_teleport": max_step_jump <= 140.0,
         },
     }
     (audit_dir / "audit_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    print("\n=== EXIT CRITERIA SUMMARY ===")
+    print("\n=== EXIT CRITERIA SUMMARY (v9) ===")
+    print(f"Backends              : player={summary['player_tracker_backend']} | ball={summary['ball_backend']}")
     print(f"Screenshots extracted : {extracted} -> {audit_dir}")
     print(f"Events                : {len(locked_records)} locked, {len(abstained_records)} abstained, {len(quarantined_records)} quarantined (total {len(records)})")
+    print(f"V9-1. Track Frag/GSI  : raw={summary['raw_fragments']} -> ST={stitched_tracks_cnt} ({'PASS' if stitched_tracks_cnt <= 200 else 'FAIL'}) | avg_dur={summary['avg_track_duration_sec']:.2f}s | flicker_gaps={gsi_gaps_before}->{gsi_gaps_after} ({'PASS' if gsi_gaps_after == 0 else 'FAIL'})")
+    print(f"V9-2. Cross-Team Swap : mismatches={cross_team_mismatches} ({'PASS' if cross_team_mismatches == 0 else 'FAIL'}) | flip_splits={summary['cross_team_flip_splits']}")
+    print(f"V9-3. Team Flash / GK : per_track_flashes={per_track_flashes} ({'PASS' if per_track_flashes == 0 else 'FAIL'}) | gk_tracks={gk_tracks}")
     print(f"1. Conflicting ST<id> : {len(conflicting_tids)} ({'PASS' if not conflicting_tids else 'FAIL: ' + str(conflicting_tids)})")
     print(f"2a. Impulse == 0.0    : {len(zero_impulse_locks)} ({'PASS' if not zero_impulse_locks else 'FAIL'})")
     print(f"2b. c==1 & dist>25px  : {len(weak_c1_locks)} ({'PASS' if not weak_c1_locks else 'FAIL'})")
     print(f"3. GK events          : {summary['gk_events']}")
-    print(f"4. Clock offset dt    : mean={off_mean:+.2f}s, std={off_std:.2f}s, range=[{off_min:+.2f}s, {off_max:+.2f}s] (span={off_span:.2f}s)")
+    print(f"4. Clock offset dt    : mean={off_mean:+.2f}s, std={off_std:.2f}s ({'PASS' if off_std <= 0.35 else 'FAIL'}), range=[{off_min:+.2f}s, {off_max:+.2f}s] (span={off_span:.2f}s)")
     print(f"5. Ball physics       : max_step_jump={max_step_jump:.1f}px ({'PASS' if max_step_jump <= 140.0 else 'FAIL'}) | apron={summary['ball_physics']['apron_rejects']} spare={summary['ball_physics']['spare_ball_rejects']} cleats_killed={summary['ball_physics']['cleat_tracklets_killed']} parabolas={summary['ball_physics']['parabola_links']} resets={summary['ball_physics']['ball_change_resets']}")
     return summary
 
