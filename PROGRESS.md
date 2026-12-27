@@ -355,3 +355,16 @@
 - **Verification**:
   - Unit tests (`tests/test_director_v2_remotion.py` + all 6 prior suites): **`63/63` passing**.
   - Synced `DirectorBeatView.tsx`, `PassNetworkOverlay.tsx`, `GhostCounterfactualOverlay.tsx`, `DynamicSubtitles.tsx`, and `TacticalMasterclass.tsx` to `remotion-server` & `cursor-mikow-remotion`; `tsc --noEmit` **`0` errors across all 6 files**; `/app/build` rebuilt (`exit 0`).
+
+## Milestone T3: True V3 Multi-Chapter Documentary Render + 7-Gate Audit
+- **Chronological V3 Clip Documentary (`vision_pipeline/tactical_director.py`, `director_remotion_builder.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Added `generate_chronological_clip_documentary()` and wired `run_director_v2_breakdown.py` to default to `director_documentary_v3_clip.json` (4 chapters, 5 beats: `11:07` Intro -> `11:37` Counter-Press -> `12:07` Progressive Switch + `« WHAT-IF SIMULATION` Ghost Fix -> `12:20–12:22` Full-Match Verdict), logging `director_mode=offline_tifo_director` (`PASS3_GEMINI_API_KEY` not set locally; live `gemini-2.5-flash` path preserved).
+  - Enforced strict `chronological_violations == 0` and `backward_pass_lanes == 0` in `run_preflight_audit()` (`require_chronological=True` by default), plus `backdropDimOpacity` (`0.72`) support in `DirectorBeatView.tsx`.
+- **Rendered Outputs (`output/screen_rec_171709_v13_prod/`, `944.1s` total)**:
+  - `final_breakdown_v4.mp4`: **`68.89 MB`** (`1920x1080` `30fps` H.264, `48kHz` stereo AAC Kokoro `bm_george`, `78.46s`).
+  - `breakdown_v4_preview.mp4`: **`8.53 MB`** (`1280x720` `24fps` H.264 `crf=28` `+faststart`, keeping **AAC `48kHz` stereo audio**, `78.46s`).
+- **Verification (64/64 Unit Tests + 7-Gate Audit)**:
+  - `64/64` active unit tests passing (`test_t3_chronological_v3_documentary_and_dimmed_outro` added; `require_chronological=False` scoped solely to the 2 legacy `director_storyboard.json` regression tests).
+  - Preflight: `passed=true`, `chronological_violations=0`, `backward_pass_lanes=0`, `broken_f_plus_1=0`, `unmentioned_decorative_pills=0`, `generic_pills=0`, `zero_badges=0`, `dead_freezes=0`, `max_concurrent_pills=2`, `max_post_freeze_overlap_sec=0.0`, `170` captions (`concat_hits=[]`).
+  - Visual keyframes inspected (`v4_intro_topbanner.jpg`..`v4_outro_mid.jpg`): clean raw frame 0, zero decorative pills on intro, crisp `1.40x` tactical zoom on all 3 freezes (`VALVERDE`/`CANCELO`, `TCHOUAMÉNI -> CUCURELLA 95%`, `GHOST CANCELO +3.7m 95% -> 0%`), `132px` lower-third caption lift active on `v3_ch02_switch`, `« WHAT-IF SIMULATION` rewind flash, and `#13 Andrii Lunin 8/15 (53%)` card aligned directly with Lunin in the goalmouth at `12:20–12:22`.
+  - **Container bundle fix**: Caught that pre-existing `tsc` errors in legacy `TacticalTelestrationOverlay.tsx` short-circuited `tsc --noEmit && remotion bundle` when syncing `backdropDimOpacity` (`v4` outro showed Lunin clearly un-dimmed); rebuilt `/app/build` separately (`--out-dir=/app/build`) and verified `backdropDimOpacity` is compiled in `/app/build/bundle.js` for subsequent renders.

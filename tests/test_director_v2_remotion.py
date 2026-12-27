@@ -18,6 +18,7 @@ from vision_pipeline.director_remotion_builder import (
     detect_lower_third_collision,
     is_generic_role_label,
 )
+from vision_pipeline.tactical_director import generate_chronological_clip_documentary
 
 
 class TestDirectorV2RemotionBuilder(unittest.TestCase):
@@ -58,7 +59,7 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             raw_video_path=raw_video,
             extract_media=False,
         )
-        audit = run_preflight_audit(payload)
+        audit = run_preflight_audit(payload, require_chronological=False)
         self.assertTrue(audit["passed"], msg=f"Preflight issues: {audit['issues']}")
         self.assertEqual(audit["zero_badges"], 0)
         self.assertEqual(audit["dead_freezes"], 0)
@@ -123,7 +124,7 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             raw_video_path=raw_video,
             extract_media=False,
         )
-        audit = run_preflight_audit(payload)
+        audit = run_preflight_audit(payload, require_chronological=False)
         self.assertTrue(audit["passed"], msg=f"Preflight issues: {audit['issues']}")
         self.assertEqual(audit["broken_f_plus_1"], 0)
         self.assertEqual(audit["dead_freezes"], 0)
@@ -202,6 +203,46 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
                 self.assertNotIn("–", w)
                 self.assertNotIn("IMMEDIATECOUNTER", w)
                 self.assertNotIn("COUNTER-PRESSWITH", w)
+
+    def test_t3_chronological_v3_documentary_and_dimmed_outro(self) -> None:
+        run_dir = Path("output/screen_rec_171709_v13_prod")
+        raw_video = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
+        if not (run_dir / "tactical_analysis_enriched.json").is_file():
+            self.skipTest("v13_prod artifacts not present")
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            sb_out = Path(tmp) / "director_documentary_v3_clip.json"
+            sb = generate_chronological_clip_documentary(
+                dossier_path=run_dir / "match_dossier.json",
+                enriched_path=run_dir / "tactical_analysis_enriched.json",
+                out_path=sb_out,
+                api_key="",
+                force_regenerate=True,
+            )
+            self.assertEqual(len(sb["chapters"]), 4)
+            self.assertEqual(len(sb["beats"]), 5)
+            self.assertEqual(sb["beats"][-1]["backdrop_dim_opacity"], 0.72)
+
+            payload = build_director_v2_remotion_payload(
+                run_dir=run_dir,
+                raw_video_path=raw_video,
+                extract_media=False,
+                storyboard_path=sb_out,
+            )
+            audit = run_preflight_audit(payload)
+            self.assertTrue(audit["passed"], msg=f"T3 preflight issues: {audit['issues']}")
+            self.assertEqual(audit["chronological_violations"], 0)
+            self.assertEqual(audit["backward_pass_lanes"], 0)
+            self.assertEqual(audit["broken_f_plus_1"], 0)
+            self.assertEqual(audit["unmentioned_decorative_pills"], 0)
+            self.assertEqual(audit["generic_pills"], 0)
+            self.assertEqual(audit["zero_badges"], 0)
+            self.assertEqual(payload["segments"][-1]["director_data"]["backdropDimOpacity"], 0.72)
+            # Ensure outro starts strictly after what-if start frame
+            prev_s = payload["segments"][-2]["director_data"]["chapterTimeline"]["sourceStartFrame"]
+            out_s = payload["segments"][-1]["director_data"]["chapterTimeline"]["sourceStartFrame"]
+            self.assertGreater(out_s, prev_s)
 
 
 if __name__ == "__main__":

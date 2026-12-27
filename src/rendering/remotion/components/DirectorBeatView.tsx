@@ -77,6 +77,7 @@ export interface DirectorBeatSegmentData {
   chapterBannerPosition?: 'top-center';
   chapterBannerDurationSec?: number;
   captionBottomOffsetPx?: number;
+  backdropDimOpacity?: number;
   chapterTimeline?: ChapterTimelineSpec;
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
@@ -509,6 +510,17 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           />
         )}
       </AbsoluteFill>
+
+      {/* Optional dimmed tactical backdrop for full-match summary / outro stat cards */}
+      {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && (
+        <AbsoluteFill
+          style={{
+            pointerEvents: 'none',
+            background: `radial-gradient(ellipse 85% 80% at 50% 45%, rgba(11, 18, 32, ${(data.backdropDimOpacity! * 0.78).toFixed(3)}) 0%, rgba(5, 9, 18, ${Math.min(0.95, data.backdropDimOpacity! * 1.12).toFixed(3)}) 100%)`,
+            backdropFilter: 'blur(4px)',
+          }}
+        />
+      )}
 
       {/* Overlay 3: Lower-right WhoScored Stat + Mini 2D Pitch Heatmap/Pass-Map Card (stationary HUD) */}
       {(layers.has('stat_card') || layers.has('heatmap_card')) && data.statAndMapCard && (

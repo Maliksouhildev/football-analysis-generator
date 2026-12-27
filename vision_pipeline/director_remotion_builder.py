@@ -685,9 +685,10 @@ def build_director_v2_remotion_payload(
     docker_renders_dir: Path = DEFAULT_DOCKER_RENDERS_DIR,
     asset_base_url: str = DEFAULT_ASSET_BASE_URL,
     extract_media: bool = True,
+    storyboard_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Generates the complete B5 `director_mode` Remotion payload + clean speed-ramped
+    Generates the complete B5/V3 `director_mode` Remotion payload + clean speed-ramped
     sub-clips, sharpest freeze images, and copied Kokoro WAV assets in `docker_renders_dir`.
     """
     validate_raw_video_input(str(raw_video_path))
@@ -695,7 +696,8 @@ def build_director_v2_remotion_payload(
     raw_video_path = Path(raw_video_path)
     docker_renders_dir = Path(docker_renders_dir)
 
-    storyboard = json.loads((run_dir / "director_storyboard.json").read_text(encoding="utf-8"))
+    sb_path = Path(storyboard_path) if storyboard_path is not None else (run_dir / "director_storyboard.json")
+    storyboard = json.loads(sb_path.read_text(encoding="utf-8"))
     enriched = json.loads((run_dir / "tactical_analysis_enriched.json").read_text(encoding="utf-8"))
     dossier = json.loads((run_dir / "match_dossier.json").read_text(encoding="utf-8"))
     timeline = json.loads((run_dir / "tactical_timeline.json").read_text(encoding="utf-8"))
@@ -752,6 +754,10 @@ def build_director_v2_remotion_payload(
     prev_chapter_freeze_abs_sec: Optional[float] = None
     prev_chapter_end_frame: Optional[int] = None
     prev_chapter_freeze_url: Optional[str] = None
+    prev_non_whatif_start_frame: int = -1
+    chronological_violations: int = 0
+    backward_pass_lanes: int = 0
+    has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
 
     for idx, beat in enumerate(beats, 1):
         bid = str(beat["beat_id"])
@@ -761,6 +767,7 @@ def build_director_v2_remotion_payload(
         focus = beat.get("focus_entities") or {}
         clock = str(beat.get("clock", "11:00"))
         t_abs_sec = float(beat.get("t_sec", clip_start_abs_sec))
+        backdrop_dim_opacity = _clamp(float(beat.get("backdrop_dim_opacity", 0.0) or 0.0), 0.0, 0.92)
 
         # Check jargon invariant upfront
         j_hits = find_jargon_violations(narr)
@@ -892,7 +899,9 @@ def build_director_v2_remotion_payload(
             resume_frames = max(0, seg_frames - rewind_flash_frames - freeze_frames)
             resume_out_sec = resume_frames / float(fps)
             preferred_fwd = min(max_src_frame - 60, int(prev_chapter_end_frame or freeze_frame_idx) + 1)
-            avail_fwd = max(30, max_src_frame - preferred_fwd)
+            reserve_tail = int(round(3.5 * fps)) if (has_trailing_dimmed_outro and idx < total_beats) else 0
+            eff_max_f = max(preferred_fwd + 45, max_src_frame - reserve_tail)
+            avail_fwd = max(30, eff_max_f - preferred_fwd)
             # Match speed gently so forward footage covers remaining narration without looping or duplicating Beat 3
             video_speed = _clamp((avail_fwd / float(fps)) / max(1.0, resume_out_sec), 0.55, 1.0)
             req_src_f = max(30, int(round(resume_out_sec * video_speed * fps)))
@@ -901,12 +910,26 @@ def build_director_v2_remotion_payload(
                 span_frames=min(avail_fwd, req_src_f),
                 used_intervals=used_source_intervals,
                 min_frame=min_clean_frame,
-                max_frame=max_src_frame,
+                max_frame=eff_max_f,
             )
             source_start_frame = rs_f
             resume_start_frame = rs_f
             source_end_frame = re_f
             local_target_sec = freeze_frame_idx / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
+        elif backdrop_dim_opacity > 0.0:
+            # Dimmed tactical outro / full-match verdict: stay strictly chronological at the tail
+            # of the clip (never jump backwards!) and let FFmpeg softly hold if shorter than WAV.
+            last_end = max([prev_non_whatif_start_frame] + [u1 for (_u0, u1) in used_source_intervals])
+            rs_f = max(min_clean_frame, min(max_src_frame - 30, last_end + 1))
+            avail_tail = max(30, max_src_frame - rs_f)
+            video_speed = _clamp((avail_tail / float(fps)) / max(1.0, seg_sec_exact), 0.35, 1.0)
+            re_f = min(max_src_frame, rs_f + avail_tail)
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            local_target_sec = rs_f / float(fps)
             used_source_intervals.append((source_start_frame, source_end_frame))
 
         else:
@@ -931,6 +954,11 @@ def build_director_v2_remotion_payload(
             source_end_frame = re_f
             local_target_sec = (rs_f + min(int(round(3.0 * fps)), max(0, (re_f - rs_f) // 2))) / float(fps)
             used_source_intervals.append((source_start_frame, source_end_frame))
+
+        if not is_what_if_rewind:
+            if prev_non_whatif_start_frame >= 0 and source_start_frame < prev_non_whatif_start_frame:
+                chronological_violations += 1
+            prev_non_whatif_start_frame = max(prev_non_whatif_start_frame, int(source_start_frame))
 
         clip_start_local = resume_start_frame / float(fps)
         kf = _find_nearest_keyframe(keyframes, clip_start_abs_sec + local_target_sec) or {"players": []}
@@ -1070,6 +1098,8 @@ def build_director_v2_remotion_payload(
             if not pn:
                 pn = next((x for x in pass_nets if x.get("clock") == clock), pass_nets[0] if pass_nets else None)
             if pn:
+                if pn.get("top_options") and float(pn["top_options"][0].get("forward_gain", 0.0)) <= 0.0:
+                    backward_pass_lanes += 1
                 ctid = int(pn["carrier_track_id"])
                 cp = p_by_tid.get(ctid)
                 if cp:
@@ -1117,6 +1147,8 @@ def build_director_v2_remotion_payload(
         if "ghost_simulation" in layers:
             gh = next((g for g in ghosts if g.get("clock") == clock), ghosts[0] if ghosts else None)
             if gh:
+                if float(gh.get("forward_gain", 0.0)) <= 0.0:
+                    backward_pass_lanes += 1
                 dp = p_by_tid.get(int(gh["defender_track_id"]))
                 cp = p_by_tid.get(int(gh["carrier_track_id"]))
                 tp = p_by_tid.get(int(gh["target_track_id"]))
@@ -1210,24 +1242,25 @@ def build_director_v2_remotion_payload(
                     "mode": "both",
                     "accentColor": "#38BDF8",
                 }
-                # Subtle ring on the featured player inside the clean raw receipt shot
-                hui_match = next(
-                    (p for p in kf.get("players", []) if prof.get("name", "").lower() in str(p.get("name", "")).lower()),
-                    None,
-                )
-                if hui_match:
-                    hx, hy = _foot_xy_from_player(hui_match, src_w, src_h)
-                    hxp, hyp = _cover_pct(hx, hy, src_w, src_h)
-                    spotlight_actors.append(_attach_actor(
-                        int(hui_match["track_id"]),
-                        hxp,
-                        hyp,
-                        _compact_last_name_str(prof.get("name")),
-                        _safe_shirt_no(prof.get("shirt_no")),
-                        "#38BDF8",
-                        "carrier",
-                    ))
-                    spotlight_actors = apply_pill_cap_and_repulsion(spotlight_actors, max_pills=3, min_dy_px=34.0)
+                # Subtle ring on the featured player inside the clean raw receipt shot (skip over dimmed outro backdrop)
+                if backdrop_dim_opacity <= 0.0:
+                    hui_match = next(
+                        (p for p in kf.get("players", []) if prof.get("name", "").lower() in str(p.get("name", "")).lower()),
+                        None,
+                    )
+                    if hui_match:
+                        hx, hy = _foot_xy_from_player(hui_match, src_w, src_h)
+                        hxp, hyp = _cover_pct(hx, hy, src_w, src_h)
+                        spotlight_actors.append(_attach_actor(
+                            int(hui_match["track_id"]),
+                            hxp,
+                            hyp,
+                            _compact_last_name_str(prof.get("name")),
+                            _safe_shirt_no(prof.get("shirt_no")),
+                            "#38BDF8",
+                            "carrier",
+                        ))
+                        spotlight_actors = apply_pill_cap_and_repulsion(spotlight_actors, max_pills=3, min_dy_px=34.0)
 
         # Extract clean raw video media (Phase A pre-roll + Phase B freeze F + Phase C F+1 resume)
         if extract_media:
@@ -1318,6 +1351,7 @@ def build_director_v2_remotion_payload(
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.5,
             "captionBottomOffsetPx": int(caption_lift_px if has_lt else 0),
+            "backdropDimOpacity": round(float(backdrop_dim_opacity), 3),
             "chapterTimeline": chapter_timeline,
             "zoomTarget": zoom_target,
             "spotlightActors": spotlight_actors,
@@ -1362,9 +1396,13 @@ def build_director_v2_remotion_payload(
         "compositionId": "TacticalMasterclass",
         "metadata": {
             "engine": "director_b5_v2",
+            "storyboard_path": str(sb_path),
+            "director_mode": str(storyboard.get("source", "offline_tifo_director")),
             "raw_video_path": str(raw_video_path),
             "beats_count": len(segments),
             "total_duration_sec": round(timeline_cursor_sec, 2),
+            "chronological_violations": int(chronological_violations),
+            "backward_pass_lanes": int(backward_pass_lanes),
             "preflight_issues": preflight_issues,
         },
     }

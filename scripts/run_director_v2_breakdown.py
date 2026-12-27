@@ -32,14 +32,18 @@ from vision_pipeline.director_remotion_builder import (
     compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
 )
-from vision_pipeline.tactical_director import is_player_mentioned_in_narration
+from vision_pipeline.tactical_director import (
+    generate_chronological_clip_documentary,
+    is_player_mentioned_in_narration,
+    synthesize_storyboard_audio,
+)
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("run_director_v2_breakdown")
 
 
-def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
+def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = True) -> Dict[str, Any]:
     issues: List[str] = list(payload.get("metadata", {}).get("preflight_issues", []))
     overlays_seen = {"pass_network": False, "ghost_simulation": False, "stat_and_map_card": False}
     zero_badges = 0
@@ -105,7 +109,10 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if lbl and is_generic_role_label(lbl):
                     generic_pills += 1
 
+    meta_info = payload.get("metadata", {}) or {}
     max_overlap_sec = compute_max_post_freeze_overlap_sec(payload.get("segments", []), fps=30.0)
+    chronological_violations = int(meta_info.get("chronological_violations", 0))
+    backward_pass_lanes = int(meta_info.get("backward_pass_lanes", 0))
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
@@ -123,6 +130,10 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         issues.append(f"Found {broken_f_plus_1} continuous chapters violating resume_start_frame == freeze_frame + 1")
     if unmentioned_decorative_pills > 0:
         issues.append(f"Found {unmentioned_decorative_pills} unmentioned decorative text pills on non-trigger beats")
+    if require_chronological and chronological_violations > 0:
+        issues.append(f"Found {chronological_violations} chronological time-jump violations")
+    if backward_pass_lanes > 0:
+        issues.append(f"Found {backward_pass_lanes} backward primary pass/ghost lanes (forward_gain <= 0)")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -132,6 +143,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
     report = {
         "passed": len(issues) == 0,
         "issues": issues,
+        "director_mode": str(meta_info.get("director_mode", "unknown")),
+        "storyboard_path": str(meta_info.get("storyboard_path", "")),
         "overlays_seen": overlays_seen,
         "zero_badges": zero_badges,
         "dead_freezes": dead_freezes,
@@ -141,6 +154,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         "bad_banners": bad_banners,
         "broken_f_plus_1": broken_f_plus_1,
         "unmentioned_decorative_pills": unmentioned_decorative_pills,
+        "chronological_violations": chronological_violations,
+        "backward_pass_lanes": backward_pass_lanes,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
@@ -176,13 +191,15 @@ def export_preview_with_audio(src_mp4: Path, out_mp4: Path, target_max_mb: float
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render Milestone B5 final_breakdown_v2.mp4 via Remotion")
+    ap = argparse.ArgumentParser(description="Render Milestone T3/V3 chronological documentary via Remotion")
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--video", required=True)
+    ap.add_argument("--storyboard", default=None, help="Explicit storyboard JSON path (default: auto-generate chronological V3 clip documentary)")
+    ap.add_argument("--regen-director", action="store_true", help="Force regeneration of V3 clip documentary + Kokoro TTS audio")
     ap.add_argument("--docker-renders-dir", default=str(DEFAULT_DOCKER_RENDERS_DIR))
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
-    ap.add_argument("--final-name", default="final_breakdown_v2.mp4")
-    ap.add_argument("--preview-name", default="breakdown_v2_preview.mp4")
+    ap.add_argument("--final-name", default="final_breakdown_v4.mp4")
+    ap.add_argument("--preview-name", default="breakdown_v4_preview.mp4")
     ap.add_argument("--skip-render", action="store_true")
     args = ap.parse_args()
 
@@ -193,11 +210,33 @@ def main() -> int:
 
     ensure_local_docker_services(remotion_url=args.remotion_host)
 
+    if args.storyboard:
+        sb_path = Path(args.storyboard)
+    else:
+        sb_path = run_dir / "director_documentary_v3_clip.json"
+        audio_dir = run_dir / "director_audio_v3"
+        sb_data = generate_chronological_clip_documentary(
+            dossier_path=run_dir / "match_dossier.json",
+            enriched_path=run_dir / "tactical_analysis_enriched.json",
+            out_path=sb_path,
+            force_regenerate=args.regen_director,
+        )
+        director_src = str(sb_data.get("source", "offline_tifo_director"))
+        mode_tag = "gemini_2.5_flash" if "gemini" in director_src else "offline_tifo_director"
+        logger.info("[Director] Active director_mode=%s (storyboard=%s)", mode_tag, sb_path.name)
+        needs_tts = args.regen_director or any(
+            not b.get("audio_wav_path") or not Path(str(b["audio_wav_path"])).is_file()
+            for b in sb_data.get("beats", [])
+        )
+        if needs_tts:
+            synthesize_storyboard_audio(sb_path, audio_dir, voice="bm_george")
+
     payload = build_director_v2_remotion_payload(
         run_dir=run_dir,
         raw_video_path=raw_video,
         docker_renders_dir=renders_dir,
         extract_media=True,
+        storyboard_path=sb_path,
     )
     audit = run_preflight_audit(payload)
     if not audit["passed"]:
