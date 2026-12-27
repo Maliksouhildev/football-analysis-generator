@@ -495,3 +495,15 @@
   7. Meta-narration: **`meta_narration_hits_in_sb = []`** (`0` violations).
   8. Audio honesty: `max_post_whatif_sec = 2.6s`, `0` truncated Kokoro audio beats, `48000Hz 2ch AAC`.
 - **Verification**: `test_trajectory_physics.py` (`4/4` OK) + full 10-suite regression verified (`77/77` after `le_coach_documentary.json` regeneration).
+
+## Milestone A1: Deterministic Tactical Event Timeline & Kinematic Role Classifier
+- **Kinematic Tactical Event Timeline (`vision_pipeline/tactical_event_timeline.py` -> `tactical_event_timeline.json`)**:
+  - Built pure-NumPy velocity role classifier (`classify_defender_tactical_role`, `classify_defenders_around_carrier`) over `±0.4s` windows for all opposing outfielders within `< 14m` of the ball carrier:
+    - **`ACTIVE_PRESSER`**: Closing speed `>= 2.0 m/s`, angle `< 45°`, neither retreating toward own goal nor trailing from behind.
+    - **`CHASING_FROM_BEHIND`**: Trailing behind carrier's attacking vector while closing (`>= 1.2 m/s`, `< 60°`).
+    - **`RETREATING_SCREENING`**: Moving back toward own goal (`vx * opp_attack_dir > 0.4 m/s`) or screening forward passing lanes — NEVER counted as `ACTIVE_PRESSER`.
+  - Built marking & structural state detector (`detect_marking_and_structural_state`) identifying `MAN_MARKING` (`<= 3.5m` velocity-matched), `ZONAL_BLOCK` (compact horizontal line `std_x <= 3.5m`), and `MARKING_BREAKDOWN` (runner sprinting `>= 2.8 m/s` past a stationary `<= 1.2 m/s` defender).
+  - Built chronological WhoScored + tracker fusion (`build_tactical_event_timeline`, `export_tactical_event_timeline`) with safe actor naming (`format_safe_actor_label`: names ONLY `CERTAIN`/`PROBABLE`, neutral zone role like `"REA right winger"` for `UNKNOWN`) and mandatory `6.0s` **`verified_outcome`** (`PROGRESSION_SUCCESS`, `TURNOVER_LOST`, `SHOT_CREATED`, `RESET_BACKWARD`, `FOUL_STOPPAGE`) enforcing the hard rule that any possession flip within `6.0s` MUST be tagged `TURNOVER_LOST`.
+- **Verification (`tests/test_tactical_event_timeline.py`)**:
+  - Generated `output/screen_rec_171709_v13_prod/tactical_event_timeline.json` in **`78.2 ms` (`0` tokens)**: `6` sequences, `36` events, `11` true `ACTIVE_PRESSER` vs `103` `RETREATING_SCREENING` observations (`11:39` Valverde sequence accurately tagged `TURNOVER_LOST` with `0` active pressers; `12:02->12:22` Tchouaméni->Cucurella->Diomande accurately tagged `PROGRESSION_SUCCESS`).
+  - **`81/81` active unit & integration tests passing** across all 11 active suites (`tests/test_tactical_event_timeline.py` `4/4` in `0.095s`).
