@@ -319,3 +319,14 @@
   - Upgraded both live `gemini-2.5-flash` prompt (`PASS3_GEMINI_API_KEY`) and offline documentary director to follow `cause -> mistake -> consequence -> tactical fix` with `0` jargon violations (`"units"`, `"pitch units"`, `"Minute MM:SS"`, `"TRACK"`, `"ST<id>"`).
 - **Verification**:
   - Unit tests (`tests/test_tactical_brain.py` + all 6 prior suites): **`61/61` passing (`3.062s`)**.
+
+## Milestone V4: Rebuild Remotion & Full End-to-End `v3` Breakdown Proof
+- **Container Rebuild & Sync**: Synced all 5 TSX components (`DirectorBeatView.tsx`, `TacticalMasterclass.tsx`, `PassNetworkOverlay.tsx`, `GhostCounterfactualOverlay.tsx`, `StatAndMapCard.tsx`) to `remotion-server` & `cursor-mikow-remotion:/app/src`, rebuilt `/app/build`, restarted container (`HTTP 200`).
+- **Chrome Auto-Skip Hardening (`vision_pipeline/director_remotion_builder.py`)**: Measured exact Media Player / Snipping Tool semi-transparent overlay signature (`bot_v ~ 50-57, edges > 0.03, top_v ~ 39-41` vs clean grass `bot_v = 105.6, edges = 0.013, green = 0.998, top_v = 63.3`) and tightened `detect_bottom_chrome_skip_sec()` to require bright green bottom + clean top strip -> auto-skipped cleanly to **`6.70s`** (`0` Media Player / Snipping Tool frames from `t=0.0s`). Also added `--final-name` / `--preview-name` CLI flags to `scripts/run_director_v2_breakdown.py`.
+- **Rendered Outputs (`output/screen_rec_171709_v13_prod/`, `827.6s` total)**:
+  - `final_breakdown_v3.mp4`: **`64.48 MB`** (`1920x1080` `30fps` H.264, `48kHz` stereo AAC Kokoro `bm_george`, `71.36s`).
+  - `breakdown_v3_preview.mp4`: **`7.75 MB`** (`1280x720` H.264 `crf=28` `+faststart`, keeping **AAC `48kHz` stereo audio**).
+- **6-Gate Visual & Automated Verification**:
+  - `61/61` unit tests passing; pre-flight `passed=true`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `dead_freezes=0`, `generic_pills=0`, `max_concurrent_pills=2`, `missing_trajectories=0`, `bad_banners=0`, `zero_badges=0`.
+  - Visual frames verified: `v3clean_t05.jpg` (zero Media Player chrome, top-center pill clearing `BAR 0 / RMA 0`, repelled `16 KONATÉ` + `11 RAPHINHA`), `v3clean_t45.jpg` (per-frame tracked `KONATÉ` & `RAPHINHA` 500px across pitch, banner cleanly dismissed), `v3_b2_press_clean.jpg` (`8 VALVERDE` + `2 CANCELO` only, ring-only unknown pressers), `v3_b2_resume.jpg` (seamless `F+1` resume), `v3_b3_passnet.jpg` (pixel-locked TacticAI pass network), `v3_b4_rewind.jpg` + `v3_b4_ghost.jpg` (`« WHAT-IF SIMULATION` + sliding `GHOST CANCELO (+3.5m)` `99% -> 0%`), `v3clean_b5.jpg` (`#4 Dean Huijsen` `6/7 (86%)` stat + heatmap/pass map card).
+  - Entity alignment: `100%` enforced in V3 `director_documentary_v3.json` (`7` chapters, `27` beats, `~7.3 min`, `0` violations).

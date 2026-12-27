@@ -216,14 +216,17 @@ def detect_bottom_chrome_skip_sec(
         green_ratio = float(np.mean((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] >= 40)))
         edges = cv2.Canny(gray, 80, 180)
         edge_density = float(np.mean(edges > 0))
-        # Clean pitch grass bottom strip has green turf and low UI icon edge density
-        if green_ratio >= 0.45 and mean_v >= 45.0 and edge_density <= 0.045:
+        # Semi-transparent Media Player / Snipping Tool darkens the bottom strip (V~50-57, edges>0.03)
+        # Clean uncovered pitch grass is bright green (V>=72, green>=0.80, edges<=0.025) and top strip isn't a dark titlebar
+        top_strip = frame[0:max(1, int(h * 0.035)), :]
+        top_v = float(np.mean(cv2.cvtColor(top_strip, cv2.COLOR_BGR2GRAY)))
+        if green_ratio >= 0.80 and mean_v >= 72.0 and edge_density <= 0.025 and top_v >= 48.0:
             chosen = t
             found_clean = True
             break
         t += step_sec
     cap.release()
-    return round(chosen if found_clean else max(min_skip_sec, 4.2), 2)
+    return round(chosen if found_clean else max(min_skip_sec, 6.5), 2)
 
 
 def _load_dense_track_samples(
@@ -725,7 +728,7 @@ def build_director_v2_remotion_payload(
                 for k_item in keyframes:
                     if any(low_pn in str(p.get("name", "")).lower() for p in k_item.get("players", [])):
                         kf_loc = int(round((float(k_item.get("abs_sec", clip_start_abs_sec)) - clip_start_abs_sec) * fps))
-                        player_cand_frames.append(max(min_clean_frame, kf_loc - int(round(3.0 * fps))))
+                        player_cand_frames.append(max(min_clean_frame, kf_loc - int(round(6.0 * fps))))
                 t_abs_sec = _find_best_in_clip_player_sec(keyframes, p_name, clip_start_abs_sec + 52.0)
             else:
                 t_abs_sec = clip_start_abs_sec + clean_start_local_sec + 1.0
@@ -840,7 +843,11 @@ def build_director_v2_remotion_payload(
             # Continuous play chapter (setup 1.2x or receipt 1.0x), placed in a clean non-overlapping slot
             video_speed = 1.2 if mode == "speed_1.4x" else 1.0
             req_src_f = int(round(seg_sec_exact * video_speed * fps))
-            pref_start = min_clean_frame if mode == "speed_1.4x" else max(min_clean_frame, target_frame - int(round(2.0 * fps)))
+            if player_cand_frames:
+                # For receipt chapters, prefer placing the featured player squarely inside [s, e]
+                pref_start = max(min_clean_frame, player_cand_frames[0])
+            else:
+                pref_start = min_clean_frame if mode == "speed_1.4x" else max(min_clean_frame, target_frame - int(round(2.0 * fps)))
             rs_f, re_f = _find_non_overlapping_window(
                 preferred_start_f=pref_start,
                 span_frames=req_src_f,

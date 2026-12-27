@@ -171,6 +171,8 @@ def main() -> int:
     ap.add_argument("--video", required=True)
     ap.add_argument("--docker-renders-dir", default=str(DEFAULT_DOCKER_RENDERS_DIR))
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
+    ap.add_argument("--final-name", default="final_breakdown_v2.mp4")
+    ap.add_argument("--preview-name", default="breakdown_v2_preview.mp4")
     ap.add_argument("--skip-render", action="store_true")
     args = ap.parse_args()
 
@@ -209,15 +211,15 @@ def main() -> int:
     if not host_mp4 or not host_mp4.is_file():
         raise RuntimeError(f"Could not locate rendered MP4 on host from container path: {out_container}")
 
-    final_mp4 = run_dir / "final_breakdown_v2.mp4"
+    final_mp4 = run_dir / args.final_name
     shutil.copy2(host_mp4, final_mp4)
     final_mb = final_mp4.stat().st_size / (1024 * 1024)
 
-    preview_mp4 = run_dir / "breakdown_v2_preview.mp4"
+    preview_mp4 = run_dir / args.preview_name
     prev_mb = export_preview_with_audio(final_mp4, preview_mp4, target_max_mb=12.0)
 
     logger.info(
-        "[DONE] B5 rendered in %.1fs | final=%.2f MB (%s) | preview=%.2f MB (%s)",
+        "[DONE] Rendered in %.1fs | final=%.2f MB (%s) | preview=%.2f MB (%s)",
         time.time() - t0,
         final_mb,
         final_mp4,
