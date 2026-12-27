@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.run_tactical_breakdown import _dispatch_and_poll_remotion, ensure_local_docker_services
 from vision_pipeline.director_remotion_builder import (
     build_director_v2_remotion_payload,
+    compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
 )
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
@@ -46,9 +47,14 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
     max_concurrent_pills = 0
     missing_trajectories = 0
     bad_banners = 0
+    broken_f_plus_1 = 0
 
     for seg in payload.get("segments", []):
         dd = seg.get("director_data") or {}
+        ct = dd.get("chapterTimeline") or {}
+        if ct.get("isContinuousChapter"):
+            if ct.get("freezeFrame") is None or int(ct.get("resumeStartFrame", -1)) != int(ct["freezeFrame"]) + 1:
+                broken_f_plus_1 += 1
         if dd.get("passNetwork"):
             overlays_seen["pass_network"] = True
             pn_c = (dd["passNetwork"].get("carrier") or {}).get("label", "")
@@ -66,8 +72,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
             overlays_seen["stat_and_map_card"] = True
         if dd.get("chapterBannerPosition") != "top-center":
             bad_banners += 1
-        if dd.get("playbackMode") == "freeze":
-            if (dd.get("freezeFrames", 0) > 135) or not dd.get("visualLayers"):
+        if dd.get("playbackMode") == "freeze" or int(dd.get("freezeFrames", 0)) > 0:
+            if (int(dd.get("freezeFrames", 0)) > 135) or not dd.get("visualLayers"):
                 dead_freezes += 1
         actors = dd.get("spotlightActors") or []
         shown = 0
@@ -92,6 +98,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if lbl and is_generic_role_label(lbl):
                     generic_pills += 1
 
+    max_overlap_sec = compute_max_post_freeze_overlap_sec(payload.get("segments", []), fps=30.0)
+
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
     if dead_freezes > 0:
@@ -104,6 +112,10 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         issues.append(f"Found {missing_trajectories} moving spotlight actors missing per-frame trajectory")
     if bad_banners > 0:
         issues.append(f"Found {bad_banners} non-top-center chapter banners")
+    if broken_f_plus_1 > 0:
+        issues.append(f"Found {broken_f_plus_1} continuous chapters violating resume_start_frame == freeze_frame + 1")
+    if max_overlap_sec > 2.0:
+        issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
         if not ok:
             issues.append(f"Missing required overlay: {k}")
@@ -118,6 +130,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         "max_concurrent_pills": max_concurrent_pills,
         "missing_trajectories": missing_trajectories,
         "bad_banners": bad_banners,
+        "broken_f_plus_1": broken_f_plus_1,
+        "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
     }

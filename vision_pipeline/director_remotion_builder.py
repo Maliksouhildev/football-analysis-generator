@@ -320,24 +320,177 @@ def _build_per_frame_trajectory(
     playback_speed: float,
     freeze_frames: int = 0,
     freeze_abs_sec: Optional[float] = None,
+    pre_roll_frames: int = 0,
+    pre_roll_speed: float = 1.0,
+    pre_start_abs_sec: Optional[float] = None,
+    resume_start_abs_sec: Optional[float] = None,
+    resume_slowmo_sec: float = 0.0,
+    resume_slowmo_speed: float = 0.55,
+    resume_normal_speed: float = 1.0,
 ) -> List[List[float]]:
     """
     Produces a per-composition-frame `[[xPct, yPct], ...]` trajectory array aligned 1:1
-    with rendered video playback (`freeze_frames` hold followed by `playback_speed` progression).
+    with 3-phase continuous chapter playback:
+      - Phase A (`0 .. pre_roll_frames`): `[pre_start_abs_sec -> freeze_abs_sec]` at `pre_roll_speed`
+      - Phase B (`pre_roll_frames .. pre_roll_frames + freeze_frames`): locked at `freeze_abs_sec`
+      - Phase C (`>= pre_roll_frames + freeze_frames`): resumes from `resume_start_abs_sec` (`F+1`)
+        at `resume_slowmo_speed` for `resume_slowmo_sec`, then transitions smoothly to `resume_normal_speed`.
     """
     traj: List[List[float]] = []
     anchor_t = float(freeze_abs_sec if freeze_abs_sec is not None else clip_start_abs_sec)
     anchor_xy = _interpolate_track_pct(track_rows, anchor_t, fallback_xy)
+    pre_t0 = float(pre_start_abs_sec if pre_start_abs_sec is not None else clip_start_abs_sec)
+    res_t0 = float(resume_start_abs_sec if resume_start_abs_sec is not None else clip_start_abs_sec)
+    slow_out_f = int(round(max(0.0, float(resume_slowmo_sec)) * float(fps)))
+
     for f_i in range(int(seg_frames)):
-        if f_i < int(freeze_frames):
+        if f_i < int(pre_roll_frames):
+            t_abs = pre_t0 + (float(f_i) / max(1.0, float(fps))) * float(pre_roll_speed)
+            xp, yp = _interpolate_track_pct(track_rows, t_abs, anchor_xy)
+            traj.append([xp, yp])
+        elif f_i < int(pre_roll_frames) + int(freeze_frames):
             traj.append([anchor_xy[0], anchor_xy[1]])
         else:
-            # `<OffthreadVideo>` runs continuously from composition frame 0, so post-freeze
-            # time matches `f_i / fps * playback_speed`.
-            t_abs = clip_start_abs_sec + (float(f_i) / max(1.0, float(fps))) * float(playback_speed)
+            rf = f_i - (int(pre_roll_frames) + int(freeze_frames))
+            if slow_out_f > 0:
+                if rf < slow_out_f:
+                    t_abs = res_t0 + (float(rf) / max(1.0, float(fps))) * float(resume_slowmo_speed)
+                else:
+                    slow_src = (float(slow_out_f) / max(1.0, float(fps))) * float(resume_slowmo_speed)
+                    norm_src = (float(rf - slow_out_f) / max(1.0, float(fps))) * float(resume_normal_speed)
+                    t_abs = res_t0 + slow_src + norm_src
+            else:
+                t_abs = res_t0 + (float(rf) / max(1.0, float(fps))) * float(playback_speed)
             xp, yp = _interpolate_track_pct(track_rows, t_abs, anchor_xy)
             traj.append([xp, yp])
     return traj
+
+
+def _extract_continuous_resume_subclip(
+    raw_video_path: Path,
+    resume_start_frame: int,
+    resume_out_sec: float,
+    slowmo_out_sec: float,
+    slowmo_speed: float,
+    normal_speed: float,
+    out_mp4: Path,
+    fps: int = 30,
+) -> float:
+    """
+    Extracts Phase C seamless consequence resume starting at EXACTLY `resume_start_frame`
+    (`F + 1`): plays `slowmo_out_sec` at `slowmo_speed` (0.55x) then transitions cleanly
+    into `normal_speed` (1.0x) with zero jump and zero duplicate frames.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to extract continuous resume sub-clips.")
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    start_sec = float(resume_start_frame) / max(1.0, float(fps))
+    slow_out = max(0.0, min(float(slowmo_out_sec), float(resume_out_sec)))
+    norm_out = max(0.0, float(resume_out_sec) - slow_out)
+    slow_src = slow_out * float(slowmo_speed)
+    norm_src = norm_out * float(normal_speed)
+    total_src = max(0.5, slow_src + norm_src + 0.5)
+
+    if slow_out <= 0.05 or norm_out <= 0.05:
+        spd = float(slowmo_speed) if slow_out > 0.05 else float(normal_speed)
+        return _extract_speed_ramped_subclip(
+            raw_video_path=raw_video_path,
+            clip_start_sec=start_sec,
+            raw_dur_sec=total_src,
+            target_out_sec=float(resume_out_sec) + 0.25,
+            playback_speed=spd,
+            out_mp4=out_mp4,
+            fps=fps,
+        )
+
+    fc = (
+        f"[0:v]trim=start=0:duration={slow_src:.4f},setpts=(PTS-STARTPTS)/{slowmo_speed:.4f},fps={int(fps)}[v1];"
+        f"[0:v]trim=start={slow_src:.4f}:duration={norm_src + 0.4:.4f},setpts=(PTS-STARTPTS)/{normal_speed:.4f},fps={int(fps)}[v2];"
+        f"[v1][v2]concat=n=2:v=1:a=0,tpad=stop_mode=clone:stop_duration=0.6,format=yuv420p[vout]"
+    )
+    cmd = [
+        ffmpeg, "-y",
+        "-ss", f"{max(0.0, start_sec):.4f}",
+        "-i", str(raw_video_path),
+        "-t", f"{total_src + 0.5:.4f}",
+        "-filter_complex", fc,
+        "-map", "[vout]",
+        "-t", f"{float(resume_out_sec) + 0.25:.3f}",
+        "-an",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0 or not out_mp4.is_file():
+        raise RuntimeError(f"FFmpeg continuous resume failed for {out_mp4.name}: {res.stderr[-400:]}")
+    return float(resume_out_sec)
+
+
+def _find_non_overlapping_window(
+    preferred_start_f: int,
+    span_frames: int,
+    used_intervals: List[Tuple[int, int]],
+    min_frame: int,
+    max_frame: int,
+    candidate_frames: Optional[List[int]] = None,
+) -> Tuple[int, int]:
+    """
+    Finds a clean `[s, e]` source window of length `span_frames` inside `[min_frame, max_frame]`
+    with minimal (ideally 0) overlap against previously allocated `used_intervals`.
+    """
+    def _overlap(a0: int, a1: int) -> int:
+        tot = 0
+        for u0, u1 in used_intervals:
+            ov = min(a1, u1) - max(a0, u0)
+            if ov > 0:
+                tot += ov
+        return tot
+
+    span = max(30, min(int(span_frames), max(30, max_frame - min_frame)))
+    probes: List[int] = []
+    for c in [preferred_start_f] + (candidate_frames or []):
+        s = max(min_frame, min(max_frame - span, int(c)))
+        probes.append(s)
+    # Also scan every 15 frames across the clip to guarantee a zero-overlap slot if one exists
+    for s in range(min_frame, max(min_frame + 1, max_frame - span + 1), 15):
+        probes.append(s)
+
+    best_s = probes[0]
+    best_score = (10**9, 10**9)
+    for s in probes:
+        ov = _overlap(s, s + span)
+        dist = abs(s - preferred_start_f)
+        sc = (ov, dist)
+        if sc < best_score:
+            best_score = sc
+            best_s = s
+            if ov == 0 and dist <= 60:
+                break
+    return best_s, min(max_frame, best_s + span)
+
+
+def compute_max_post_freeze_overlap_sec(segments: List[Dict[str, Any]], fps: float = 30.0) -> float:
+    """
+    Computes the maximum pairwise temporal overlap (in seconds) across all rendered
+    moving/post-freeze source spans `[resumeStartFrame, sourceEndFrame]`.
+    """
+    spans: List[Tuple[int, int]] = []
+    for seg in segments:
+        ct = (seg.get("director_data") or {}).get("chapterTimeline") or {}
+        rs = ct.get("resumeStartFrame")
+        re_f = ct.get("sourceEndFrame")
+        if rs is not None and re_f is not None and int(re_f) > int(rs):
+            spans.append((int(rs), int(re_f)))
+    max_ov_f = 0
+    for i in range(len(spans)):
+        for j in range(i + 1, len(spans)):
+            ov = min(spans[i][1], spans[j][1]) - max(spans[i][0], spans[j][0])
+            if ov > max_ov_f:
+                max_ov_f = ov
+    return round(max_ov_f / max(1.0, float(fps)), 3)
 
 
 def _find_nearest_keyframe(keyframes: List[Dict[str, Any]], target_abs_sec: float) -> Optional[Dict[str, Any]]:
@@ -518,6 +671,14 @@ def build_director_v2_remotion_payload(
     }
 
     preflight_issues: List[str] = []
+    cut_frame = int(meta.get("cut_frame", int(round(clip_total_sec * fps))))
+    min_clean_frame = int(round(clean_start_local_sec * fps))
+    max_src_frame = max(min_clean_frame + 60, cut_frame - 2)
+    used_source_intervals: List[Tuple[int, int]] = []
+    prev_chapter_freeze_frame: Optional[int] = None
+    prev_chapter_freeze_abs_sec: Optional[float] = None
+    prev_chapter_end_frame: Optional[int] = None
+    prev_chapter_freeze_url: Optional[str] = None
 
     for idx, beat in enumerate(beats, 1):
         bid = str(beat["beat_id"])
@@ -533,62 +694,172 @@ def build_director_v2_remotion_payload(
         if j_hits:
             preflight_issues.append(f"{bid}: jargon={j_hits}")
 
-        # Exact audio-locked duration (never truncate Kokoro TTS!)
+        # Strict audio-locked duration (never truncate Kokoro TTS!)
         wav_src = Path(str(beat.get("audio_wav_path", "")))
         aud_sec = float(beat.get("audio_duration_sec", 0.0))
-        seg_sec = float(beat.get("segment_duration_sec", 0.0))
-        if seg_sec < aud_sec + 0.30:
-            seg_sec = aud_sec + 0.45
-        seg_frames = int(math.ceil(seg_sec * fps))
+        min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(float(beat.get("segment_duration_sec", 5.0)) * fps))
+        seg_frames = max(min_locked_frames, int(math.ceil(float(beat.get("segment_duration_sec", 0.0)) * fps)))
         seg_sec_exact = seg_frames / float(fps)
 
         if seg_sec_exact < aud_sec + 0.30:
             preflight_issues.append(f"{bid}: seg_dur {seg_sec_exact:.3f} < wav {aud_sec:.3f} + 0.30")
 
-        # Resolve playback speed & freeze cap (<= 4.5s ONLY with active graphic)
-        if mode == "speed_1.4x":
-            video_speed = 1.4
-            freeze_frames = 0
-        elif mode == "slowmo_0.4x":
-            video_speed = 0.40
-            # Brief <= 4.4s anchor freeze for pass_network so rings lock pixel-exact onto cleats before slow-mo rolls
-            freeze_frames = int(round(4.4 * fps)) if "pass_network" in layers else 0
-        elif mode == "freeze":
-            video_speed = 0.40
-            f_cap = min(4.5, float(beat.get("freeze_max_sec", 4.2)))
-            freeze_frames = int(round(f_cap * fps)) if layers else 0
-            if freeze_frames > int(round(4.5 * fps)):
-                preflight_issues.append(f"{bid}: freeze exceeds 4.5s")
-        else:
-            video_speed = 1.0
-            freeze_frames = 0
+        # Detect if this beat is a WHAT-IF SIMULATION following the previous chapter's freeze frame
+        is_what_if_rewind = (
+            "ghost_simulation" in layers
+            and prev_chapter_freeze_frame is not None
+            and prev_chapter_freeze_abs_sec is not None
+            and abs(t_abs_sec - prev_chapter_freeze_abs_sec) <= 2.5
+        )
+        is_continuous_chapter = (
+            not is_what_if_rewind
+            and (mode == "freeze" or "pass_network" in layers or "press_zone" in layers)
+        )
 
-        # Map beat timestamp safely inside our clean raw video [clip_start_abs_sec, clip_end_abs_sec]
+        # Resolve target timestamp safely inside [clip_start_abs_sec, clip_end_abs_sec]
+        player_cand_frames: List[int] = []
         if t_abs_sec < clip_start_abs_sec or t_abs_sec > clip_end_abs_sec - 2.0:
             p_name = str(focus.get("player_name", ""))
             if p_name:
-                t_abs_sec = _find_best_in_clip_player_sec(keyframes, p_name, clip_start_abs_sec + 60.0)
+                low_pn = p_name.strip().lower()
+                for k_item in keyframes:
+                    if any(low_pn in str(p.get("name", "")).lower() for p in k_item.get("players", [])):
+                        kf_loc = int(round((float(k_item.get("abs_sec", clip_start_abs_sec)) - clip_start_abs_sec) * fps))
+                        player_cand_frames.append(max(min_clean_frame, kf_loc - int(round(3.0 * fps))))
+                t_abs_sec = _find_best_in_clip_player_sec(keyframes, p_name, clip_start_abs_sec + 52.0)
             else:
-                t_abs_sec = clip_start_abs_sec + 5.0
+                t_abs_sec = clip_start_abs_sec + clean_start_local_sec + 1.0
 
-        local_target_sec = max(0.0, min(clip_total_sec - 3.0, t_abs_sec - clip_start_abs_sec))
-        raw_need_sec = min(clip_total_sec - local_target_sec, max(4.0, seg_sec_exact * video_speed + 0.6))
-        if mode == "speed_1.4x":
-            # Skip raw Media Player overlay bar using auto-detected clean timestamp (>= 2.2s)
-            clip_start_local = max(clean_start_local_sec, local_target_sec - 0.5)
-            local_target_sec = clip_start_local + 1.0
-            raw_need_sec = min(clip_total_sec - clip_start_local, max(8.0, seg_sec_exact * 1.4))
-        elif mode == "normal_1.0x":
-            # Frame player cleanly mid-shot
-            clip_start_local = max(0.0, min(clip_total_sec - 12.0, local_target_sec - 2.0))
-            raw_need_sec = min(clip_total_sec - clip_start_local, seg_sec_exact)
+        local_target_sec = max(clean_start_local_sec, min(clip_total_sec - 3.0, t_abs_sec - clip_start_abs_sec))
+        target_frame = max(min_clean_frame, min(max_src_frame - 30, int(round(local_target_sec * fps))))
+
+        # Determine exact 3-phase continuous chapter timing (`Phase A -> F -> F+1 -> Phase C`)
+        clip_name = f"b5_{bid}.mp4"
+        pre_clip_name = f"b5_{bid}_pre.mp4"
+        freeze_name = f"b5_{bid}_freeze.jpg"
+        audio_name = f"b5_{bid}.wav"
+
+        pre_roll_frames = 0
+        pre_roll_speed = 1.0
+        rewind_flash_frames = 0
+        freeze_frames = 0
+        resume_frames = seg_frames
+        resume_slowmo_sec = 0.0
+        resume_slowmo_speed = 0.55
+        resume_normal_speed = 1.0
+        video_speed = 1.0
+
+        source_start_frame = target_frame
+        freeze_frame_idx: Optional[int] = None
+        resume_start_frame = target_frame
+        source_end_frame = min(max_src_frame, target_frame + seg_frames)
+        freeze_url: Optional[str] = None
+        pre_roll_url: Optional[str] = None
+
+        if is_continuous_chapter:
+            # Phase B: Sharpest Laplacian freeze within +-4 frames of decision point (<= 4.5s ONLY with graphic)
+            if extract_media:
+                best_f, lap_v = _extract_sharp_freeze_jpg(raw_video_path, target_frame, assets_frames / freeze_name, window=4)
+                logger.info("[V2] %s sharpest freeze F=%d (+-4f, Laplacian=%.1f)", bid, best_f, lap_v)
+                freeze_frame_idx = int(best_f)
+            else:
+                freeze_frame_idx = int(target_frame)
+            freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+
+            # Phase A: Context build-up [t_start -> F] at 1.0x (or 1.2x if routine), zero overlap with prior chapters
+            pre_roll_speed = 1.0 if "press_zone" in layers else 1.2
+            desired_pre_f = int(round(2.2 * fps))
+            # Respect available frames before F and avoid overlapping earlier used intervals
+            earliest_after_prev = max(
+                [min_clean_frame] + [u1 + 2 for (_u0, u1) in used_source_intervals if u1 < freeze_frame_idx]
+            )
+            avail_pre_src = max(0, freeze_frame_idx - earliest_after_prev)
+            pre_src_f = min(avail_pre_src, int(round(desired_pre_f * pre_roll_speed)))
+            pre_roll_frames = max(0, int(round(pre_src_f / max(0.5, pre_roll_speed))))
+            source_start_frame = max(min_clean_frame, freeze_frame_idx - pre_src_f)
+            if pre_roll_frames >= 12:
+                pre_roll_url = f"{asset_base_url}/clips/{pre_clip_name}"
+            else:
+                pre_roll_frames = 0
+                source_start_frame = freeze_frame_idx
+
+            f_cap = min(4.5, float(beat.get("freeze_max_sec", 4.2))) if mode == "freeze" else 4.4
+            freeze_frames = min(int(round(4.5 * fps)), int(round(f_cap * fps))) if layers else 0
+            if freeze_frames > int(round(4.5 * fps)):
+                preflight_issues.append(f"{bid}: freeze exceeds 4.5s")
+
+            # Phase C: Seamless consequence resume starting at EXACTLY F + 1 (0.55x for 2s -> 1.0x)
+            resume_start_frame = int(freeze_frame_idx) + 1
+            resume_frames = max(0, seg_frames - pre_roll_frames - freeze_frames)
+            resume_out_sec = resume_frames / float(fps)
+            resume_slowmo_sec = min(2.0, resume_out_sec)
+            slow_src_f = int(round(resume_slowmo_sec * resume_slowmo_speed * fps))
+            norm_src_f = int(round(max(0.0, resume_out_sec - resume_slowmo_sec) * resume_normal_speed * fps))
+            source_end_frame = min(max_src_frame, resume_start_frame + max(1, slow_src_f + norm_src_f))
+            video_speed = resume_normal_speed
+            local_target_sec = freeze_frame_idx / float(fps)
+
+            prev_chapter_freeze_frame = freeze_frame_idx
+            prev_chapter_freeze_abs_sec = clip_start_abs_sec + (freeze_frame_idx / float(fps))
+            prev_chapter_end_frame = source_end_frame
+            prev_chapter_freeze_url = freeze_url
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
+        elif is_what_if_rewind:
+            # Labeled WHAT-IF SIMULATION: 0.3s quick rewind flash -> 4.2s Ghost freeze on F -> forward (ZERO replay!)
+            rewind_flash_frames = int(round(0.3 * fps))
+            freeze_frame_idx = int(prev_chapter_freeze_frame)
+            freeze_frames = min(int(round(4.5 * fps)), int(round(min(4.2, float(beat.get("freeze_max_sec", 4.2))) * fps)))
+            freeze_url = prev_chapter_freeze_url or f"{asset_base_url}/frames/{freeze_name}"
+            if extract_media and not (assets_frames / freeze_name).is_file():
+                _extract_sharp_freeze_jpg(raw_video_path, freeze_frame_idx, assets_frames / freeze_name, window=0)
+                freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+
+            # Step strictly FORWARD past previous chapter end frame so post-freeze overlap == 0.0s!
+            resume_frames = max(0, seg_frames - rewind_flash_frames - freeze_frames)
+            resume_out_sec = resume_frames / float(fps)
+            preferred_fwd = min(max_src_frame - 60, int(prev_chapter_end_frame or freeze_frame_idx) + 1)
+            avail_fwd = max(30, max_src_frame - preferred_fwd)
+            # Match speed gently so forward footage covers remaining narration without looping or duplicating Beat 3
+            video_speed = _clamp((avail_fwd / float(fps)) / max(1.0, resume_out_sec), 0.55, 1.0)
+            req_src_f = max(30, int(round(resume_out_sec * video_speed * fps)))
+            rs_f, re_f = _find_non_overlapping_window(
+                preferred_start_f=preferred_fwd,
+                span_frames=min(avail_fwd, req_src_f),
+                used_intervals=used_source_intervals,
+                min_frame=min_clean_frame,
+                max_frame=max_src_frame,
+            )
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            local_target_sec = freeze_frame_idx / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
         else:
-            clip_start_local = local_target_sec
-            raw_need_sec = min(clip_total_sec - clip_start_local, max(5.0, seg_sec_exact * video_speed + 0.8))
+            # Continuous play chapter (setup 1.2x or receipt 1.0x), placed in a clean non-overlapping slot
+            video_speed = 1.2 if mode == "speed_1.4x" else 1.0
+            req_src_f = int(round(seg_sec_exact * video_speed * fps))
+            pref_start = min_clean_frame if mode == "speed_1.4x" else max(min_clean_frame, target_frame - int(round(2.0 * fps)))
+            rs_f, re_f = _find_non_overlapping_window(
+                preferred_start_f=pref_start,
+                span_frames=req_src_f,
+                used_intervals=used_source_intervals,
+                min_frame=min_clean_frame,
+                max_frame=max_src_frame,
+                candidate_frames=player_cand_frames,
+            )
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            local_target_sec = (rs_f + min(int(round(3.0 * fps)), max(0, (re_f - rs_f) // 2))) / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
 
+        clip_start_local = resume_start_frame / float(fps)
         kf = _find_nearest_keyframe(keyframes, clip_start_abs_sec + local_target_sec) or {"players": []}
         p_by_tid = {int(p["track_id"]): p for p in kf.get("players", [])}
-        clip_abs_start = clip_start_abs_sec + clip_start_local
+        pre_abs_start = clip_start_abs_sec + (source_start_frame / float(fps))
+        res_abs_start = clip_start_abs_sec + (resume_start_frame / float(fps))
         anchor_abs_sec = clip_start_abs_sec + local_target_sec
 
         def _attach_actor(
@@ -605,12 +876,19 @@ def build_director_v2_remotion_payload(
             traj = _build_per_frame_trajectory(
                 track_rows=t_rows,
                 fallback_xy=(xp, yp),
-                clip_start_abs_sec=clip_abs_start,
+                clip_start_abs_sec=res_abs_start,
                 seg_frames=seg_frames,
                 fps=float(fps),
                 playback_speed=video_speed,
-                freeze_frames=freeze_frames,
+                freeze_frames=freeze_frames + rewind_flash_frames,
                 freeze_abs_sec=anchor_abs_sec,
+                pre_roll_frames=pre_roll_frames,
+                pre_roll_speed=pre_roll_speed,
+                pre_start_abs_sec=pre_abs_start,
+                resume_start_abs_sec=res_abs_start,
+                resume_slowmo_sec=resume_slowmo_sec,
+                resume_slowmo_speed=resume_slowmo_speed,
+                resume_normal_speed=resume_normal_speed,
             )
             return {
                 "trackId": int(tid),
@@ -866,30 +1144,59 @@ def build_director_v2_remotion_payload(
                     ))
                     spotlight_actors = apply_pill_cap_and_repulsion(spotlight_actors, max_pills=3, min_dy_px=34.0)
 
-        # Extract clean raw video media, sharpest freeze JPG, and copy Kokoro WAV
-        clip_name = f"b5_{bid}.mp4"
-        freeze_name = f"b5_{bid}_freeze.jpg"
-        audio_name = f"b5_{bid}.wav"
-        freeze_url = None
+        # Extract clean raw video media (Phase A pre-roll + Phase B freeze F + Phase C F+1 resume)
         if extract_media:
-            _extract_speed_ramped_subclip(
-                raw_video_path=raw_video_path,
-                clip_start_sec=clip_start_local,
-                raw_dur_sec=raw_need_sec,
-                target_out_sec=seg_sec_exact + 0.35,
-                playback_speed=video_speed,
-                out_mp4=assets_clips / clip_name,
-                fps=fps,
-            )
-            if mode == "freeze" or "pass_network" in layers:
-                target_f = int(round(local_target_sec * fps))
-                best_f, lap_v = _extract_sharp_freeze_jpg(raw_video_path, target_f, assets_frames / freeze_name, window=6)
-                logger.info("[B5] %s sharpest freeze f=%d (Laplacian=%.1f)", bid, best_f, lap_v)
-                freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+            if is_continuous_chapter:
+                if pre_roll_frames >= 12 and pre_roll_url:
+                    _extract_speed_ramped_subclip(
+                        raw_video_path=raw_video_path,
+                        clip_start_sec=source_start_frame / float(fps),
+                        raw_dur_sec=max(0.4, (int(freeze_frame_idx) - source_start_frame) / float(fps)),
+                        target_out_sec=(pre_roll_frames / float(fps)) + 0.15,
+                        playback_speed=pre_roll_speed,
+                        out_mp4=assets_clips / pre_clip_name,
+                        fps=fps,
+                    )
+                _extract_continuous_resume_subclip(
+                    raw_video_path=raw_video_path,
+                    resume_start_frame=resume_start_frame,
+                    resume_out_sec=max(0.5, resume_frames / float(fps)),
+                    slowmo_out_sec=resume_slowmo_sec,
+                    slowmo_speed=resume_slowmo_speed,
+                    normal_speed=resume_normal_speed,
+                    out_mp4=assets_clips / clip_name,
+                    fps=fps,
+                )
+            else:
+                _extract_speed_ramped_subclip(
+                    raw_video_path=raw_video_path,
+                    clip_start_sec=resume_start_frame / float(fps),
+                    raw_dur_sec=max(1.0, (source_end_frame - resume_start_frame) / float(fps)),
+                    target_out_sec=max(0.5, resume_frames / float(fps)) + 0.30,
+                    playback_speed=video_speed,
+                    out_mp4=assets_clips / clip_name,
+                    fps=fps,
+                )
             if wav_src.is_file():
                 shutil.copy2(wav_src, assets_audio / audio_name)
-        elif mode == "freeze" or "pass_network" in layers:
-            freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+
+        chapter_timeline: Dict[str, Any] = {
+            "isContinuousChapter": bool(is_continuous_chapter),
+            "isWhatIfRewind": bool(is_what_if_rewind),
+            "whatIfLabel": "WHAT-IF SIMULATION" if is_what_if_rewind else None,
+            "sourceStartFrame": int(source_start_frame),
+            "freezeFrame": int(freeze_frame_idx) if freeze_frame_idx is not None else None,
+            "resumeStartFrame": int(resume_start_frame),
+            "sourceEndFrame": int(source_end_frame),
+            "preRollFrames": int(pre_roll_frames),
+            "rewindFlashFrames": int(rewind_flash_frames),
+            "freezeFrames": int(freeze_frames),
+            "resumeFrames": int(resume_frames),
+            "preRollSpeed": float(pre_roll_speed),
+            "resumeSlowmoSec": round(float(resume_slowmo_sec), 3),
+            "resumeSlowmoSpeed": float(resume_slowmo_speed),
+            "resumeNormalSpeed": float(resume_normal_speed),
+        }
 
         director_data: Dict[str, Any] = {
             "beatId": bid,
@@ -899,14 +1206,19 @@ def build_director_v2_remotion_payload(
             "clock": clock,
             "playbackMode": mode,
             "statBacking": str(beat.get("stat_backing", "")),
+            "preRollVideoUrl": pre_roll_url,
             "videoUrl": f"{asset_base_url}/clips/{clip_name}",
             "freezeFrameUrl": freeze_url,
-            "freezeFrames": freeze_frames,
+            "preRollFrames": int(pre_roll_frames),
+            "rewindFlashFrames": int(rewind_flash_frames),
+            "freezeFrames": int(freeze_frames),
+            "resumeFrames": int(resume_frames),
             "durationInFrames": seg_frames,
             "audioUrl": f"{asset_base_url}/audio/director_v2/{audio_name}",
             "visualLayers": layers,
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.5,
+            "chapterTimeline": chapter_timeline,
             "zoomTarget": zoom_target,
             "spotlightActors": spotlight_actors,
             "pressZone": press_zone,

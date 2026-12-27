@@ -294,3 +294,16 @@
 - **Verification**:
   - Unit tests: **`59/59` passing (`3.229s`)**; pre-flight audit `passed=true`, `generic_pills=0`, `max_concurrent_pills=2`, `missing_trajectories=0`, `bad_banners=0`, `zero_badges=0`, `dead_freezes=0`.
   - Synced updated TSX to `remotion-server` & `cursor-mikow-remotion:/app/src`, verified `tsc --noEmit` (`0` errors in B5/V1 components), and rebuilt `/app/build` (`exit 0`).
+
+## Milestone V2: Continuous-Timeline Storytelling — Zero Jump-Cuts or Duplicate Replays
+- **Continuous 3-Phase Chapter Engine (`vision_pipeline/director_remotion_builder.py`, `DirectorBeatView.tsx`)**:
+  - Every tactical chapter now executes **Phase A (Context Build-Up `[t_start -> F]` @ `1.0x/1.2x`, minimal single ring)** -> **Phase B (Sharpest `±4f` Laplacian Freeze `F` `<= 4.5s` with ONE focused overlay)** -> **Phase C (Seamless Consequence Resume from EXACTLY `F + 1 -> t_end`, `0.55x` slow-mo for `2.0s` ramping cleanly to `1.0x` via FFmpeg `filter_complex`)**.
+  - Per-frame player trajectories (`_build_per_frame_trajectory`) align 1:1 across Phase A, Phase B hold, and Phase C `0.55x -> 1.0x` ramp.
+- **Zero Duplicate Replays & Labeled `WHAT-IF SIMULATION` Rewind**:
+  - Counterfactual Ghost beats matching the preceding chapter's freeze frame now trigger a **`0.3s` (`9f`) `« WHAT-IF SIMULATION` rewind flash** -> **`4.2s` Ghost Defender slide freeze on `F`** -> immediately step **forward** past `prev_chapter_end_frame + 1` (never replaying the prior post-freeze clip).
+  - Non-overlapping interval allocator (`_find_non_overlapping_window`) ensures `max_post_freeze_overlap_sec == 0.0s` across all 5 beats (`[126..518]`, `[1044..1381]`, `[1931..2186]`, `[2187..2500]`, `[1506..1918]`).
+  - Strict audio-video sync (`segment_frames >= ceil((wav_sec + 0.45) * fps)`) extends continuous Phase C video rather than dead-freezing.
+- **Verification**:
+  - Unit tests (`tests/test_director_v2_remotion.py` + all 6 prior suites): **`60/60` passing (`3.015s`)**.
+  - Pre-flight audit: `passed=true`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `dead_freezes=0`, `generic_pills=0`, `max_concurrent_pills=2`.
+  - Synced `DirectorBeatView.tsx` to `remotion-server` & container, `tsc --noEmit` `0` errors, `/app/build` rebuilt (`exit 0`).

@@ -6,6 +6,7 @@ import {
   Img,
   interpolate,
   OffthreadVideo,
+  Sequence,
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
@@ -36,6 +37,24 @@ export interface DirectorPressZoneSpec {
   pressLabel?: string;
 }
 
+export interface ChapterTimelineSpec {
+  isContinuousChapter: boolean;
+  isWhatIfRewind: boolean;
+  whatIfLabel?: string | null;
+  sourceStartFrame: number;
+  freezeFrame?: number | null;
+  resumeStartFrame: number;
+  sourceEndFrame: number;
+  preRollFrames: number;
+  rewindFlashFrames: number;
+  freezeFrames: number;
+  resumeFrames: number;
+  preRollSpeed: number;
+  resumeSlowmoSec: number;
+  resumeSlowmoSpeed: number;
+  resumeNormalSpeed: number;
+}
+
 export interface DirectorBeatSegmentData {
   beatId: string;
   beatIndex: number;
@@ -44,14 +63,19 @@ export interface DirectorBeatSegmentData {
   clock: string;
   playbackMode: 'speed_1.4x' | 'normal_1.0x' | 'slowmo_0.4x' | 'freeze';
   statBacking?: string;
-  videoUrl: string; // clean raw sub-clip (already speed-ramped via ffmpeg)
-  freezeFrameUrl?: string; // sharpest Laplacian frame for freeze beats
+  preRollVideoUrl?: string | null;
+  videoUrl: string; // Phase C continuous resume clip (F+1 -> end) or full moving clip
+  freezeFrameUrl?: string | null; // sharpest Laplacian frame F (+-4f)
+  preRollFrames?: number;
+  rewindFlashFrames?: number;
   freezeFrames?: number; // strictly <= 4.5s * fps
+  resumeFrames?: number;
   durationInFrames: number;
   audioUrl?: string;
   visualLayers: string[];
   chapterBannerPosition?: 'top-center';
   chapterBannerDurationSec?: number;
+  chapterTimeline?: ChapterTimelineSpec;
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
   pressZone?: DirectorPressZoneSpec;
@@ -60,10 +84,11 @@ export interface DirectorBeatSegmentData {
   statAndMapCard?: Omit<StatAndMapCardProps, 'startFrame' | 'durationFrames'>;
 }
 
-const modeBadgeText = (mode: string): { text: string; color: string } => {
-  if (mode === 'freeze') return { text: 'FREEZE BREAKDOWN', color: '#38BDF8' };
-  if (mode === 'slowmo_0.4x') return { text: '0.4× SLOW-MO', color: '#10B981' };
-  if (mode === 'speed_1.4x') return { text: '1.4× BUILD-UP', color: '#F59E0B' };
+const modeBadgeText = (mode: string, isWhatIf: boolean = false): { text: string; color: string } => {
+  if (isWhatIf) return { text: 'WHAT-IF SIMULATION', color: '#38BDF8' };
+  if (mode === 'freeze') return { text: 'TACTICAL FREEZE', color: '#38BDF8' };
+  if (mode === 'slowmo_0.4x') return { text: 'PASSING NETWORK', color: '#10B981' };
+  if (mode === 'speed_1.4x') return { text: '1.2× BUILD-UP', color: '#F59E0B' };
   return { text: '1.0× MATCH RECEIPT', color: '#A78BFA' };
 };
 
@@ -162,38 +187,47 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
 
   const dur = Math.max(1, data.durationInFrames);
   const layers = new Set(data.visualLayers || []);
-  const isFreezeBeat = (data.playbackMode === 'freeze' || data.visualLayers?.includes('pass_network')) && Boolean(data.freezeFrameUrl);
-  const maxFreezeF = Math.min(Math.round(fps * 4.5), Math.max(0, data.freezeFrames ?? Math.round(fps * 4.2)));
-  const crossF = 12;
+  const ct = data.chapterTimeline;
+  const isWhatIf = Boolean(ct?.isWhatIfRewind);
+  const preRollF = Math.max(0, data.preRollFrames ?? ct?.preRollFrames ?? 0);
+  const rewindF = Math.max(0, data.rewindFlashFrames ?? ct?.rewindFlashFrames ?? 0);
+  const maxFreezeF = Math.min(Math.round(fps * 4.5), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
+  const hasFreezePhase = maxFreezeF > 0 && Boolean(data.freezeFrameUrl);
+  const freezeStartF = preRollF + rewindF;
+  const freezeEndF = freezeStartF + (hasFreezePhase ? maxFreezeF : 0);
+  const resumeStartCompF = freezeEndF;
+  const resumeDurF = Math.max(1, dur - resumeStartCompF);
 
-  // Smooth fade from sharpest freeze image into active slow-mo clip (never dead freeze > 4.5s!)
-  const freezeOpacity = isFreezeBeat
-    ? interpolate(frame, [Math.max(0, maxFreezeF - crossF), maxFreezeF], [1, 0], {
-        extrapolateLeft: 'clamp',
-        extrapolateRight: 'clamp',
-      })
+  const inPreRoll = preRollF > 0 && frame < preRollF;
+  const inRewindFlash = rewindF > 0 && frame < rewindF;
+  const inFreeze = hasFreezePhase && frame >= freezeStartF && frame < freezeEndF;
+  const freezeRelF = Math.max(0, frame - freezeStartF);
+  const freezeOverlayOpacity = hasFreezePhase
+    ? interpolate(
+        frame,
+        [freezeStartF, freezeStartF + 8, Math.max(freezeStartF + 9, freezeEndF - 8), freezeEndF],
+        [0, 1, 1, 0],
+        { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
+      )
     : 0;
-  const showFreezeOverlay = !isFreezeBeat || frame < maxFreezeF + 6;
 
-  // Subtle Ken Burns zoom toward active focal point (clamped so no black edges reveal)
+  // Subtle Ken Burns zoom strictly during Phase B freeze (clamped so no black edges reveal)
   let zoomScale = 1.0;
   let tx = 0;
   let ty = 0;
-  if (layers.has('zoom_target') && data.zoomTarget) {
-    const targetScale = Math.min(1.10, Math.max(1.02, data.zoomTarget.maxScale ?? 1.07));
-    const zoomEnd = isFreezeBeat ? Math.max(24, maxFreezeF) : Math.min(dur, Math.round(fps * 5));
-    const zp = interpolate(frame, [0, zoomEnd], [0, 1], {
+  if (layers.has('zoom_target') && data.zoomTarget && hasFreezePhase) {
+    const targetScale = Math.min(1.09, Math.max(1.02, data.zoomTarget.maxScale ?? 1.07));
+    const zpIn = interpolate(frame, [freezeStartF, freezeStartF + Math.min(28, Math.max(12, maxFreezeF))], [0, 1], {
       extrapolateLeft: 'clamp',
       extrapolateRight: 'clamp',
       easing: Easing.inOut(Easing.cubic),
     });
-    const release = isFreezeBeat
-      ? interpolate(frame, [maxFreezeF, maxFreezeF + 28], [1, 0.35], {
-          extrapolateLeft: 'clamp',
-          extrapolateRight: 'clamp',
-        })
-      : 1;
-    zoomScale = 1.0 + (targetScale - 1.0) * zp * release;
+    const zpOut = interpolate(frame, [freezeEndF - 6, freezeEndF + 18], [1, 0], {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: Easing.inOut(Easing.cubic),
+    });
+    zoomScale = 1.0 + (targetScale - 1.0) * zpIn * zpOut;
     const txMax = (width * (zoomScale - 1.0)) * 0.5;
     const tyMax = (height * (zoomScale - 1.0)) * 0.5;
     const dx = ((data.zoomTarget.xPct - 50) / 100) * width;
@@ -203,10 +237,10 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
     ty = Math.max(-tyMax, Math.min(tyMax, -dy * wPan));
   }
 
-  // Spotlight vignette when focal players exist
+  // Spotlight vignette when focal players exist (minimal rings in Phase A build-up, focused in Phase B)
   const spotlightActive = layers.has('spotlight') && (data.spotlightActors?.length || 0) > 0;
   const spotActor = data.spotlightActors?.[0];
-  const badge = modeBadgeText(data.playbackMode);
+  const badge = modeBadgeText(data.playbackMode, isWhatIf);
 
   // Top-center chapter pill: animates in, holds for 2.5s, fades out cleanly (ZERO scorebug overlap)
   const bannerHoldF = Math.round((data.chapterBannerDurationSec ?? 2.5) * fps);
@@ -219,9 +253,13 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
 
   // Per-frame spotlight actor position for vignette tracking
   const spotPos = spotActor ? resolveActorPct(spotActor, frame) : null;
+  const visibleSpotlightActors =
+    inPreRoll && data.spotlightActors
+      ? data.spotlightActors.slice(0, 1) // Phase A build-up: minimal single carrier ring, zero clutter
+      : data.spotlightActors || [];
   const repelledPills =
-    spotlightActive && data.spotlightActors && !layers.has('pass_network') && !layers.has('ghost_simulation')
-      ? computeRepelledPills(data.spotlightActors, frame, width, height, 3, 34, 190)
+    spotlightActive && visibleSpotlightActors.length > 0 && !layers.has('pass_network') && !layers.has('ghost_simulation')
+      ? computeRepelledPills(visibleSpotlightActors, frame, width, height, inPreRoll ? 1 : 3, 34, 190)
       : new Map<number, { x: number; y: number; label: string }>();
 
   return (
@@ -234,27 +272,73 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* Camera-transformed clean raw video + spatial overlays */}
+      {/* Camera-transformed 3-phase continuous clean raw video + spatial overlays */}
       <AbsoluteFill
         style={{
           transform: `translate(${tx.toFixed(2)}px, ${ty.toFixed(2)}px) scale(${zoomScale.toFixed(5)})`,
           transformOrigin: '50% 50%',
         }}
       >
-        {/* Clean raw broadcast footage (pre-warped to 1.4x / 1.0x / 0.4x slow-mo) */}
-        <OffthreadVideo
-          src={data.videoUrl}
-          muted
-          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-        />
+        {/* Phase A: Context Build-Up [t_start -> F] */}
+        {preRollF > 0 && data.preRollVideoUrl && (
+          <Sequence from={0} durationInFrames={preRollF}>
+            <OffthreadVideo
+              src={data.preRollVideoUrl}
+              muted
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+            />
+          </Sequence>
+        )}
 
-        {/* Sharpest Laplacian freeze image held <= 4.5s, then dissolved smoothly into 0.4x slow-mo */}
-        {isFreezeBeat && data.freezeFrameUrl && freezeOpacity > 0.005 && (
-          <AbsoluteFill style={{ opacity: freezeOpacity }}>
+        {/* Phase B (+ What-If Rewind): Sharpest Laplacian freeze frame F (strictly <= 4.5s) */}
+        {hasFreezePhase && data.freezeFrameUrl && frame >= preRollF && frame < freezeEndF && (
+          <AbsoluteFill>
             <Img
               src={data.freezeFrameUrl}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
+          </AbsoluteFill>
+        )}
+
+        {/* Phase C: Seamless Consequence Resume starting at EXACTLY F+1 (0.55x -> 1.0x) */}
+        {resumeStartCompF < dur && (
+          <Sequence from={resumeStartCompF} durationInFrames={resumeDurF}>
+            <OffthreadVideo
+              src={data.videoUrl}
+              muted
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+            />
+          </Sequence>
+        )}
+
+        {/* Quick 0.3s WHAT-IF Rewind Flash scanline transition */}
+        {inRewindFlash && (
+          <AbsoluteFill
+            style={{
+              pointerEvents: 'none',
+              background: 'linear-gradient(180deg, rgba(56,189,248,0.22) 0%, rgba(11,18,32,0.52) 50%, rgba(56,189,248,0.22) 100%)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 62,
+            }}
+          >
+            <div
+              style={{
+                padding: '10px 24px',
+                borderRadius: 999,
+                background: 'rgba(11, 18, 32, 0.92)',
+                border: '2px solid #38BDF8',
+                color: '#7DD3FC',
+                fontFamily: 'Inter, system-ui, sans-serif',
+                fontWeight: 900,
+                fontSize: 20,
+                letterSpacing: '0.16em',
+                boxShadow: '0 0 32px rgba(56,189,248,0.45)',
+              }}
+            >
+              « WHAT-IF SIMULATION
+            </div>
           </AbsoluteFill>
         )}
 
@@ -264,16 +348,16 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
             style={{
               pointerEvents: 'none',
               background: `radial-gradient(ellipse 32% 38% at ${spotPos[0]}% ${Math.max(10, spotPos[1] - 6)}%, rgba(0,0,0,0) 0%, rgba(4,9,18,0.42) 100%)`,
-              opacity: isFreezeBeat ? Math.max(0.25, freezeOpacity) : 0.65,
+              opacity: hasFreezePhase ? (inFreeze ? 0.85 : 0.25) : 0.62,
             }}
           />
         )}
 
         {/* Spotlight actor ground rings & compact <= 3 tracked pills (UNKNOWN = ring only, zero clutter!) */}
-        {spotlightActive && data.spotlightActors && !layers.has('pass_network') && !layers.has('ghost_simulation') && (
-          <AbsoluteFill style={{ pointerEvents: 'none', opacity: isFreezeBeat ? Math.max(0.0, freezeOpacity) : 0.94 }}>
+        {spotlightActive && visibleSpotlightActors.length > 0 && !layers.has('pass_network') && !layers.has('ghost_simulation') && (
+          <AbsoluteFill style={{ pointerEvents: 'none', opacity: hasFreezePhase ? (inPreRoll ? 0.72 : inFreeze ? 0.96 : 0.0) : 0.94 }}>
             <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
-              {data.spotlightActors.map((a, idx) => {
+              {visibleSpotlightActors.map((a, idx) => {
                 const [xp, yp] = resolveActorPct(a, frame);
                 const ax = (xp / 100) * width;
                 const ay = (yp / 100) * height;
@@ -287,7 +371,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 );
               })}
             </svg>
-            {data.spotlightActors.map((a, idx) => {
+            {visibleSpotlightActors.map((a, idx) => {
               const pill = repelledPills.get(idx);
               if (!pill) return null; // UNKNOWN or capped: clean pulsing ground ring only!
               const col = a.color || (a.role === 'presser' ? '#EF4444' : '#38BDF8');
@@ -344,9 +428,9 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </AbsoluteFill>
         )}
 
-        {/* Pressing Zone polygon + opposing defender closing arrows */}
-        {layers.has('press_zone') && data.pressZone && freezeOpacity > 0.02 && (
-          <AbsoluteFill style={{ pointerEvents: 'none', opacity: freezeOpacity }}>
+        {/* Pressing Zone polygon + opposing defender closing arrows (Phase B freeze only) */}
+        {layers.has('press_zone') && data.pressZone && freezeOverlayOpacity > 0.02 && (
+          <AbsoluteFill style={{ pointerEvents: 'none', opacity: freezeOverlayOpacity }}>
             <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
               <defs>
                 <marker id="press-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
@@ -373,7 +457,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 const len = Math.max(0, Math.hypot(x2 - x1, y2 - y1) - 42);
                 const ex = x1 + Math.cos(ang) * len;
                 const ey = y1 + Math.sin(ang) * len;
-                const arrowP = interpolate(frame, [6 + i * 5, 28 + i * 5], [0, 1], {
+                const arrowP = interpolate(freezeRelF, [4 + i * 5, 24 + i * 5], [0, 1], {
                   extrapolateLeft: 'clamp',
                   extrapolateRight: 'clamp',
                 });
@@ -396,24 +480,24 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </AbsoluteFill>
         )}
 
-        {/* Overlay 1: TacticAI Pass Network (anchored tightly during sharp freeze <= 4.5s, zero drift!) */}
-        {layers.has('pass_network') && data.passNetwork && showFreezeOverlay && (
+        {/* Overlay 1: TacticAI Pass Network (anchored tightly during Phase B freeze <= 4.5s) */}
+        {layers.has('pass_network') && data.passNetwork && inFreeze && (
           <PassNetworkOverlay
             {...data.passNetwork}
-            startFrame={0}
-            durationFrames={Math.max(48, maxFreezeF + 8)}
+            startFrame={freezeStartF}
+            durationFrames={Math.max(40, maxFreezeF)}
             canvasW={width}
             canvasH={height}
           />
         )}
 
-        {/* Overlay 2: Counterfactual Ghost Defender Slide (lives cleanly during freeze <= 4.5s) */}
-        {layers.has('ghost_simulation') && data.ghostSimulation && showFreezeOverlay && (
+        {/* Overlay 2: Counterfactual Ghost Defender Slide (Phase B freeze right after 0.3s rewind flash) */}
+        {layers.has('ghost_simulation') && data.ghostSimulation && inFreeze && (
           <GhostCounterfactualOverlay
             {...data.ghostSimulation}
-            startFrame={0}
-            durationFrames={Math.max(40, maxFreezeF + 8)}
-            slideDelayFrames={14}
+            startFrame={freezeStartF}
+            durationFrames={Math.max(40, maxFreezeF)}
+            slideDelayFrames={12}
             slideDurationFrames={Math.max(36, Math.round(maxFreezeF * 0.50))}
             canvasW={width}
             canvasH={height}

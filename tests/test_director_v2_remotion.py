@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 import unittest
 
@@ -10,6 +12,7 @@ from vision_pipeline.director_remotion_builder import (
     _compact_last_name_label,
     apply_pill_cap_and_repulsion,
     build_director_v2_remotion_payload,
+    compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
 )
 
@@ -99,6 +102,57 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
         ghost_seg = next(s for s in payload["segments"] if s["director_data"].get("ghostSimulation"))
         lane = ghost_seg["director_data"]["ghostSimulation"]["lane"]
         self.assertGreater(lane["probBefore"] - lane["probAfter"], 50)
+
+    def test_v2_continuous_f_plus_1_zero_duplicate_replays_and_audio_sync(self) -> None:
+        run_dir = Path("output/screen_rec_171709_v13_prod")
+        raw_video = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
+        if not (run_dir / "director_storyboard.json").is_file():
+            self.skipTest("v13_prod artifacts not present")
+
+        storyboard = json.loads((run_dir / "director_storyboard.json").read_text(encoding="utf-8"))
+        payload = build_director_v2_remotion_payload(
+            run_dir=run_dir,
+            raw_video_path=raw_video,
+            extract_media=False,
+        )
+        audit = run_preflight_audit(payload)
+        self.assertTrue(audit["passed"], msg=f"Preflight issues: {audit['issues']}")
+        self.assertEqual(audit["broken_f_plus_1"], 0)
+        self.assertEqual(audit["dead_freezes"], 0)
+        self.assertLessEqual(audit["max_post_freeze_overlap_sec"], 2.0)
+
+        continuous_chapters = []
+        what_if_chapters = []
+        for seg, sb_beat in zip(payload["segments"], storyboard["beats"]):
+            dd = seg["director_data"]
+            ct = dd["chapterTimeline"]
+            # (c) 0 dead freezes > 4.5s (135 frames @ 30fps)
+            self.assertLessEqual(ct["freezeFrames"], 135)
+            # Strict audio-video sync: segment_frames >= ceil((wav_sec + 0.45) * 30)
+            wav_sec = float(sb_beat.get("audio_duration_sec", 0.0))
+            if wav_sec > 0:
+                self.assertGreaterEqual(dd["durationInFrames"], math.ceil((wav_sec + 0.45) * 30.0))
+
+            if ct["isContinuousChapter"]:
+                continuous_chapters.append(ct)
+                # (a) Exact Phase B -> Phase C continuity: resume_start_frame == freeze_frame + 1
+                self.assertIsNotNone(ct["freezeFrame"])
+                self.assertEqual(ct["resumeStartFrame"], ct["freezeFrame"] + 1)
+                self.assertGreater(ct["preRollFrames"], 0)
+                self.assertGreater(ct["freezeFrames"], 0)
+                self.assertGreater(ct["resumeFrames"], 0)
+                self.assertAlmostEqual(ct["resumeSlowmoSpeed"], 0.55, places=2)
+                self.assertAlmostEqual(ct["resumeNormalSpeed"], 1.0, places=2)
+            if ct["isWhatIfRewind"]:
+                what_if_chapters.append(ct)
+                self.assertEqual(ct["whatIfLabel"], "WHAT-IF SIMULATION")
+                self.assertEqual(ct["rewindFlashFrames"], 9)  # 0.3s @ 30fps
+                self.assertLessEqual(ct["freezeFrames"], 135)
+
+        self.assertGreaterEqual(len(continuous_chapters), 2)
+        self.assertGreaterEqual(len(what_if_chapters), 1)
+        # (b) 0 duplicate post-freeze source spans > 2.0s
+        self.assertLessEqual(compute_max_post_freeze_overlap_sec(payload["segments"], fps=30.0), 2.0)
 
 
 if __name__ == "__main__":
