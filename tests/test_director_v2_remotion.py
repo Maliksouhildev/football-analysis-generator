@@ -382,12 +382,15 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
                 self.assertIsNotNone(cdd["lightBeams"])
                 self.assertIsNotNone(cdd["structureGeometry"])
                 self.assertAlmostEqual(cdd["zoomTarget"]["maxScale"], 1.38, places=2)
-                # Progressive reveal: light beam early, secondary geometry >= 45f later
+                # Progressive reveal: light beam early, secondary geometry OR ghost reveal >= 45f later
                 beam_af = cdd["lightBeams"]["beams"][0]["appearAtFrame"]
                 later_afs = [
                     item.get("appearAtFrame", 0)
                     for k in ("hatchedPockets", "weakSideIsolations", "arrows")
                     for item in (cdd["structureGeometry"].get(k) or [])
+                ] + [
+                    int(rs.get("appear_at_frame", 0))
+                    for rs in (cdd.get("revealSchedule") or [])[1:]
                 ]
                 self.assertTrue(any(af >= beam_af + 45 for af in later_afs), f"Missing progressive stagger in {cdd['beatId']}: beam={beam_af}, later={later_afs}")
 
@@ -400,6 +403,30 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertIsNotNone(spc["featuredPlayer"])
             proof_ch = next(c for c in sb["chapters"] if c["chapter_type"] == "stats_proof")
             self.assertEqual(spc["featuredPlayer"]["playerName"], proof_ch["featured_players"][0]["name"])
+
+            # Milestone R2: Strict non-spoiling 4-beat chronology + action-grounded pockets
+            self.assertEqual(audit["spoiling_4beat_violations"], 0)
+            self.assertEqual(audit["pocket_caption_collisions"], 0)
+            checked_chapters = 0
+            for idx_s in range(len(segs) - 3):
+                r4 = tuple(segs[idx_s + k]["director_data"].get("beatRole") for k in range(4))
+                if r4 == ("board_state_freeze", "loupe_motion", "causal_freeze", "unfrozen_payoff"):
+                    ct_a = segs[idx_s]["director_data"]["chapterTimeline"]
+                    ct_b = segs[idx_s + 1]["director_data"]["chapterTimeline"]
+                    ct_c = segs[idx_s + 2]["director_data"]["chapterTimeline"]
+                    ct_d = segs[idx_s + 3]["director_data"]["chapterTimeline"]
+                    # Beat A freezes at t_setup <= F - 15 (target F - 75); Beat B plays strictly [t_setup -> F]
+                    self.assertEqual(ct_a["freezeFrame"], ct_b["sourceStartFrame"])
+                    self.assertEqual(ct_b["sourceEndFrame"], ct_c["freezeFrame"], "Beat B must stop at exact frame F (zero spoiler!)")
+                    self.assertEqual(ct_d["sourceStartFrame"], ct_c["freezeFrame"] + 1, "Beat D must resume strictly at F + 1")
+                    self.assertLess(ct_a["freezeFrame"], ct_c["freezeFrame"])
+                    # Every drawn hatched pocket on Beat C must be action-grounded and clear of captions (yPct <= 72%)
+                    sg_c = segs[idx_s + 2]["director_data"].get("structureGeometry") or {}
+                    for pk in sg_c.get("hatchedPockets") or []:
+                        self.assertTrue(pk.get("actionGrounded", False))
+                        self.assertLessEqual(float(pk.get("centroidYPct", 100.0)), 72.0)
+                    checked_chapters += 1
+            self.assertGreaterEqual(checked_chapters, 2)
 
 
 if __name__ == "__main__":

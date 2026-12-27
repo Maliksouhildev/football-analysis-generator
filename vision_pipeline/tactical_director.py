@@ -1577,12 +1577,17 @@ def generate_le_coach_documentary(
         c_tid = best_press.get("carrier_track_id")
         p_t = float(best_press.get("t_sec", 697.0))
         p_clk = str(best_press.get("clock", "11:37"))
-        pre_t = max(clip_s + 8.0, p_t - 3.2)
+        pre_t = max(clip_s + 8.0, p_t - 2.5)  # Exact F - 75 frames (~2.5s before decision F)
         pre_clk = f"{int(pre_t)//60:02d}:{int(pre_t)%60:02d}"
         outcome = str(best_press.get("press_outcome", "BROKEN"))
-        passive = best_press.get("passive_defender") or {}
-        passive_lbl = passive.get("label") or f"the nearest {pt_name} midfielder"
-        passive_gap = float(passive.get("gap_m", 4.2))
+        passive = best_press.get("passive_defender")
+        has_verified_passive = bool(
+            isinstance(passive, dict)
+            and passive.get("name")
+            and 2.5 <= float(passive.get("dist_to_action_m", passive.get("gap_m", 99.0))) <= 11.0
+        )
+        passive_lbl = str(passive.get("name") or passive.get("label")) if has_verified_passive else None
+        passive_gap = float(passive.get("dist_to_action_m", passive.get("gap_m", 4.2))) if has_verified_passive else 0.0
         closers = max(2, int(best_press.get("counter_press_closers", 3)))
 
         # Beat A: Board-State Freeze (4-7s)
@@ -1590,18 +1595,31 @@ def generate_le_coach_documentary(
             "lc_ch1_a_board",
             f"Freeze the board before the trap springs. Look at the solid shape: {pt_name} locks its midfield block tight while {ct_name} positions {c_lbl} right between the lines.",
         )
-        # Beat B: Grayscale Color-Loupe Motion (3-6s)
-        n_1b = _narr(
-            "lc_ch1_b_loupe",
-            f"Now run the clip in motion and keep your eyes locked inside the color spotlight on {c_lbl} and {passive_lbl}. As the ball travels in, {closers} pressers jump hard toward the touchline.",
-        )
+        # Beat B: Grayscale Color-Loupe Motion (3-6s) — never blame an irrelevant distant player!
+        if has_verified_passive and passive_lbl:
+            n_1b = _narr(
+                "lc_ch1_b_loupe",
+                f"Now run the clip in motion and keep your eyes locked inside the color spotlight on {c_lbl} and {passive_lbl}. As the ball travels in, {closers} pressers jump hard toward the touchline.",
+            )
+        else:
+            n_1b = _narr(
+                "lc_ch1_b_loupe",
+                f"Now run the clip in motion and keep your eyes locked inside the color spotlight on {c_lbl}. As the ball travels in, {closers} {pt_name} pressers jump hard toward the touchline.",
+            )
         # Beat C: Causal Freeze + Progressive Reveal + Socratic Question (5-9s, 1.38x zoom)
         if outcome == "BROKEN":
-            n_1c = _narr(
-                "lc_ch1_c_causal",
-                f"Hold the frame right here. Watch closely — what did {c_lbl} spot before turning out of this counter-press? "
-                f"When {pt_name} commits three players to the ball, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, inevitably opening a huge pocket between the lines.",
-            )
+            if has_verified_passive and passive_lbl:
+                n_1c = _narr(
+                    "lc_ch1_c_causal",
+                    f"Hold the frame right here. Watch closely — what did {c_lbl} spot before turning out of this counter-press? "
+                    f"When {pt_name} commits three players to the ball, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, inevitably opening a huge pocket between the lines.",
+                )
+            else:
+                n_1c = _narr(
+                    "lc_ch1_c_causal",
+                    f"Hold the frame right here. Watch closely — what did {c_lbl} spot before turning out of this counter-press? "
+                    f"When {pt_name} commits three players to the ball, the structural gap behind the pressing line stretches wide open, inevitably creating a clean pocket between the lines.",
+                )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
                 f"Unfreeze it and watch the payoff: {c_lbl} exploits that open half-space immediately, breaking the counter-press in a single touch and flipping territory on its head.",
@@ -1617,6 +1635,9 @@ def generate_le_coach_documentary(
                 f"Release the play and you see the immediate consequence: the counter-press suffocates the carrier and hands possession straight back.",
             )
 
+        ch1_loupe_ids = [t for t in (c_tid, passive.get("track_id") if has_verified_passive else None) if t is not None]
+        ch1_loupe_lbls = [c_lbl, passive_lbl] if (has_verified_passive and passive_lbl) else [c_lbl]
+
         ch1_beats = [
             {
                 "beat_id": "lc_ch1_a_board",
@@ -1630,7 +1651,7 @@ def generate_le_coach_documentary(
                 "estimated_duration_sec": min(7.0, max(4.5, _estimate_beat_duration_sec(n_1a, min_sec=5.0))),
                 "narration_text": n_1a,
                 "visual_layers": ["structure_geometry", "spotlight"],
-                "focus_entities": {"carrier_track_id": c_tid, "carrier_label": c_lbl, "pressing_team": pt_short},
+                "focus_entities": {"carrier_track_id": c_tid, "carrier_label": c_lbl, "carrier_team": ct_short, "pressing_team": pt_short},
                 "stat_backing": f"Static structure before {best_press['press_class']}",
             },
             {
@@ -1647,10 +1668,10 @@ def generate_le_coach_documentary(
                 "narration_text": n_1b,
                 "visual_layers": ["spotlight_loupe"],
                 "focus_entities": {
-                    "loupe_track_ids": [t for t in (c_tid, passive.get("track_id")) if t is not None],
-                    "loupe_labels": [c_lbl, passive_lbl],
+                    "loupe_track_ids": ch1_loupe_ids,
+                    "loupe_labels": ch1_loupe_lbls,
                 },
-                "stat_backing": f"Tracked loupe on {c_lbl} & {passive_lbl}",
+                "stat_backing": f"Tracked loupe on {' & '.join(ch1_loupe_lbls)}",
             },
             {
                 "beat_id": "lc_ch1_c_causal",
@@ -1672,12 +1693,18 @@ def generate_le_coach_documentary(
                 "focus_entities": {
                     "carrier_track_id": c_tid,
                     "carrier_label": c_lbl,
-                    "passive_defender_track_id": passive.get("track_id"),
+                    "carrier_team": ct_short,
+                    "passive_defender_track_id": passive.get("track_id") if has_verified_passive else None,
                     "passive_defender_label": passive_lbl,
+                    "structural_gap_fallback": not has_verified_passive,
                     "pressing_team": pt_short,
                     "press_outcome": outcome,
                 },
-                "stat_backing": f"Press verdict: {outcome} (escort gap {passive_gap:.1f}m)",
+                "stat_backing": (
+                    f"Press verdict: {outcome} (escort gap {passive_gap:.1f}m)"
+                    if has_verified_passive
+                    else f"Press verdict: {outcome} (team structural gap behind press)"
+                ),
             },
             {
                 "beat_id": "lc_ch1_d_payoff",
@@ -1716,7 +1743,7 @@ def generate_le_coach_documentary(
         o_pct = int(opt0.get("openness_pct", 90))
         n_t = float(best_net.get("abs_sec", 727.0))
         n_clk = str(best_net.get("clock", "12:07"))
-        pre2_t = max((float(best_press["t_sec"]) + 8.0) if best_press else clip_s + 40.0, n_t - 3.2)
+        pre2_t = max((float(best_press["t_sec"]) + 8.0) if best_press else clip_s + 40.0, n_t - 2.5)  # Exact F - 75 frames
         pre2_clk = f"{int(pre2_t)//60:02d}:{int(pre2_t)%60:02d}"
 
         gh = best_ghost or {}

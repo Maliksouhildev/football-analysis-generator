@@ -446,3 +446,16 @@
 - **Verification (`tests/test_trajectory_physics.py`)**:
   - Real El Clasico `v13_prod` LE COACH & V3 payloads: **`max_freeze_alignment_err_px = 0.18px`** (`<= 10.0px` gate), **`freeze_alignment_violations = 0`**, **`ref_overlay_violations = 0`**.
   - **`76/76` active unit & integration tests passing** across all 10 active test suites.
+
+## Milestone R2: Anti-Hallucination Tactical Grounding & Strict Non-Spoiling 4-Beat Timing
+- **Strict Non-Spoiling 4-Beat Chronology (`vision_pipeline/director_remotion_builder.py`, `vision_pipeline/tactical_director.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Pre-resolved every 4-beat chapter `(board_state_freeze, loupe_motion, causal_freeze, unfrozen_payoff)` directly from its finalized decision freeze frame `F` upfront:
+    - **Beat A (`board_state_freeze`)**: freezes on `t_setup = F - 75` (~2.5s prior).
+    - **Beat B (`loupe_motion`)**: plays strictly `[t_setup -> F]` and stops at exact frame `F` (`beat_b.sourceEndFrame == beat_c.freezeFrame == F`, zero pass spoilers, zero rewinds).
+    - **Beat C (`causal_freeze`)**: freezes on exact frame `F`.
+    - **Beat D (`unfrozen_payoff`)**: resumes strictly at `F + 1 -> t_end` (`beat_d.sourceStartFrame == beat_c.freezeFrame + 1`).
+  - Added `spoiling_4beat_violations == 0` and `pocket_caption_collisions == 0` hard gates to `run_preflight_audit()`.
+- **Action-Grounded Defender Blame & Open Pockets (`vision_pipeline/tactical_math_engine.py`, `vision_pipeline/tactical_director.py`)**:
+  - Replaced loose teammate-distance blame with a strict real-action corridor gate in `analyze_pressing_events()`: a defender is ONLY flagged as `passive_defender` if they lie within `2.5m–11.0m` of the **actual executed pass lane or carrier/ball escape trajectory** over `[F .. F+45]` AND fail to close (`mean < 1.5 m/s`, `peak < 2.2 m/s`). When no named defender satisfies this gate (eliminating the distant Anthony Gordon hallucination at `11:37`), LE COACH narrates the **team structural gap** instead.
+  - Upgraded `detect_exploitable_zones()` & `director_remotion_builder.py` so `hatched_pockets` are emitted ONLY when the real post-freeze play `[F+1 .. F+60]` or verified progressive lane intersects the void, never cover a `REF` centroid (`dist >= 0.065` norm), and keep `centroidYPct <= 72.0%` clear of bottom captions (`13` ungrounded pockets -> `2` verified action-grounded pockets on El Clasico).
+- **Verification**: Added `test_r2_anti_hallucination_blame_and_action_grounded_pockets` in `tests/test_tactical_brain.py` and 4-beat chronology/pocket assertions in `tests/test_director_v2_remotion.py` -> **`77/77` active unit & integration tests passing** (`spoiling_4beat_violations=0`, `pocket_caption_collisions=0`, `freeze_alignment_violations=0`, `ref_overlay_violations=0`).

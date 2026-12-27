@@ -857,7 +857,47 @@ def build_director_v2_remotion_payload(
     freeze_alignment_violations: int = 0
     ref_overlay_violations: int = 0
     max_freeze_alignment_err_px: float = 0.0
+    spoiling_4beat_violations: int = 0
+    pocket_caption_collisions: int = 0
     has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
+
+    # Milestone R2: Pre-resolve strict non-spoiling 4-beat chapter anchor pairs (t_setup = F - 75, F)
+    # so Beat A freezes at t_setup, Beat B plays strictly [t_setup -> F] (zero spoiler!),
+    # Beat C freezes on exact F, and Beat D resumes strictly at F + 1!
+    preplanned_4beat: Dict[int, Dict[str, Any]] = {}
+    cursor_floor = min_clean_frame + 46  # Reserve [min_clean_frame .. min_clean_frame+45] for paradox_hook
+    bi = 0
+    while bi + 3 < len(beats):
+        roles_4 = tuple(str(beats[bi + k].get("beat_role") or "") for k in range(4))
+        if roles_4 == ("board_state_freeze", "loupe_motion", "causal_freeze", "unfrozen_payoff"):
+            b_causal = beats[bi + 2]
+            c_abs = float(b_causal.get("t_sec", clip_start_abs_sec + 30.0))
+            c_loc = max(clean_start_local_sec, min(clip_total_sec - 3.0, c_abs - clip_start_abs_sec))
+            raw_f = max(cursor_floor + 75, min(max_src_frame - 60, int(round(c_loc * fps))))
+            if extract_media:
+                best_f, _ = _extract_sharp_freeze_jpg(
+                    raw_video_path, raw_f, assets_frames / f"b5_{b_causal['beat_id']}_freeze.jpg", window=4
+                )
+                f_dec = int(best_f)
+            else:
+                f_dec = int(raw_f)
+            t_setup_f = max(min_clean_frame, cursor_floor, f_dec - 75)
+            if t_setup_f >= f_dec - 15:
+                t_setup_f = max(min_clean_frame, f_dec - 75)
+            if extract_media:
+                _extract_sharp_freeze_jpg(
+                    raw_video_path, t_setup_f, assets_frames / f"b5_{beats[bi]['beat_id']}_freeze.jpg", window=0
+                )
+            plan = {"t_setup": int(t_setup_f), "f_dec": int(f_dec)}
+            for k in range(4):
+                preplanned_4beat[bi + k] = plan
+            # Estimate conservative Beat D end floor so the next chapter's t_setup never overlaps Beat D
+            b_pay = beats[bi + 3]
+            pay_est_s = min(3.0, float(b_pay.get("max_payoff_sec", 5.0))) if b_causal.get("is_what_if") else float(b_pay.get("segment_duration_sec") or b_pay.get("estimated_duration_sec") or 5.0)
+            cursor_floor = min(max_src_frame - 120, f_dec + 1 + int(round(pay_est_s * fps)) + 15)
+            bi += 4
+        else:
+            bi += 1
 
     for idx, beat in enumerate(beats, 1):
         bid = str(beat["beat_id"])
@@ -970,14 +1010,20 @@ def build_director_v2_remotion_payload(
             used_source_intervals.append((source_start_frame, source_end_frame))
 
         elif beat_role == "board_state_freeze":
-            # Beat A: Board-State Freeze (4-7s) strictly chronological after prior beat
-            cand_f = max(min_clean_frame, last_used_end + 1, target_frame)
-            cand_f = min(max_src_frame - 90, cand_f)
-            if extract_media:
-                best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
-                freeze_frame_idx = int(best_f)
+            # Beat A: Board-State Freeze at exact t_setup = F - 75 (~2.5s before decision F)
+            plan_4 = preplanned_4beat.get(idx - 1)
+            if plan_4 is not None:
+                freeze_frame_idx = int(plan_4["t_setup"])
+                if extract_media and not (assets_frames / freeze_name).is_file():
+                    _extract_sharp_freeze_jpg(raw_video_path, freeze_frame_idx, assets_frames / freeze_name, window=0)
             else:
-                freeze_frame_idx = int(cand_f)
+                cand_f = max(min_clean_frame, last_used_end + 1, target_frame)
+                cand_f = min(max_src_frame - 90, cand_f)
+                if extract_media:
+                    best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
+                    freeze_frame_idx = int(best_f)
+                else:
+                    freeze_frame_idx = int(cand_f)
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             freeze_frames = seg_frames
             resume_frames = 0
@@ -989,12 +1035,18 @@ def build_director_v2_remotion_payload(
             prev_was_what_if = False
 
         elif beat_role == "loupe_motion":
-            # Beat B: Grayscale Color-Loupe Motion [F_board + 1 -> F_decision]
-            rs_f = max(min_clean_frame, last_used_end + 1, (prev_board_freeze_frame + 1) if prev_board_freeze_frame is not None else target_frame)
-            end_abs = float(beat.get("end_t_sec", t_abs_sec + 3.2))
-            desired_end = int(round((end_abs - clip_start_abs_sec) * fps))
-            re_f = max(rs_f + 30, min(max_src_frame - 30, desired_end))
-            video_speed = _clamp(((re_f - rs_f) / float(fps)) / max(1.0, seg_sec_exact), 0.45, 1.15)
+            # Beat B: Grayscale Color-Loupe Motion — plays STRICTLY [t_setup -> F] and stops at EXACT frame F (ZERO spoiler!)
+            plan_4 = preplanned_4beat.get(idx - 1)
+            if plan_4 is not None:
+                rs_f = int(plan_4["t_setup"])
+                re_f = int(plan_4["f_dec"])
+            else:
+                rs_f = max(min_clean_frame, last_used_end + 1, prev_board_freeze_frame if prev_board_freeze_frame is not None else target_frame)
+                end_abs = float(beat.get("end_t_sec", t_abs_sec + 2.5))
+                desired_end = int(round((end_abs - clip_start_abs_sec) * fps))
+                re_f = max(rs_f + 30, min(max_src_frame - 30, desired_end))
+            # Match speed exactly so [rs_f .. re_f] fills seg_sec_exact and NEVER decodes frame F+1!
+            video_speed = _clamp(((re_f - rs_f) / float(fps)) / max(0.5, seg_sec_exact), 0.25, 1.25)
             source_start_frame = rs_f
             resume_start_frame = rs_f
             source_end_frame = re_f
@@ -1004,14 +1056,20 @@ def build_director_v2_remotion_payload(
             used_source_intervals.append((source_start_frame, source_end_frame))
 
         elif beat_role == "causal_freeze":
-            # Beat C: Causal Freeze + Progressive Reveal (5-9s) at decision frame F_dec with 1.38x zoom
-            cand_f = max(min_clean_frame, last_used_end + 1, target_frame)
-            cand_f = min(max_src_frame - 45, cand_f)
-            if extract_media:
-                best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
-                freeze_frame_idx = int(best_f)
+            # Beat C: Causal Freeze + Progressive Reveal on EXACT decision frame F (matching Beat B end!)
+            plan_4 = preplanned_4beat.get(idx - 1)
+            if plan_4 is not None:
+                freeze_frame_idx = int(plan_4["f_dec"])
+                if extract_media and not (assets_frames / freeze_name).is_file():
+                    _extract_sharp_freeze_jpg(raw_video_path, freeze_frame_idx, assets_frames / freeze_name, window=0)
             else:
-                freeze_frame_idx = int(cand_f)
+                cand_f = max(min_clean_frame, last_used_end, target_frame)
+                cand_f = min(max_src_frame - 45, cand_f)
+                if extract_media:
+                    best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
+                    freeze_frame_idx = int(best_f)
+                else:
+                    freeze_frame_idx = int(cand_f)
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             freeze_frames = seg_frames
             resume_frames = 0
@@ -1024,11 +1082,16 @@ def build_director_v2_remotion_payload(
 
         elif beat_role == "unfrozen_payoff":
             # Beat D: Unfrozen Payoff — strict F+1 resume from causal_freeze; capped <= 3.0s post-What-If!
-            f_anchor = prev_causal_freeze_frame if prev_causal_freeze_frame is not None else max(min_clean_frame, last_used_end)
+            plan_4 = preplanned_4beat.get(idx - 1)
+            f_anchor = int(plan_4["f_dec"]) if plan_4 is not None else (prev_causal_freeze_frame if prev_causal_freeze_frame is not None else max(min_clean_frame, last_used_end))
             freeze_frame_idx = int(f_anchor)
             rs_f = int(f_anchor) + 1
+            # Never encroach on the next 4-beat chapter's t_setup!
+            next_plan_4 = preplanned_4beat.get(idx)
             tail_reserve = 65 if idx < total_beats - 1 else 0
             eff_hi = max(rs_f + 20, max_src_frame - tail_reserve)
+            if next_plan_4 is not None:
+                eff_hi = min(eff_hi, max(rs_f + 20, int(next_plan_4["t_setup"]) - 1))
             if prev_was_what_if:
                 post_whatif_sec_this_beat = round(seg_sec_exact, 3)
                 max_post_whatif_sec = max(max_post_whatif_sec, post_whatif_sec_this_beat)
@@ -1668,10 +1731,48 @@ def build_director_v2_remotion_payload(
                 spotlight_loupe = {"targets": loupe_targets, "dimBrightness": 0.68}
 
         if "structure_geometry" in layers or beat_role in ("board_state_freeze", "causal_freeze"):
-            # Milestone R1: On static freezes, compute formation lines & cages DIRECTLY from exact frame-F (±1f) non-REF detections!
+            # Milestone R1 + R2: On static freezes, compute formation lines & action-grounded pockets
+            # DIRECTLY from exact frame-F (±1f) non-REF detections + post-freeze play [F+1..F+60]!
             if snapped_players:
                 c_team_hint = str(focus.get("carrier_team") or "")
+                c_tid_hint = focus.get("carrier_track_id")
+                if not c_team_hint and c_tid_hint is not None and int(c_tid_hint) in p_by_tid:
+                    c_team_hint = str(p_by_tid[int(c_tid_hint)].get("team") or "")
                 opp_team_hint = next((t for t in attack_dirs.keys() if c_team_hint and t != c_team_hint), None)
+
+                # Gather real post-freeze carrier & ball trajectory over [F+1 .. F+60]
+                post_traj_norm: List[Tuple[float, float]] = []
+                if dense_idx is not None and freeze_frame_idx is not None:
+                    f_fz = int(freeze_frame_idx)
+                    if c_tid_hint is not None and int(c_tid_hint) in dense_idx.tracks_by_tid:
+                        t_raw_c = dense_idx.tracks_by_tid[int(c_tid_hint)]
+                        for fi in range(f_fz + 1, f_fz + 61):
+                            if fi in t_raw_c:
+                                fx_c, fy_c, _ = t_raw_c[fi]
+                                post_traj_norm.append((fx_c / float(src_w), fy_c / float(src_h)))
+                    for kf_f in keyframes:
+                        kf_loc_f = int(round((float(kf_f.get("abs_sec", 0.0)) - clip_start_abs_sec) * fps))
+                        if f_fz <= kf_loc_f <= f_fz + 62:
+                            if kf_f.get("ball_norm_xy") is not None:
+                                bn_f = kf_f["ball_norm_xy"]
+                                post_traj_norm.append((float(bn_f[0]), float(bn_f[1])))
+
+                prog_lane_norm: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
+                if pass_network and pass_network.get("options"):
+                    c_nd_p = pass_network["carrier"]
+                    op0_p = pass_network["options"][0]
+                    prog_lane_norm = (
+                        (float(c_nd_p["xPct"]) * 0.01, float(c_nd_p["yPct"]) * 0.01),
+                        (float(op0_p["xPct"]) * 0.01, float(op0_p["yPct"]) * 0.01),
+                    )
+                ref_pts_norm: List[Tuple[float, float]] = []
+                if dense_idx is not None and freeze_frame_idx is not None:
+                    for df_r in (0, -1, 1):
+                        rlist = dense_idx.ref_frames_by_idx.get(int(freeze_frame_idx) + df_r) or []
+                        if rlist:
+                            ref_pts_norm = [(rx / float(src_w), ry / float(src_h)) for rx, ry in rlist]
+                            break
+
                 fg = compute_formation_and_subunit_geometry(
                     snapped_players,
                     attack_dirs,
@@ -1687,6 +1788,10 @@ def build_director_v2_remotion_payload(
                     possession_team=c_team_hint or None,
                     w_img=src_w,
                     h_img=src_h,
+                    post_freeze_trajectory_norm=post_traj_norm,
+                    progressive_lane_norm=prog_lane_norm,
+                    ref_positions_norm=ref_pts_norm,
+                    max_centroid_y_norm=0.72,
                 )
                 snap = {
                     "team_lines": fg.get("team_lines") or {},
@@ -1735,7 +1840,17 @@ def build_director_v2_remotion_payload(
                     for pk in (snap.get("hatched_pockets") or [])[:1]:
                         pk_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in (pk.get("polygon_screen_xy") or [])]
                         if len(pk_pct) >= 3:
-                            pockets_out.append({"polygonPct": pk_pct, "label": "OPEN POCKET", "appearAtFrame": late_appear})
+                            cy_pct = sum(pt[1] for pt in pk_pct) / float(len(pk_pct))
+                            if cy_pct <= 72.0:
+                                pockets_out.append({
+                                    "polygonPct": pk_pct,
+                                    "label": "OPEN POCKET",
+                                    "appearAtFrame": late_appear,
+                                    "actionGrounded": bool(pk.get("action_grounded", True)),
+                                    "centroidYPct": round(cy_pct, 2),
+                                })
+                            else:
+                                pocket_caption_collisions += 1
                     for iso in (snap.get("weak_side_isolations") or [])[:1]:
                         ic = iso.get("zone_center_screen_xy")
                         if ic:
@@ -1958,10 +2073,11 @@ def build_director_v2_remotion_payload(
                     fps=fps,
                 )
             elif resume_frames > 0:
+                exact_span_sec = max(0.15, (source_end_frame - resume_start_frame) / float(fps))
                 _extract_speed_ramped_subclip(
                     raw_video_path=raw_video_path,
                     clip_start_sec=resume_start_frame / float(fps),
-                    raw_dur_sec=max(1.0, (source_end_frame - resume_start_frame) / float(fps)),
+                    raw_dur_sec=exact_span_sec if beat_role == "loupe_motion" else max(1.0, exact_span_sec),
                     target_out_sec=max(0.5, resume_frames / float(fps)) + 0.30,
                     playback_speed=video_speed,
                     out_mp4=assets_clips / clip_name,
@@ -2073,6 +2189,25 @@ def build_director_v2_remotion_payload(
         })
         timeline_cursor_sec += seg_sec_exact
 
+    # Milestone R2: Verify strict non-spoiling 4-beat chronology across all chapters
+    for si in range(len(segments) - 1):
+        d0 = segments[si].get("director_data") or {}
+        d1 = segments[si + 1].get("director_data") or {}
+        r0, r1 = str(d0.get("beatRole") or ""), str(d1.get("beatRole") or "")
+        ct0, ct1 = d0.get("chapterTimeline") or {}, d1.get("chapterTimeline") or {}
+        if r0 == "loupe_motion" and r1 == "causal_freeze":
+            if ct1.get("freezeFrame") is None or int(ct0.get("sourceEndFrame", -1)) != int(ct1["freezeFrame"]):
+                spoiling_4beat_violations += 1
+                preflight_issues.append(
+                    f"{d0.get('beatId')}->{d1.get('beatId')}: Beat B end {ct0.get('sourceEndFrame')} != Beat C freeze {ct1.get('freezeFrame')}"
+                )
+        if r0 == "causal_freeze" and r1 == "unfrozen_payoff":
+            if ct0.get("freezeFrame") is None or int(ct1.get("sourceStartFrame", -1)) != int(ct0["freezeFrame"]) + 1:
+                spoiling_4beat_violations += 1
+                preflight_issues.append(
+                    f"{d0.get('beatId')}->{d1.get('beatId')}: Beat D start {ct1.get('sourceStartFrame')} != Beat C freeze+1 {int(ct0.get('freezeFrame') or 0) + 1}"
+                )
+
     subtitles = _build_subtitles_from_beats(sub_meta, highlight_vocab)
 
     payload = {
@@ -2097,6 +2232,8 @@ def build_director_v2_remotion_payload(
             "freeze_alignment_violations": int(freeze_alignment_violations),
             "ref_overlay_violations": int(ref_overlay_violations),
             "max_freeze_alignment_err_px": round(float(max_freeze_alignment_err_px), 2),
+            "spoiling_4beat_violations": int(spoiling_4beat_violations),
+            "pocket_caption_collisions": int(pocket_caption_collisions),
             "preflight_issues": preflight_issues,
         },
     }

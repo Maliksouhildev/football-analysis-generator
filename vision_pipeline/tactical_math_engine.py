@@ -830,52 +830,99 @@ def analyze_pressing_events(
             press_outcome = "BROKEN" if avg_closing_top3 < 0.8 else "SUCCEEDED"
             press_outcome_reason = "carrier_retained_control" if press_outcome == "BROKEN" else "contained_carrier"
 
-        # Milestone L1: Identify exact passive / escorting defender (gap > 3.2m or failing to track runner)
-        # Never blame an active ball-presser aggressively closing the carrier (`mean >= 1.5` or `peak >= 2.2 m/s`)!
+        # Milestone R2: Ground passive/at-fault defender strictly on the REAL post-trigger
+        # executed pass lane or carrier/ball escape trajectory over [F .. F+45] (~1.5-2.0s).
+        # A defender can ONLY be blamed if they sit within [2.5m, 11.0m] of that real action
+        # AND failed to close space (mean < 1.5 m/s, peak < 2.2 m/s). Otherwise -> None (team structural gap).
+        action_kfs = [
+            kf_k for kf_k in win_kfs
+            if float(kf_k.get("abs_sec", kf_k.get("sec", 0))) <= t_kf0 + 2.05
+        ] or win_kfs[:2]
+
+        escape_pts_m: List[np.ndarray] = [ball_m0, _norm_to_meters(carrier_p["norm_xy"], pitch_x_m, pitch_y_m)]
+        escape_segments_m: List[Tuple[np.ndarray, np.ndarray]] = []
+        prev_ball_m = ball_m0
+        prev_car_m = _norm_to_meters(carrier_p["norm_xy"], pitch_x_m, pitch_y_m)
+        for kf_k in action_kfs[1:]:
+            bk_n = kf_k.get("ball_norm_xy")
+            if bk_n is not None:
+                bm_k = _norm_to_meters(bk_n, pitch_x_m, pitch_y_m)
+                escape_pts_m.append(bm_k)
+                escape_segments_m.append((prev_ball_m, bm_k))
+                prev_ball_m = bm_k
+            ck_p = next((p for p in kf_k.get("players", []) if int(p["track_id"]) == carrier_tid and p.get("norm_xy")), None)
+            if ck_p is not None:
+                cm_k = _norm_to_meters(ck_p["norm_xy"], pitch_x_m, pitch_y_m)
+                escape_pts_m.append(cm_k)
+                escape_segments_m.append((prev_car_m, cm_k))
+                prev_car_m = cm_k
+
+        # Add executed pass lane segment (carrier -> actual receiver) if a pass occurs in [t_kf0 .. t_kf0 + 2.2s]
+        actual_pass_info = detect_actual_next_pass(keyframes, idx0, carrier_tid, carrier_team, possession_chain=chain, lookahead_sec=2.2)
+        exec_rec_tid = actual_pass_info.get("actual_receiver_tid")
+        if exec_rec_tid is None:
+            for ev in chain:
+                es = float(ev.get("start_sec", -999.0))
+                if t_kf0 - 0.3 <= es <= t_kf0 + 2.2 and str(ev.get("team", "")) == carrier_team:
+                    rt = (ev.get("receiver") or {}).get("track_id")
+                    if rt is not None:
+                        exec_rec_tid = int(rt)
+                        break
+        exec_rec_obj = next((tm for tm in teammates0 if exec_rec_tid is not None and int(tm["track_id"]) == int(exec_rec_tid)), None)
+        if exec_rec_obj is not None:
+            c_m0 = _norm_to_meters(carrier_p["norm_xy"], pitch_x_m, pitch_y_m)
+            r_m0 = _norm_to_meters(exec_rec_obj["norm_xy"], pitch_x_m, pitch_y_m)
+            escape_segments_m.append((c_m0, r_m0))
+            escape_pts_m.append(r_m0)
+
+        def _min_dist_to_real_action_m(pt_m: np.ndarray) -> float:
+            best = min(float(np.linalg.norm(pt_m - ep)) for ep in escape_pts_m)
+            for s0, s1 in escape_segments_m:
+                d_seg, _t, _proj = _point_to_segment_projection(pt_m, s0, s1)
+                if d_seg < best:
+                    best = d_seg
+            return best
+
         passive_candidates: List[Dict[str, Any]] = []
         for m in def_metrics:
             if m["mean_closing_mps"] >= 1.5 or m["peak_closing_mps"] >= 2.2:
                 continue
             d0_obj = m["player_obj"]
             d_m0 = _norm_to_meters(d0_obj["norm_xy"], pitch_x_m, pitch_y_m)
-            # Distance to closest open attacking teammate (runner) or ball carrier
-            nearest_tm_m0 = m["dist0_m"]
-            tracked_tm_tid: Optional[int] = None
-            tracked_tm_label: Optional[str] = None
-            for tm in teammates0:
-                tm_d = float(np.linalg.norm(_norm_to_meters(tm["norm_xy"], pitch_x_m, pitch_y_m) - d_m0))
-                if tm_d < nearest_tm_m0:
-                    nearest_tm_m0 = tm_d
-                    tracked_tm_tid = int(tm["track_id"])
-                    tracked_tm_label = _player_label(tm)
+            dist_to_action_m = _min_dist_to_real_action_m(d_m0)
 
-            # Check if gap to that runner widens across win_kfs
+            # HARD R2 ANTI-HALLUCINATION GATE: Strictly [2.5m, 11.0m] of real executed pass lane or escape trajectory!
+            if not (2.5 <= dist_to_action_m <= 11.0):
+                continue
+
+            tracked_tm_label = _player_label(exec_rec_obj) if exec_rec_obj is not None else None
             gap_growth_m = 0.0
-            if tracked_tm_tid is not None and len(win_kfs) >= 2:
-                last_kf = win_kfs[-1]
+            if exec_rec_obj is not None and len(action_kfs) >= 2:
+                last_kf = action_kfs[-1]
                 dk_last = next((p for p in last_kf.get("players", []) if int(p["track_id"]) == m["track_id"] and p.get("norm_xy")), None)
-                tk_last = next((p for p in last_kf.get("players", []) if int(p["track_id"]) == tracked_tm_tid and p.get("norm_xy")), None)
+                tk_last = next((p for p in last_kf.get("players", []) if int(p["track_id"]) == int(exec_rec_obj["track_id"]) and p.get("norm_xy")), None)
                 if dk_last is not None and tk_last is not None:
                     end_gap = float(np.linalg.norm(
                         _norm_to_meters(tk_last["norm_xy"], pitch_x_m, pitch_y_m)
                         - _norm_to_meters(dk_last["norm_xy"], pitch_x_m, pitch_y_m)
                     ))
-                    gap_growth_m = end_gap - nearest_tm_m0
+                    init_rec_gap = float(np.linalg.norm(_norm_to_meters(exec_rec_obj["norm_xy"], pitch_x_m, pitch_y_m) - d_m0))
+                    gap_growth_m = end_gap - init_rec_gap
 
-            eff_gap = max(nearest_tm_m0, m["dist0_m"] if tracked_tm_tid is None else nearest_tm_m0)
-            if 3.2 < eff_gap <= 18.0 and (m["mean_closing_mps"] < 0.85 or gap_growth_m >= 1.5):
-                passive_candidates.append({
-                    "track_id": m["track_id"],
-                    "label": m["label"],
-                    "team": pressing_team,
-                    "shirt_no": d0_obj.get("shirt_no"),
-                    "gap_m": round(eff_gap, 2),
-                    "gap_growth_m": round(gap_growth_m, 2),
-                    "mean_closing_mps": m["mean_closing_mps"],
-                    "untracked_runner_label": tracked_tm_label,
-                    "reason": "failed_to_track_runner" if gap_growth_m >= 1.5 else "passive_escorting_gap_over_3_2m",
-                    "_score": (2.0 if gap_growth_m >= 1.5 else 0.0) + max(0.0, 1.2 - m["mean_closing_mps"]) * 2.0 + max(0.0, 10.0 - eff_gap) * 0.15,
-                })
+            passive_candidates.append({
+                "track_id": m["track_id"],
+                "name": d0_obj.get("name"),
+                "label": m["label"],
+                "team": pressing_team,
+                "shirt_no": d0_obj.get("shirt_no"),
+                "gap_m": round(dist_to_action_m, 2),
+                "dist_to_action_m": round(dist_to_action_m, 2),
+                "gap_growth_m": round(gap_growth_m, 2),
+                "mean_closing_mps": m["mean_closing_mps"],
+                "untracked_runner_label": tracked_tm_label,
+                "reason": "failed_to_track_escape_lane" if gap_growth_m >= 1.2 else "passive_within_escape_corridor",
+                "_score": (1.8 if gap_growth_m >= 1.2 else 0.0) + max(0.0, 1.5 - m["mean_closing_mps"]) * 2.0 + max(0.0, 11.0 - dist_to_action_m) * 0.35,
+            })
         passive_candidates.sort(key=lambda c: -c["_score"])
         passive_defender = None
         if passive_candidates:
@@ -895,6 +942,7 @@ def analyze_pressing_events(
             "press_outcome_reason": press_outcome_reason,
             "post_trigger_ball_progress_m": round(ball_prog_m, 2),
             "passive_defender": passive_defender,
+            "structural_gap_fallback": passive_defender is None,
             "defenders_within_12m": n_within_12m,
             "counter_press_closers": n_counter_pressers,
             "avg_closing_mps_top3": round(avg_closing_top3, 2),
@@ -1037,6 +1085,37 @@ def compute_formation_and_subunit_geometry(
     }
 
 
+def _box_intersects_action(
+    qx0: float,
+    qy0: float,
+    qx1: float,
+    qy1: float,
+    traj_pts: List[Tuple[float, float]],
+    prog_lane: Optional[Tuple[Tuple[float, float], Tuple[float, float]]],
+    pad: float = 0.02,
+) -> bool:
+    """Returns True iff any post-freeze carrier/ball point or progressive pass segment enters `[qx0..qx1, qy0..qy1]`."""
+    bx0, bx1 = qx0 - pad, qx1 + pad
+    by0, by1 = qy0 - pad, qy1 + pad
+    for px, py in traj_pts:
+        if bx0 <= px <= bx1 and by0 <= py <= by1:
+            return True
+    # Also sample segments along traj_pts and prog_lane densely so fast passes through the pocket register cleanly
+    segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for i in range(len(traj_pts) - 1):
+        segs.append((traj_pts[i], traj_pts[i + 1]))
+    if prog_lane is not None:
+        segs.append(prog_lane)
+    for (x0, y0), (x1, y1) in segs:
+        for k in range(13):
+            t = k / 12.0
+            sx = x0 + (x1 - x0) * t
+            sy = y0 + (y1 - y0) * t
+            if bx0 <= sx <= bx1 and by0 <= sy <= by1:
+                return True
+    return False
+
+
 def detect_exploitable_zones(
     players: List[Dict[str, Any]],
     attack_dirs: Dict[str, int],
@@ -1046,21 +1125,48 @@ def detect_exploitable_zones(
     pitch_y_m: float = DEFAULT_PITCH_Y_M,
     w_img: int = 1920,
     h_img: int = 1040,
+    post_freeze_trajectory_norm: Optional[List[Tuple[float, float]]] = None,
+    progressive_lane_norm: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None,
+    ref_positions_norm: Optional[List[Tuple[float, float]]] = None,
+    max_centroid_y_norm: float = 0.72,
 ) -> Dict[str, Any]:
     """
-    Milestone L1 Lens: Detects exploitable spatial zones on any freeze frame:
+    Milestone L1 + R2 Lens: Detects action-grounded exploitable spatial zones on any freeze frame:
       (a) `hatched_pockets`: open quadrilateral voids between a team's defensive & midfield
           lines (`width_m > 12.0m`, `depth_m >= 4.0m`, zero interior defenders).
+          R2 Anti-Hallucination Guards:
+            - When `post_freeze_trajectory_norm` or `progressive_lane_norm` is supplied, ONLY
+              emits a pocket if the actual carrier/ball trajectory `[F+1..F+60]` or verified
+              progressive pass lane intersects that zone!
+            - Rejects/avoids any pocket whose centroid covers a referee (`dist < 0.06` norm).
+            - Clamps pocket centroid strictly to `y <= max_centroid_y_norm` (`0.72`, i.e., `yPct <= 72%`)
+              so it never collides with bottom captions.
       (b) `weak_side_isolations`: ball-side overload (`>= 3v2`) leaving a wide attacking
           receiver isolated `1v1` / `1v0` on the far flank.
     """
     valid = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None and not p.get("is_gk")]
+    all_refs: List[Tuple[float, float]] = [
+        (float(p["norm_xy"][0]), float(p["norm_xy"][1]))
+        for p in players
+        if _is_ref(p) and p.get("norm_xy") is not None
+    ]
+    if ref_positions_norm:
+        all_refs.extend((float(r[0]), float(r[1])) for r in ref_positions_norm)
+
+    traj_pts = [(float(pt[0]), float(pt[1])) for pt in (post_freeze_trajectory_norm or [])]
+    has_action_constraint = bool(traj_pts or progressive_lane_norm is not None)
+
     geom = compute_formation_and_subunit_geometry(
         valid, attack_dirs, ball_norm_xy=ball_norm_xy, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img
     )
 
+    def _ref_hits_centroid(cx_n: float, cy_n: float) -> bool:
+        return any(math.hypot(cx_n - rx, cy_n - ry) < 0.065 for rx, ry in all_refs)
+
     hatched_pockets: List[Dict[str, Any]] = []
     for def_team, lines in geom["team_lines"].items():
+        if possession_team and def_team == possession_team and has_action_constraint:
+            continue  # Exploitable open pocket belongs to the defending team!
         back_pts = lines["back_line"]["norm_points"]
         mid_pts = lines["midfield_line"]["norm_points"]
         if len(back_pts) < 2 or len(mid_pts) < 2:
@@ -1072,37 +1178,67 @@ def detect_exploitable_zones(
         if depth_m < 4.0:
             continue
 
-        # Find widest open vertical (y) gap between defending players inside the between-lines band
+        # Enumerate ALL defender-free vertical corridors between the lines (also splitting around REF positions!)
         def_ys = sorted([
             float(p["norm_xy"][1])
             for p in valid
             if str(p["team"]) == def_team and (x_lo + 0.015) < float(p["norm_xy"][0]) < (x_hi - 0.015)
+        ] + [
+            ry for rx, ry in all_refs
+            if (x_lo - 0.03) <= rx <= (x_hi + 0.03)
         ])
-        y_bounds = [0.14] + def_ys + [0.86]
-        best_y0, best_y1 = 0.14, 0.86
-        best_span_m = 0.0
-        for i in range(len(y_bounds) - 1):
-            span_m = (y_bounds[i + 1] - y_bounds[i]) * float(pitch_y_m)
-            if span_m > best_span_m:
-                best_span_m = span_m
-                best_y0, best_y1 = y_bounds[i], y_bounds[i + 1]
+        y_top_lim = 0.14
+        y_bot_lim = min(0.84, float(max_centroid_y_norm) + 0.10)
+        y_bounds = [y_top_lim] + [y for y in def_ys if y_top_lim < y < y_bot_lim] + [y_bot_lim]
 
-        if best_span_m > 12.0:
-            # Shrink margins gently so the quadrilateral sits cleanly inside the open grass pocket
+        best_cand: Optional[Dict[str, Any]] = None
+        for i in range(len(y_bounds) - 1):
+            y0, y1 = y_bounds[i], y_bounds[i + 1]
+            # Trim bottom so centroid stays strictly <= max_centroid_y_norm (yPct <= 72%)
+            if 0.5 * (y0 + y1) > float(max_centroid_y_norm):
+                y1 = min(y1, 2.0 * float(max_centroid_y_norm) - y0)
+            if y1 <= y0:
+                continue
+            span_m = (y1 - y0) * float(pitch_y_m)
+            if span_m <= 12.0:
+                continue
+
             pad_x = min(0.015, (x_hi - x_lo) * 0.12)
-            pad_y = min(0.03, (best_y1 - best_y0) * 0.08)
+            pad_y = min(0.03, (y1 - y0) * 0.08)
             qx0, qx1 = round(x_lo + pad_x, 4), round(x_hi - pad_x, 4)
-            qy0, qy1 = round(best_y0 + pad_y, 4), round(best_y1 - pad_y, 4)
+            qy0, qy1 = round(y0 + pad_y, 4), round(y1 - pad_y, 4)
+            cx_n = round(0.5 * (qx0 + qx1), 4)
+            cy_n = round(0.5 * (qy0 + qy1), 4)
+
+            if cy_n > float(max_centroid_y_norm) + 1e-4:
+                continue
+            if _ref_hits_centroid(cx_n, cy_n):
+                continue
+
+            intersects = True
+            if has_action_constraint:
+                intersects = _box_intersects_action(qx0, qy0, qx1, qy1, traj_pts, progressive_lane_norm)
+                if not intersects:
+                    continue
+
             quad_norm = [[qx0, qy0], [qx1, qy0], [qx1, qy1], [qx0, qy1]]
-            hatched_pockets.append({
+            cand = {
                 "defending_team": def_team,
-                "width_m": round(best_span_m, 2),
+                "width_m": round(span_m, 2),
                 "depth_m": round(depth_m, 2),
-                "area_m2": round(best_span_m * depth_m, 1),
-                "centroid_norm_xy": [round(0.5 * (qx0 + qx1), 4), round(0.5 * (qy0 + qy1), 4)],
+                "area_m2": round(span_m * depth_m, 1),
+                "centroid_norm_xy": [cx_n, cy_n],
+                "centroid_y_pct": round(cy_n * 100.0, 2),
+                "action_grounded": bool(intersects),
+                "ref_safe": True,
                 "polygon_norm_xy": quad_norm,
                 "polygon_screen_xy": [_norm_to_screen((pt[0], pt[1]), w_img, h_img) for pt in quad_norm],
-            })
+            }
+            if best_cand is None or cand["width_m"] > best_cand["width_m"]:
+                best_cand = cand
+
+        if best_cand is not None:
+            hatched_pockets.append(best_cand)
 
     # Weak-side 1v1 isolation detection
     weak_side_isolations: List[Dict[str, Any]] = []
@@ -1308,6 +1444,30 @@ def enrich_tactical_timeline(
             w_img=w_img,
             h_img=h_img,
         )
+        # Milestone R2: Ground hatched pockets strictly on real post-freeze play [F+1..F+60] or progressive lane
+        t_cur = float(kf.get("abs_sec", k_i))
+        post_traj_norm: List[Tuple[float, float]] = []
+        for kf_f in keyframes[k_i:]:
+            tf = float(kf_f.get("abs_sec", 0.0))
+            if tf > t_cur + 2.1:
+                break
+            if kf_f.get("ball_norm_xy") is not None:
+                bn_f = kf_f["ball_norm_xy"]
+                post_traj_norm.append((float(bn_f[0]), float(bn_f[1])))
+            cf_p = next((p for p in kf_f.get("players", []) if int(p["track_id"]) == int(cid) and p.get("norm_xy")), None)
+            if cf_p is not None:
+                post_traj_norm.append((float(cf_p["norm_xy"][0]), float(cf_p["norm_xy"][1])))
+        top_prog_opt = net["progressive_options"][0]
+        prog_lane_norm = (
+            (float(top_prog_opt["from_norm_xy"][0]), float(top_prog_opt["from_norm_xy"][1])),
+            (float(top_prog_opt["to_norm_xy"][0]), float(top_prog_opt["to_norm_xy"][1])),
+        )
+        ref_pts_norm = [
+            (float(p["norm_xy"][0]), float(p["norm_xy"][1]))
+            for p in kf.get("players", [])
+            if _is_ref(p) and p.get("norm_xy") is not None
+        ]
+
         zones = detect_exploitable_zones(
             players,
             attack_dirs,
@@ -1317,6 +1477,10 @@ def enrich_tactical_timeline(
             pitch_y_m=pitch_y_m,
             w_img=w_img,
             h_img=h_img,
+            post_freeze_trajectory_norm=post_traj_norm,
+            progressive_lane_norm=prog_lane_norm,
+            ref_positions_norm=ref_pts_norm,
+            max_centroid_y_norm=0.72,
         )
         spatial_geometry_snapshots.append({
             "keyframe_sec": int(kf.get("sec", k_i)),

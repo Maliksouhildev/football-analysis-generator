@@ -509,6 +509,90 @@ class TestTacticalBrain(unittest.TestCase):
         for i in range(len(fixed) - 1):
             self.assertGreater(fixed[i + 1]["start_frame"], fixed[i]["end_frame"])
 
+    def test_r2_anti_hallucination_blame_and_action_grounded_pockets(self):
+        # 1) Distant defender (> 11m away from actual escape trajectory / pass lane) MUST NOT be blamed!
+        kfs_far = []
+        for s in range(5):
+            kfs_far.append({
+                "sec": s,
+                "abs_sec": 700.0 + s,
+                "clock": f"11:{40 + s:02d}",
+                "ball_norm_xy": [0.35 + 0.04 * s, 0.25],  # Action stays in top-left corridor (y=0.25)
+                "players": [
+                    {"track_id": 1, "name": "GK Home", "team": "BAR", "is_gk": True, "norm_xy": [0.08, 0.50]},
+                    {"track_id": 2, "name": "GK Away", "team": "REA", "is_gk": True, "norm_xy": [0.92, 0.50]},
+                    {"track_id": 10, "name": "Valverde", "team": "REA", "is_gk": False, "norm_xy": [0.35 + 0.04 * s, 0.25]},
+                    {"track_id": 11, "name": "Guler", "team": "REA", "is_gk": False, "norm_xy": [0.46, 0.22]},
+                    # Active presser closing aggressively (>= 2.2 m/s peak -> never blamed)
+                    {"track_id": 20, "name": "Active Presser", "team": "BAR", "is_gk": False, "norm_xy": [0.42 - 0.05 * s, 0.27]},
+                    # Distant irrelevant player (Anthony Gordon ~25m away on opposite bottom flank y=0.82)
+                    {"track_id": 25, "name": "Anthony Gordon", "team": "BAR", "is_gk": False, "norm_xy": [0.75, 0.82]},
+                ],
+            })
+        tl_far = {
+            "keyframes_1hz": kfs_far,
+            "possession_chain": [
+                {"team": "REA", "start_sec": 701.5, "clock": "11:41", "passer": {"track_id": 10}, "receiver": {"track_id": 11}},
+            ],
+            "telestration_cues": [{"cue_type": "high_press", "time_range_sec": [700.0, 703.0], "clock": "11:40", "carrier_track_id": 10, "carrier_team": "REA", "pressing_team": "BAR"}],
+        }
+        res_far = analyze_pressing_events(tl_far)
+        self.assertIsNone(res_far[0]["passive_defender"], f"Distant >11m player must never be blamed: {res_far[0]['passive_defender']}")
+        self.assertTrue(res_far[0]["structural_gap_fallback"])
+
+        # 2) Action-grounded open pockets: reject non-intersecting pockets, REF-covered pockets, and yPct > 72%
+        players = [
+            {"track_id": 30, "name": "Def1", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.16]},
+            {"track_id": 31, "name": "Def2", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.42]},
+            {"track_id": 32, "name": "Def3", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.72]},
+            {"track_id": 33, "name": "Mid1", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.18]},
+            {"track_id": 34, "name": "Mid2", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.34]},
+            {"track_id": 35, "name": "Mid3", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.46]},
+            {"track_id": 40, "name": "Carrier", "team": "BAR", "is_gk": False, "norm_xy": [0.40, 0.24]},
+            # Referee sitting right at (0.65, 0.48) inside the open void!
+            {"track_id": 99, "name": None, "team": "REF", "is_gk": False, "norm_xy": [0.65, 0.48]},
+        ]
+        atk_dirs = {"BAR": 1, "REA": -1}
+        # (a) Play stays far away on left side (x=0.15..0.25) -> 0 hallucinated pockets!
+        z_miss = detect_exploitable_zones(
+            players, atk_dirs, ball_norm_xy=[0.20, 0.25], possession_team="BAR",
+            post_freeze_trajectory_norm=[(0.18, 0.25), (0.22, 0.26)],
+            max_centroid_y_norm=0.72,
+        )
+        self.assertEqual(len(z_miss["hatched_pockets"]), 0, "Non-intersecting open pocket must not be emitted")
+
+        # (b) Real progressive pass cuts through (0.52..0.78, y=0.62) -> pocket emitted, ref-safe, yPct <= 72%!
+        z_hit = detect_exploitable_zones(
+            players, atk_dirs, ball_norm_xy=[0.40, 0.58], possession_team="BAR",
+            post_freeze_trajectory_norm=[(0.48, 0.60), (0.64, 0.64)],
+            ref_positions_norm=[(0.65, 0.48)],
+            max_centroid_y_norm=0.72,
+        )
+        self.assertGreaterEqual(len(z_hit["hatched_pockets"]), 1)
+        pk0 = z_hit["hatched_pockets"][0]
+        self.assertTrue(pk0["action_grounded"])
+        self.assertTrue(pk0["ref_safe"])
+        self.assertLessEqual(pk0["centroid_y_pct"], 72.0)
+        # Centroid must stay clear of REF at (0.65, 0.48)
+        cx, cy = pk0["centroid_norm_xy"]
+        self.assertGreaterEqual(((cx - 0.65) ** 2 + (cy - 0.48) ** 2) ** 0.5, 0.06)
+
+        # 3) Real El Clasico enriched data: 0 distant (>11m) players blamed, 100% pockets action-grounded & <= 72%
+        enr_p = Path("output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
+        if enr_p.is_file():
+            enr = json.loads(enr_p.read_text(encoding="utf-8"))
+            for pr in enr.get("pressing_analysis") or []:
+                pd = pr.get("passive_defender")
+                if pd is not None:
+                    d_act = float(pd.get("dist_to_action_m", pd.get("gap_m", 99.0)))
+                    self.assertTrue(2.5 <= d_act <= 11.0, f"Blamed defender outside [2.5, 11.0]m: {pd}")
+                    self.assertNotIn("Gordon", str(pd.get("name") or pd.get("label") or ""))
+            for snap in enr.get("spatial_geometry") or []:
+                for pk in snap.get("hatched_pockets") or []:
+                    self.assertTrue(pk.get("action_grounded"), f"Un-grounded pocket at {snap.get('clock')}")
+                    self.assertTrue(pk.get("ref_safe"), f"REF-unsafe pocket at {snap.get('clock')}")
+                    self.assertLessEqual(float(pk.get("centroid_y_pct", 100.0)), 72.0)
+
 
 if __name__ == "__main__":
     unittest.main()

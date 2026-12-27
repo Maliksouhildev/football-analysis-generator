@@ -130,6 +130,22 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     freeze_alignment_violations = int(meta_info.get("freeze_alignment_violations", 0))
     ref_overlay_violations = int(meta_info.get("ref_overlay_violations", 0))
     max_freeze_alignment_err_px = float(meta_info.get("max_freeze_alignment_err_px", 0.0))
+    spoiling_4beat_violations = int(meta_info.get("spoiling_4beat_violations", 0))
+    pocket_caption_collisions = int(meta_info.get("pocket_caption_collisions", 0))
+
+    # Independently verify 4-beat non-spoiling chronology directly from segment timelines
+    segs = payload.get("segments", [])
+    for si in range(len(segs) - 1):
+        d0 = segs[si].get("director_data") or {}
+        d1 = segs[si + 1].get("director_data") or {}
+        r0, r1 = str(d0.get("beatRole") or ""), str(d1.get("beatRole") or "")
+        ct0, ct1 = d0.get("chapterTimeline") or {}, d1.get("chapterTimeline") or {}
+        if r0 == "loupe_motion" and r1 == "causal_freeze":
+            if ct1.get("freezeFrame") is None or int(ct0.get("sourceEndFrame", -1)) != int(ct1["freezeFrame"]):
+                spoiling_4beat_violations += 1
+        if r0 == "causal_freeze" and r1 == "unfrozen_payoff":
+            if ct0.get("freezeFrame") is None or int(ct1.get("sourceStartFrame", -1)) != int(ct0["freezeFrame"]) + 1:
+                spoiling_4beat_violations += 1
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
@@ -157,6 +173,10 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {freeze_alignment_violations} freeze-frame foot alignment violations (> 10px, max={max_freeze_alignment_err_px:.1f}px)")
     if ref_overlay_violations > 0:
         issues.append(f"Found {ref_overlay_violations} REF coordinates leaked into overlays")
+    if spoiling_4beat_violations > 0:
+        issues.append(f"Found {spoiling_4beat_violations} non-spoiling 4-beat chronology violations")
+    if pocket_caption_collisions > 0:
+        issues.append(f"Found {pocket_caption_collisions} open pocket caption collisions (yPct > 72%)")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -183,6 +203,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "freeze_alignment_violations": freeze_alignment_violations,
         "ref_overlay_violations": ref_overlay_violations,
         "max_freeze_alignment_err_px": max_freeze_alignment_err_px,
+        "spoiling_4beat_violations": spoiling_4beat_violations,
+        "pocket_caption_collisions": pocket_caption_collisions,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
