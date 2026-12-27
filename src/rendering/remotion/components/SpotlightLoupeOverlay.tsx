@@ -34,7 +34,7 @@ export interface SpotlightLoupeOverlayProps {
   canvasH?: number;
 }
 
-const MAX_PILL_Y_PCT = 78;
+const MAX_PILL_Y_PCT = 74;
 
 const resolvePos = (t: LoupeTargetSpec, frame: number): [number, number] => {
   if (Array.isArray(t.trajectory) && t.trajectory.length > 0) {

@@ -22,7 +22,7 @@ export interface LightBeamOverlayProps {
   canvasH?: number;
 }
 
-const MAX_PILL_Y_PCT = 78;
+const MAX_PILL_Y_PCT = 74;
 
 const resolveBeamPos = (b: LightBeamSpec, frame: number): [number, number] => {
   if (Array.isArray(b.trajectory) && b.trajectory.length > 0) {

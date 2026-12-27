@@ -30,6 +30,13 @@ export interface FeaturedPlayerProof {
   passMap?: StatsProofPassVector[];
 }
 
+export interface DebatePhaseSpec {
+  startFrame: number;
+  title?: string;
+  question?: string;
+  subtitle?: string;
+}
+
 export interface StatsProofCardProps {
   title?: string;
   homeTeam: string;
@@ -41,13 +48,15 @@ export interface StatsProofCardProps {
   featuredPlayer?: FeaturedPlayerProof | null;
   startFrame?: number;
   durationFrames?: number;
+  seamlessEdge?: boolean;
+  debatePhase?: DebatePhaseSpec;
 }
 
 /**
- * StatsProofCard (Full-Screen Sofascore-Style Broadcast Proof Card)
+ * StatsProofCard (Full-Screen Sofascore-Style Broadcast Proof Card + Seamless Debate Outro)
  *
- * Always renders over a heavily dimmed & frosted full-screen backdrop so statistical
- * evidence NEVER clashes with unrelated close-up player footage.
+ * Always renders over a solid dark frosted backdrop so statistical evidence and the
+ * binary debate CTA NEVER flash raw match footage between them.
  */
 export const StatsProofCard: React.FC<StatsProofCardProps> = ({
   title = 'MATCH TELEMETRY PROOF',
@@ -60,6 +69,8 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
   featuredPlayer,
   startFrame = 0,
   durationFrames = 300,
+  seamlessEdge = false,
+  debatePhase,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -72,11 +83,23 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
     fps,
     config: { damping: 16, stiffness: 110, mass: 0.85 },
   });
-  const fadeOut = interpolate(relFrame, [Math.max(18, durationFrames - 16), durationFrames], [1, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const opacity = Math.min(Math.min(1, cardPop), fadeOut);
+  const fadeOut = seamlessEdge
+    ? 1
+    : interpolate(relFrame, [Math.max(18, durationFrames - 16), durationFrames], [1, 0], {
+        extrapolateLeft: 'clamp',
+        extrapolateRight: 'clamp',
+      });
+  const opacity = seamlessEdge ? 1 : Math.min(Math.min(1, cardPop), fadeOut);
+
+  const inDebate = Boolean(debatePhase && relFrame >= debatePhase.startFrame);
+  const debateP = debatePhase
+    ? interpolate(relFrame, [debatePhase.startFrame, debatePhase.startFrame + 16], [0, 1], {
+        extrapolateLeft: 'clamp',
+        extrapolateRight: 'clamp',
+        easing: Easing.out(Easing.cubic),
+      })
+    : 0;
+  const activeTitle = inDebate && debatePhase?.title ? debatePhase.title : title;
 
   const pitchW = 460;
   const pitchH = 290;
@@ -89,8 +112,7 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
         pointerEvents: 'none',
         zIndex: 66,
         opacity,
-        background: 'radial-gradient(ellipse 90% 85% at 50% 45%, rgba(11, 18, 32, 0.86) 0%, rgba(4, 7, 15, 0.95) 100%)',
-        backdropFilter: 'blur(12px)',
+        background: 'radial-gradient(ellipse 90% 85% at 50% 45%, rgba(11, 18, 32, 0.96) 0%, rgba(4, 7, 15, 1.0) 100%)',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
@@ -120,7 +142,7 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
         </div>
 
         <div style={{ textAlign: 'center' }}>
-          <div style={{ color: '#94A3B8', fontSize: 12, fontWeight: 900, letterSpacing: '0.18em' }}>{title}</div>
+          <div style={{ color: inDebate ? '#FACC15' : '#94A3B8', fontSize: 12, fontWeight: 900, letterSpacing: '0.18em' }}>{activeTitle}</div>
           {scoreline && (
             <div style={{ color: '#F8FAFC', fontSize: 32, fontWeight: 900, letterSpacing: '0.08em', marginTop: 2 }}>
               {scoreline}
@@ -142,7 +164,8 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
           display: 'flex',
           gap: 28,
           alignItems: 'stretch',
-          transform: `translateY(${((1 - Math.min(1, cardPop)) * 22).toFixed(1)}px)`,
+          opacity: 1 - debateP * 0.58,
+          transform: `translateY(${((1 - Math.min(1, cardPop)) * 22).toFixed(1)}px) scale(${(1 - debateP * 0.03).toFixed(4)})`,
         }}
       >
         {/* Left: Sofascore-Style Team Comparison Bars */}
@@ -323,6 +346,56 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
           </div>
         )}
       </div>
+
+      {/* Seamless Binary Debate CTA Overlay (cross-fades inside the same continuous card) */}
+      {debatePhase && debateP > 0.01 && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            transform: `translate(-50%, ${(-50 + (1 - debateP) * 14).toFixed(1)}%) scale(${(0.95 + 0.05 * debateP).toFixed(4)})`,
+            opacity: debateP,
+            width: '78%',
+            maxWidth: 1220,
+            padding: '38px 46px',
+            borderRadius: 24,
+            background: 'rgba(8, 13, 24, 0.96)',
+            border: '2px solid rgba(250, 204, 21, 0.65)',
+            boxShadow: '0 30px 70px rgba(0,0,0,0.75), 0 0 42px rgba(250, 204, 21, 0.18)',
+            textAlign: 'center',
+            zIndex: 4,
+          }}
+        >
+          <div
+            style={{
+              display: 'inline-block',
+              padding: '6px 16px',
+              borderRadius: 999,
+              background: 'rgba(250, 204, 21, 0.16)',
+              border: '1px solid rgba(250, 204, 21, 0.55)',
+              color: '#FDE047',
+              fontSize: 13,
+              fontWeight: 900,
+              letterSpacing: '0.18em',
+              marginBottom: 18,
+            }}
+          >
+            {debatePhase.subtitle || 'JOIN THE DEBATE'}
+          </div>
+          <div
+            style={{
+              color: '#F8FAFC',
+              fontSize: 36,
+              lineHeight: 1.32,
+              fontWeight: 900,
+              letterSpacing: '-0.01em',
+            }}
+          >
+            {debatePhase.question}
+          </div>
+        </div>
+      )}
     </AbsoluteFill>
   );
 };

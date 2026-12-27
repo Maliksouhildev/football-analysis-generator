@@ -459,3 +459,20 @@
   - Replaced loose teammate-distance blame with a strict real-action corridor gate in `analyze_pressing_events()`: a defender is ONLY flagged as `passive_defender` if they lie within `2.5m–11.0m` of the **actual executed pass lane or carrier/ball escape trajectory** over `[F .. F+45]` AND fail to close (`mean < 1.5 m/s`, `peak < 2.2 m/s`). When no named defender satisfies this gate (eliminating the distant Anthony Gordon hallucination at `11:37`), LE COACH narrates the **team structural gap** instead.
   - Upgraded `detect_exploitable_zones()` & `director_remotion_builder.py` so `hatched_pockets` are emitted ONLY when the real post-freeze play `[F+1 .. F+60]` or verified progressive lane intersects the void, never cover a `REF` centroid (`dist >= 0.065` norm), and keep `centroidYPct <= 72.0%` clear of bottom captions (`13` ungrounded pockets -> `2` verified action-grounded pockets on El Clasico).
 - **Verification**: Added `test_r2_anti_hallucination_blame_and_action_grounded_pockets` in `tests/test_tactical_brain.py` and 4-beat chronology/pocket assertions in `tests/test_director_v2_remotion.py` -> **`77/77` active unit & integration tests passing** (`spoiling_4beat_violations=0`, `pocket_caption_collisions=0`, `freeze_alignment_violations=0`, `ref_overlay_violations=0`).
+
+## Milestone R3: Clean Broadcast Restraint — 2-Layer Budget, Seamless Outro & Universal Caption Lift
+- **Hard Visual Complexity Budget (`vision_pipeline/director_remotion_builder.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Added `active_overlay_layer_keys()` and `_cap_connectors_to_actor_budget()` enforcing `<= 2` active overlay layers on every 4-beat segment:
+    - **Beat A (`board_state_freeze`)**: ONLY `structureGeometry.connectors` (`<= 6` actors max) — zero pockets, arrows, pressing cages, or ghosts.
+    - **Beat B (`loupe_motion`)**: ONLY `spotlightLoupe` (`1..2` kinematic-smoothed color lenses with track-loss fade-out) — zero formation lines.
+    - **Beat C (`causal_freeze`)**: Single causal mechanism ONLY — either `(passNetwork + ghostSimulation)` with zero formation webs/beams underneath, OR `(lightBeams + <= 1 action-grounded pocket/arrow)` with zero connectors/cages.
+  - Added `complexity_budget_violations == 0` and `outro_flash_violations == 0` hard gates to `run_preflight_audit()`.
+- **Seamless Full-Screen Proof -> Debate Outro (`StatsProofCard.tsx`, `DirectorBeatView.tsx`, `director_remotion_builder.py`)**:
+  - Merged adjacent `stats_proof` + `debate_cta` beats into ONE continuous `stats_proof_outro` segment carrying sequential `audioTracks` and `debatePhase` cross-transition inside `StatsProofCard`.
+  - Eliminated the `<OffthreadVideo>` mount and fade-edge gap underneath `StatsProofCard` (`seamlessEdge={true}`, `startFrame={0}`, `durationFrames={dur}`) guaranteeing `0` raw-footage flash frames between Proof & Binary Debate Outro.
+- **Universal Lower-Third Caption Lift & `yPct <= 74%` Clamping**:
+  - Tightened pill clamping from `78%` to `74%` across `director_remotion_builder.py`, `DirectorBeatView.tsx`, `StructureGeometryOverlay.tsx`, `SpotlightLoupeOverlay.tsx`, `LightBeamOverlay.tsx`, `PassNetworkOverlay.tsx`, and `GhostCounterfactualOverlay.tsx`.
+  - Updated `detect_lower_third_collision()` invocation to scan ALL beats (including Beat A static freezes & Beat B loupes at `sample_step_sec=0.25`), verifying `132px` lift activates on `12:04–12:06` beats (`lc_ch2_a_board`, `lc_ch2_b_loupe`).
+- **Verification**:
+  - Synced all 7 updated TSX components to `remotion-server` & `cursor-mikow-remotion`, confirmed **`ACTIVE_TSC_OK`** (`0` errors across all 11 active TSX files), and rebuilt `/app/build/bundle.js` (`audioTracks`, `debatePhase`, `seamlessEdge` confirmed).
+  - **`77/77` active unit & integration tests passing** across all 10 suites (`beats=10`, `complexity_budget_violations=0`, `outro_flash_violations=0`, `spoiling_4beat_violations=0`, `pocket_caption_collisions=0`, `freeze_alignment_violations=0`, `ref_overlay_violations=0`, `max_freeze_alignment_err_px=0.19px`).

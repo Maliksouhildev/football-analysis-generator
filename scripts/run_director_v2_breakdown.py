@@ -33,6 +33,7 @@ from vision_pipeline.audio_mastering import (
     master_final_video_audio,
 )
 from vision_pipeline.director_remotion_builder import (
+    active_overlay_layer_keys,
     build_director_v2_remotion_payload,
     compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
@@ -132,20 +133,29 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     max_freeze_alignment_err_px = float(meta_info.get("max_freeze_alignment_err_px", 0.0))
     spoiling_4beat_violations = int(meta_info.get("spoiling_4beat_violations", 0))
     pocket_caption_collisions = int(meta_info.get("pocket_caption_collisions", 0))
+    complexity_budget_violations = int(meta_info.get("complexity_budget_violations", 0))
+    outro_flash_violations = int(meta_info.get("outro_flash_violations", 0))
 
-    # Independently verify 4-beat non-spoiling chronology directly from segment timelines
+    # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, and seamless outro
     segs = payload.get("segments", [])
-    for si in range(len(segs) - 1):
-        d0 = segs[si].get("director_data") or {}
-        d1 = segs[si + 1].get("director_data") or {}
-        r0, r1 = str(d0.get("beatRole") or ""), str(d1.get("beatRole") or "")
-        ct0, ct1 = d0.get("chapterTimeline") or {}, d1.get("chapterTimeline") or {}
-        if r0 == "loupe_motion" and r1 == "causal_freeze":
-            if ct1.get("freezeFrame") is None or int(ct0.get("sourceEndFrame", -1)) != int(ct1["freezeFrame"]):
-                spoiling_4beat_violations += 1
-        if r0 == "causal_freeze" and r1 == "unfrozen_payoff":
-            if ct0.get("freezeFrame") is None or int(ct1.get("sourceStartFrame", -1)) != int(ct0["freezeFrame"]) + 1:
-                spoiling_4beat_violations += 1
+    for si in range(len(segs)):
+        d_cur = segs[si].get("director_data") or {}
+        r_cur = str(d_cur.get("beatRole") or "")
+        if r_cur in ("board_state_freeze", "loupe_motion", "causal_freeze"):
+            if len(active_overlay_layer_keys(d_cur)) > 2:
+                complexity_budget_violations += 1
+        if si + 1 < len(segs):
+            d1 = segs[si + 1].get("director_data") or {}
+            r1 = str(d1.get("beatRole") or "")
+            ct0, ct1 = d_cur.get("chapterTimeline") or {}, d1.get("chapterTimeline") or {}
+            if r_cur == "loupe_motion" and r1 == "causal_freeze":
+                if ct1.get("freezeFrame") is None or int(ct0.get("sourceEndFrame", -1)) != int(ct1["freezeFrame"]):
+                    spoiling_4beat_violations += 1
+            if r_cur == "causal_freeze" and r1 == "unfrozen_payoff":
+                if ct0.get("freezeFrame") is None or int(ct1.get("sourceStartFrame", -1)) != int(ct0["freezeFrame"]) + 1:
+                    spoiling_4beat_violations += 1
+            if r_cur == "stats_proof" and r1 == "debate_cta":
+                outro_flash_violations += 1
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
@@ -177,6 +187,10 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {spoiling_4beat_violations} non-spoiling 4-beat chronology violations")
     if pocket_caption_collisions > 0:
         issues.append(f"Found {pocket_caption_collisions} open pocket caption collisions (yPct > 72%)")
+    if complexity_budget_violations > 0:
+        issues.append(f"Found {complexity_budget_violations} beats exceeding R3 <=2 overlay complexity budget")
+    if outro_flash_violations > 0:
+        issues.append(f"Found {outro_flash_violations} unmerged Proof->Debate outro transitions risking raw flash")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -205,6 +219,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "max_freeze_alignment_err_px": max_freeze_alignment_err_px,
         "spoiling_4beat_violations": spoiling_4beat_violations,
         "pocket_caption_collisions": pocket_caption_collisions,
+        "complexity_budget_violations": complexity_budget_violations,
+        "outro_flash_violations": outro_flash_violations,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),

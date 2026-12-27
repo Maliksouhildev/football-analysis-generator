@@ -281,7 +281,7 @@ export const GhostCounterfactualOverlay: React.FC<GhostCounterfactualOverlayProp
         style={{
           position: 'absolute',
           left: Math.max(170, Math.min(canvasW - 170, lMidX)),
-          top: Math.max(115, Math.min(canvasH - 220, lMidY - 58)),
+          top: Math.max(115, Math.min(canvasH * 0.74, lMidY - 58)),
           transform: 'translate(-50%, -50%)',
           display: 'flex',
           flexDirection: 'column',
@@ -339,7 +339,7 @@ export const GhostCounterfactualOverlay: React.FC<GhostCounterfactualOverlayProp
         style={{
           position: 'absolute',
           left: Math.max(120, Math.min(canvasW - 120, curX)),
-          top: Math.max(85, curY - 124),
+          top: Math.max(85, Math.min(canvasH * 0.74, curY - 124)),
           transform: 'translate(-50%, 0)',
           padding: '5px 13px',
           borderRadius: 999,

@@ -61,19 +61,59 @@ def clamp_zoom_centroid(x_pct: float, y_pct: float, lo: float = 18.0, hi: float 
     return round(_clamp(x_pct, lo, hi), 2), round(_clamp(y_pct, lo, hi), 2)
 
 
-def clamp_pill_y_above_subtitles(y_pct: float, max_y_pct: float = 78.0, min_y_pct: float = 8.0) -> float:
-    """Clamps bottom player/zone pill Y-percentages strictly to `<= 78%` so pills never collide with subtitles."""
+def clamp_pill_y_above_subtitles(y_pct: float, max_y_pct: float = 74.0, min_y_pct: float = 8.0) -> float:
+    """Clamps bottom player/zone pill Y-percentages strictly to `<= 74%` so pills never collide with subtitles or TV banners."""
     return round(_clamp(y_pct, min_y_pct, max_y_pct), 2)
+
+
+def active_overlay_layer_keys(director_data: Dict[str, Any]) -> List[str]:
+    """Returns active visual overlay layer keys mounted on a beat (enforces R3 `<= 2` complexity budget)."""
+    keys: List[str] = []
+    if director_data.get("spotlightLoupe"):
+        keys.append("spotlightLoupe")
+    if director_data.get("structureGeometry"):
+        keys.append("structureGeometry")
+    if director_data.get("lightBeams"):
+        keys.append("lightBeams")
+    if director_data.get("pressZone"):
+        keys.append("pressZone")
+    if director_data.get("passNetwork"):
+        keys.append("passNetwork")
+    if director_data.get("ghostSimulation"):
+        keys.append("ghostSimulation")
+    if director_data.get("spotlightActors"):
+        keys.append("spotlightActors")
+    return keys
+
+
+def _cap_connectors_to_actor_budget(connectors: List[Dict[str, Any]], max_actors: int = 6) -> List[Dict[str, Any]]:
+    """Trims connector lines so Beat A setup freezes highlight at most `max_actors` (`<= 6`) grounded players."""
+    out: List[Dict[str, Any]] = []
+    used = 0
+    for cn in connectors:
+        pts = list(cn.get("pointsPct") or [])
+        if len(pts) < 2:
+            continue
+        remaining = int(max_actors) - used
+        if remaining < 2:
+            break
+        trimmed = pts[:remaining]
+        if len(trimmed) >= 2:
+            c_copy = dict(cn)
+            c_copy["pointsPct"] = trimmed
+            out.append(c_copy)
+            used += len(trimmed)
+    return out
 
 
 def validate_livetag_pro_props(
     director_data: Dict[str, Any],
-    max_pill_y_pct: float = 78.0,
+    max_pill_y_pct: float = 74.0,
 ) -> List[str]:
     """
-    Validates Milestone L2 LiveTag Pro overlay props for schema correctness, progressive
+    Validates Milestone L2/R3 LiveTag Pro overlay props for schema correctness, progressive
     reveal frame bounds (`0 <= appearAtFrame < durationFrames`), and subtitle-safe bottom
-    pill clamping (`yPct <= 78%`). Returns a list of error strings (empty = valid).
+    pill clamping (`yPct <= 74%`). Returns a list of error strings (empty = valid).
     """
     errors: List[str] = []
     dur_f = int(director_data.get("durationInFrames", 135) or 135)
@@ -297,8 +337,8 @@ def apply_pill_cap_and_repulsion(
             out[orig_idx]["label"] = ""
 
     # Sort visible pills top-to-bottom and push overlapping pills apart vertically
-    # Clamp strictly above subtitle zone (yPct <= 78% -> canvas_h * 0.78)
-    max_pill_y = canvas_h * 0.78
+    # Clamp strictly above subtitle & lower-third safe zone (yPct <= 74% -> canvas_h * 0.74)
+    max_pill_y = canvas_h * 0.74
     pill_boxes.sort(key=lambda t: t[2])
     placed: List[Tuple[float, float]] = []
     for orig_idx, x_px, ay in pill_boxes:
@@ -859,6 +899,8 @@ def build_director_v2_remotion_payload(
     max_freeze_alignment_err_px: float = 0.0
     spoiling_4beat_violations: int = 0
     pocket_caption_collisions: int = 0
+    complexity_budget_violations: int = 0
+    outro_flash_violations: int = 0
     has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
 
     # Milestone R2: Pre-resolve strict non-spoiling 4-beat chapter anchor pairs (t_setup = F - 75, F)
@@ -2105,18 +2147,97 @@ def build_director_v2_remotion_payload(
             "resumeNormalSpeed": float(resume_normal_speed),
         }
 
-        # Detect high-contrast broadcast lower-third banners so captions smoothly lift above TV graphics
-        has_lt, caption_lift_px = (
-            detect_lower_third_collision(
+        # Milestone R3: Hard Visual Complexity Budget (<= 2 graphic types per freeze, zero spaghetti webs!)
+        if beat_role == "board_state_freeze":
+            # Beat A: ONLY clean grounded team rings + solid connectors for active tactical unit (<= 6 actors)
+            capped_conns = _cap_connectors_to_actor_budget(
+                (structure_geometry or {}).get("connectors") or [], max_actors=6
+            )
+            structure_geometry = (
+                {
+                    "connectors": capped_conns,
+                    "pressingCages": [],
+                    "hatchedPockets": [],
+                    "weakSideIsolations": [],
+                    "arrows": [],
+                }
+                if capped_conns
+                else None
+            )
+            spotlight_actors = []
+            spotlight_loupe = None
+            pass_network = None
+            ghost_sim = None
+            light_beams = None
+            press_zone = None
+
+        elif beat_role == "loupe_motion":
+            # Beat B: ONLY 1-2 kinematic-smoothed color spotlight loupes with track-loss fade-out
+            structure_geometry = None
+            spotlight_actors = []
+            pass_network = None
+            ghost_sim = None
+            light_beams = None
+            press_zone = None
+
+        elif beat_role == "causal_freeze":
+            # Beat C: Single causal mechanism ONLY (<= 2 active overlay layers):
+            #   (a) Pass Network + Ghost Fix  OR  (b) Yellow Light-Beam + 1 Action-Grounded Pocket/Arrow
+            if pass_network or ghost_sim:
+                structure_geometry = None
+                light_beams = None
+                press_zone = None
+                spotlight_actors = []
+            else:
+                # Keep ONLY <= 1 action-grounded hatched pocket (or 1 weak-side iso) + <= 1 arrow; ZERO 10-player webs!
+                pks = list((structure_geometry or {}).get("hatchedPockets") or [])[:1]
+                isos = [] if pks else list((structure_geometry or {}).get("weakSideIsolations") or [])[:1]
+                ars = list((structure_geometry or {}).get("arrows") or [])[:1]
+                for iso_i in isos:
+                    iso_i["centerYPct"] = clamp_pill_y_above_subtitles(float(iso_i.get("centerYPct", 50.0)), max_y_pct=74.0)
+                structure_geometry = (
+                    {
+                        "connectors": [],
+                        "pressingCages": [],
+                        "hatchedPockets": pks,
+                        "weakSideIsolations": isos,
+                        "arrows": ars,
+                    }
+                    if (pks or isos or ars)
+                    else None
+                )
+                press_zone = None
+                spotlight_actors = []
+            if len(active_overlay_layer_keys({
+                "spotlightLoupe": spotlight_loupe,
+                "structureGeometry": structure_geometry,
+                "lightBeams": light_beams,
+                "pressZone": press_zone,
+                "passNetwork": pass_network,
+                "ghostSimulation": ghost_sim,
+                "spotlightActors": spotlight_actors,
+            })) > 2:
+                complexity_budget_violations += 1
+
+        # Detect high-contrast broadcast lower-third banners across ALL beats (including Beat A freezes & Beat B loupes!)
+        if beat_role in ("stats_proof", "debate_cta", "paradox_hook") or backdrop_dim_opacity >= 0.70:
+            has_lt, caption_lift_px = (False, 0)
+        elif raw_video_path.is_file():
+            lt_start_sec = (
+                (int(freeze_frame_idx) / float(fps))
+                if (freeze_frame_idx is not None and freeze_frames > 0 and source_end_frame <= source_start_frame)
+                else (source_start_frame / float(fps))
+            )
+            lt_dur_sec = max(0.5, (source_end_frame - source_start_frame) / float(fps))
+            has_lt, caption_lift_px = detect_lower_third_collision(
                 raw_video_path=raw_video_path,
-                start_sec=source_start_frame / float(fps),
-                duration_sec=max(1.0, (source_end_frame - source_start_frame) / float(fps)),
-                sample_step_sec=1.0,
+                start_sec=lt_start_sec,
+                duration_sec=lt_dur_sec,
+                sample_step_sec=0.25,
                 lift_px=132,
             )
-            if raw_video_path.is_file()
-            else (False, 0)
-        )
+        else:
+            has_lt, caption_lift_px = (False, 0)
 
         director_data: Dict[str, Any] = {
             "beatId": bid,
@@ -2189,7 +2310,70 @@ def build_director_v2_remotion_payload(
         })
         timeline_cursor_sec += seg_sec_exact
 
-    # Milestone R2: Verify strict non-spoiling 4-beat chronology across all chapters
+    # Milestone R3: Merge adjacent `stats_proof` + `debate_cta` into ONE seamless full-screen StatsProofCard segment
+    # (zero raw-footage flash frames between Proof & Binary Debate Outro!)
+    merged_segments: List[Dict[str, Any]] = []
+    si_m = 0
+    while si_m < len(segments):
+        cur_seg = segments[si_m]
+        cur_dd = cur_seg.get("director_data") or {}
+        if (
+            si_m + 1 < len(segments)
+            and str(cur_dd.get("beatRole") or "") == "stats_proof"
+            and str((segments[si_m + 1].get("director_data") or {}).get("beatRole") or "") == "debate_cta"
+            and cur_dd.get("statsProofCard")
+        ):
+            nxt_seg = segments[si_m + 1]
+            nxt_dd = nxt_seg.get("director_data") or {}
+            proof_f = int(cur_dd["durationInFrames"])
+            cta_f = int(nxt_dd["durationInFrames"])
+            total_f = proof_f + cta_f
+            total_dur_s = round(total_f / float(fps), 4)
+
+            spc_merged = dict(cur_dd["statsProofCard"])
+            spc_merged["seamlessEdge"] = True
+            spc_merged["debatePhase"] = {
+                "startFrame": proof_f,
+                "title": "THE TACTICAL VERDICT",
+                "question": str(nxt_dd.get("narrationText") or ""),
+                "subtitle": "JOIN THE DEBATE",
+            }
+            audio_tracks = []
+            if cur_dd.get("audioUrl"):
+                audio_tracks.append({"audioUrl": cur_dd["audioUrl"], "startFrame": 0})
+            if nxt_dd.get("audioUrl"):
+                audio_tracks.append({"audioUrl": nxt_dd["audioUrl"], "startFrame": proof_f})
+
+            cur_dd_new = dict(cur_dd)
+            cur_dd_new["beatRole"] = "stats_proof_outro"
+            cur_dd_new["title"] = "Full-Match Proof & Tactical Verdict"
+            cur_dd_new["durationInFrames"] = total_f
+            cur_dd_new["resumeFrames"] = total_f
+            cur_dd_new["statsProofCard"] = spc_merged
+            cur_dd_new["audioTracks"] = audio_tracks
+            cur_dd_new["backdropDimOpacity"] = max(0.86, float(cur_dd.get("backdropDimOpacity", 0.86) or 0.86))
+            cur_dd_new["captionBottomOffsetPx"] = 0
+
+            merged_seg = dict(cur_seg)
+            merged_seg["id"] = f"{cur_seg['id']}_and_{nxt_seg['id']}"
+            merged_seg["duration"] = total_dur_s
+            merged_seg["durationInFrames"] = total_f
+            merged_seg["duration_frames"] = total_f
+            merged_seg["director_data"] = cur_dd_new
+            merged_segments.append(merged_seg)
+            si_m += 2
+        else:
+            if cur_dd.get("statsProofCard"):
+                cur_dd["statsProofCard"] = {**cur_dd["statsProofCard"], "seamlessEdge": True}
+            merged_segments.append(cur_seg)
+            si_m += 1
+    segments = merged_segments
+    total_merged = len(segments)
+    for new_idx, seg_item in enumerate(segments, 1):
+        seg_item["director_data"]["beatIndex"] = new_idx
+        seg_item["director_data"]["totalBeats"] = total_merged
+
+    # Milestone R2/R3: Verify strict non-spoiling 4-beat chronology + zero outro flash frames
     for si in range(len(segments) - 1):
         d0 = segments[si].get("director_data") or {}
         d1 = segments[si + 1].get("director_data") or {}
@@ -2207,6 +2391,9 @@ def build_director_v2_remotion_payload(
                 preflight_issues.append(
                     f"{d0.get('beatId')}->{d1.get('beatId')}: Beat D start {ct1.get('sourceStartFrame')} != Beat C freeze+1 {int(ct0.get('freezeFrame') or 0) + 1}"
                 )
+        if r0 == "stats_proof" and r1 == "debate_cta":
+            outro_flash_violations += 1
+            preflight_issues.append("Unmerged stats_proof -> debate_cta risks raw-footage flash frame")
 
     subtitles = _build_subtitles_from_beats(sub_meta, highlight_vocab)
 
@@ -2234,6 +2421,8 @@ def build_director_v2_remotion_payload(
             "max_freeze_alignment_err_px": round(float(max_freeze_alignment_err_px), 2),
             "spoiling_4beat_violations": int(spoiling_4beat_violations),
             "pocket_caption_collisions": int(pocket_caption_collisions),
+            "complexity_budget_violations": int(complexity_budget_violations),
+            "outro_flash_violations": int(outro_flash_violations),
             "preflight_issues": preflight_issues,
         },
     }

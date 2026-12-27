@@ -80,6 +80,7 @@ export interface DirectorBeatSegmentData {
   resumeFrames?: number;
   durationInFrames: number;
   audioUrl?: string;
+  audioTracks?: { audioUrl: string; startFrame: number }[];
   visualLayers: string[];
   revealSchedule?: { element: string; appear_at_frame: number; role?: string }[];
   chapterBannerPosition?: 'top-center';
@@ -167,7 +168,7 @@ const computeRepelledPills = (
     .sort((p, q) => priority(p.a.role) - priority(q.a.role) || p.idx - q.idx)
     .slice(0, maxPills);
 
-  const maxPillY = height * 0.78; // Strictly above subtitle zone (yPct <= 78%)
+  const maxPillY = height * 0.74; // Strictly above subtitle & TV lower-third zone (yPct <= 74%)
   const items = candidates
     .map(({ a, idx, lbl }) => {
       const [xp, yp] = resolveActorPct(a, frame);
@@ -294,17 +295,28 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
       ? computeRepelledPills(visibleSpotlightActors, frame, width, height, inPreRoll ? 1 : 3, 34, 190)
       : new Map<number, { x: number; y: number; label: string }>();
 
+  const isFullScreenProofCard = Boolean(data.statsProofCard);
+
   return (
     <AbsoluteFill style={{ backgroundColor: '#05070a', overflow: 'hidden' }}>
-      {/* Exact Kokoro TTS audio for this beat (never clipped/truncated) */}
-      {data.audioUrl && (
-        <Audio
-          src={data.audioUrl}
-          volume={1.0}
-        />
+      {/* Exact Kokoro TTS audio track(s) for this beat (supports merged Proof -> Debate outro seamlessly) */}
+      {Array.isArray(data.audioTracks) && data.audioTracks.length > 0 ? (
+        data.audioTracks.map((tr, ti) => (
+          <Sequence key={`aud-${ti}`} from={Math.max(0, tr.startFrame)}>
+            <Audio src={tr.audioUrl} volume={1.0} />
+          </Sequence>
+        ))
+      ) : (
+        data.audioUrl && (
+          <Audio
+            src={data.audioUrl}
+            volume={1.0}
+          />
+        )
       )}
 
-      {/* Camera-transformed 3-phase continuous clean raw video + spatial overlays */}
+      {/* Camera-transformed 3-phase continuous clean raw video + spatial overlays (hidden under full-screen StatsProofCard to guarantee 0 flash frames!) */}
+      {!isFullScreenProofCard && (
       <AbsoluteFill
         style={{
           transform: `translate(${tx.toFixed(2)}px, ${ty.toFixed(2)}px) scale(${zoomScale.toFixed(5)})`,
@@ -588,6 +600,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           />
         )}
       </AbsoluteFill>
+      )}
 
       {/* LiveTag Pro Overlay D: Paradox Hook Broadcast Intro (Ken Burns + Title + Paradox Badge) */}
       {data.paradoxHookIntro && (
@@ -597,12 +610,13 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* LiveTag Pro Overlay E: Full-Screen Frosted Stats Proof Card (never over unrelated player close-ups) */}
+      {/* LiveTag Pro Overlay E: Full-Screen Frosted Stats Proof Card (seamless full duration, 0 raw flash frames!) */}
       {data.statsProofCard && (
         <StatsProofCard
           {...data.statsProofCard}
-          startFrame={8}
-          durationFrames={Math.max(60, dur - 14)}
+          startFrame={0}
+          durationFrames={dur}
+          seamlessEdge={true}
         />
       )}
 

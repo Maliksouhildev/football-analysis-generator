@@ -11,6 +11,7 @@ from scripts.run_director_v2_breakdown import run_preflight_audit
 from vision_pipeline.director_remotion_builder import (
     _compact_last_name_label,
     _tokenize_caption_text,
+    active_overlay_layer_keys,
     apply_pill_cap_and_repulsion,
     build_director_v2_remotion_payload,
     clamp_pill_y_above_subtitles,
@@ -252,9 +253,9 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertGreater(out_s, prev_s)
 
     def test_l2_livetag_pro_schemas_reveal_bounds_and_subtitle_pill_clamp(self) -> None:
-        # 1) Bottom pill clamping strictly <= 78% (prevents CUCURELLA 95% / bottom pills colliding with subtitles)
-        self.assertEqual(clamp_pill_y_above_subtitles(94.5), 78.0)
-        self.assertEqual(clamp_pill_y_above_subtitles(78.0), 78.0)
+        # 1) Bottom pill clamping strictly <= 74% (prevents bottom pills colliding with subtitles & TV banners)
+        self.assertEqual(clamp_pill_y_above_subtitles(94.5), 74.0)
+        self.assertEqual(clamp_pill_y_above_subtitles(74.0), 74.0)
         self.assertEqual(clamp_pill_y_above_subtitles(42.3), 42.3)
 
         bottom_actors = [
@@ -262,7 +263,7 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
         ]
         clamped = apply_pill_cap_and_repulsion(bottom_actors, max_pills=3, min_dy_px=34.0)
         final_y_pct = (clamped[0]["yPct"] * 10.8 + clamped[0]["pillOffsetY"]) / 10.8
-        self.assertLessEqual(final_y_pct, 78.05)
+        self.assertLessEqual(final_y_pct, 74.05)
 
         # 2) Valid full LiveTag Pro prop bundle passes schema + progressive reveal bounds
         valid_dd = {
@@ -321,8 +322,8 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             "StatsProofCard.tsx",
         ):
             self.assertTrue((comp_dir / fname).is_file(), f"Missing {fname}")
-        self.assertIn("0.78", (comp_dir / "PassNetworkOverlay.tsx").read_text(encoding="utf-8"))
-        self.assertIn("0.78", (comp_dir / "DirectorBeatView.tsx").read_text(encoding="utf-8"))
+        self.assertIn("0.74", (comp_dir / "PassNetworkOverlay.tsx").read_text(encoding="utf-8"))
+        self.assertIn("0.74", (comp_dir / "DirectorBeatView.tsx").read_text(encoding="utf-8"))
 
     def test_l3_le_coach_4beat_loop_progressive_reveals_and_post_whatif_cap(self) -> None:
         run_dir = Path("output/screen_rec_171709_v13_prod")
@@ -375,34 +376,71 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertGreaterEqual(len(board_dds), 2)
             self.assertGreaterEqual(len(loupe_dds), 2)
             self.assertGreaterEqual(len(causal_dds), 2)
+            for bdd in board_dds:
+                # R3 Beat A: ONLY clean grounded team rings + connectors (<= 6 actors), ZERO pockets/arrows/ghosts/cages
+                self.assertEqual(active_overlay_layer_keys(bdd), ["structureGeometry"])
+                sg_a = bdd["structureGeometry"]
+                self.assertEqual(sg_a["hatchedPockets"], [])
+                self.assertEqual(sg_a["arrows"], [])
+                self.assertEqual(sg_a["pressingCages"], [])
+                total_pts = sum(len(c["pointsPct"]) for c in sg_a["connectors"])
+                self.assertLessEqual(total_pts, 6)
             for ldd in loupe_dds:
-                self.assertIsNotNone(ldd["spotlightLoupe"])
+                # R3 Beat B: ONLY 1-2 tracked color loupes, ZERO formation lines
+                self.assertEqual(active_overlay_layer_keys(ldd), ["spotlightLoupe"])
+                self.assertIsNone(ldd["structureGeometry"])
                 self.assertGreaterEqual(len(ldd["spotlightLoupe"]["targets"]), 1)
+                self.assertLessEqual(len(ldd["spotlightLoupe"]["targets"]), 2)
             for cdd in causal_dds:
-                self.assertIsNotNone(cdd["lightBeams"])
-                self.assertIsNotNone(cdd["structureGeometry"])
+                # R3 Beat C: Hard <= 2 graphic types budget!
+                # Either (a) Pass Network + Ghost Fix (no web, no beam) OR (b) Light-Beam + 1 pocket/arrow (no web)
+                active_k = active_overlay_layer_keys(cdd)
+                self.assertLessEqual(len(active_k), 2, f"{cdd['beatId']} exceeded 2-layer budget: {active_k}")
                 self.assertAlmostEqual(cdd["zoomTarget"]["maxScale"], 1.38, places=2)
-                # Progressive reveal: light beam early, secondary geometry OR ghost reveal >= 45f later
-                beam_af = cdd["lightBeams"]["beams"][0]["appearAtFrame"]
-                later_afs = [
-                    item.get("appearAtFrame", 0)
-                    for k in ("hatchedPockets", "weakSideIsolations", "arrows")
-                    for item in (cdd["structureGeometry"].get(k) or [])
-                ] + [
-                    int(rs.get("appear_at_frame", 0))
-                    for rs in (cdd.get("revealSchedule") or [])[1:]
-                ]
-                self.assertTrue(any(af >= beam_af + 45 for af in later_afs), f"Missing progressive stagger in {cdd['beatId']}: beam={beam_af}, later={later_afs}")
+                if cdd.get("passNetwork") or cdd.get("ghostSimulation"):
+                    self.assertIsNone(cdd["structureGeometry"], "NEVER draw formation web under Pass Network + Ghost!")
+                    self.assertIsNone(cdd["lightBeams"])
+                else:
+                    self.assertIsNotNone(cdd["lightBeams"])
+                    sg_c = cdd.get("structureGeometry")
+                    if sg_c is not None:
+                        self.assertEqual(sg_c["connectors"], [])
+                        self.assertEqual(sg_c["pressingCages"], [])
+                        self.assertLessEqual(len(sg_c["hatchedPockets"]), 1)
+                        self.assertLessEqual(len(sg_c["arrows"]), 1)
+                    beam_af = cdd["lightBeams"]["beams"][0]["appearAtFrame"]
+                    later_afs = [
+                        item.get("appearAtFrame", 0)
+                        for k in ("hatchedPockets", "weakSideIsolations", "arrows")
+                        for item in ((sg_c or {}).get(k) or [])
+                    ] + [
+                        int(rs.get("appear_at_frame", 0))
+                        for rs in (cdd.get("revealSchedule") or [])[1:]
+                    ]
+                    self.assertTrue(any(af >= beam_af + 45 for af in later_afs), f"Missing progressive stagger in {cdd['beatId']}: beam={beam_af}, later={later_afs}")
 
-            # Verify Full-Screen Stats Proof Card is 100% entity-aligned over frosted backdrop
-            proof_dd = next(s["director_data"] for s in segs if s["director_data"].get("beatRole") == "stats_proof")
+            # R3 Seamless Full-Screen Proof -> Debate Outro (ONE continuous segment, 0 raw flash frames!)
+            self.assertEqual(audit["complexity_budget_violations"], 0)
+            self.assertEqual(audit["outro_flash_violations"], 0)
+            proof_dd = next(s["director_data"] for s in segs if s["director_data"].get("beatRole") == "stats_proof_outro")
             self.assertGreaterEqual(proof_dd["backdropDimOpacity"], 0.80)
             spc = proof_dd["statsProofCard"]
             self.assertIsNotNone(spc)
+            self.assertTrue(spc.get("seamlessEdge"))
+            self.assertIsNotNone(spc.get("debatePhase"))
+            self.assertGreater(spc["debatePhase"]["startFrame"], 0)
+            self.assertEqual(len(proof_dd.get("audioTracks") or []), 2)
             self.assertGreaterEqual(len(spc["comparisonRows"]), 6)
             self.assertIsNotNone(spc["featuredPlayer"])
             proof_ch = next(c for c in sb["chapters"] if c["chapter_type"] == "stats_proof")
             self.assertEqual(spc["featuredPlayer"]["playerName"], proof_ch["featured_players"][0]["name"])
+
+            # R3 Universal Lower-Third Caption Lift: active on 12:03-12:05 (ch2 Beat A & Beat B)!
+            if raw_video.is_file():
+                ch2_a = next(s["director_data"] for s in segs if s["director_data"].get("beatId") == "lc_ch2_a_board")
+                ch2_b = next(s["director_data"] for s in segs if s["director_data"].get("beatId") == "lc_ch2_b_loupe")
+                self.assertGreaterEqual(ch2_a["captionBottomOffsetPx"], 100, f"Expected lift on {ch2_a['beatId']} (12:04)")
+                self.assertGreaterEqual(ch2_b["captionBottomOffsetPx"], 100, f"Expected lift on {ch2_b['beatId']} (12:04-12:06)")
 
             # Milestone R2: Strict non-spoiling 4-beat chronology + action-grounded pockets
             self.assertEqual(audit["spoiling_4beat_violations"], 0)

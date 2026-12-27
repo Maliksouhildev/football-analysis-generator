@@ -65,7 +65,7 @@ export interface StructureGeometryOverlayProps {
   canvasH?: number;
 }
 
-const MAX_PILL_Y_PCT = 78;
+const MAX_PILL_Y_PCT = 74;
 
 const clampPillY = (yPct: number, canvasH: number): number => {
   const clamped = Math.max(8, Math.min(MAX_PILL_Y_PCT, yPct));
