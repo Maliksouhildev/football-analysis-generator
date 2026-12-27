@@ -27,6 +27,7 @@ export interface PressingCageSpec {
 export interface HatchedPocketSpec {
   polygonPct: [number, number][]; // Quadrilateral open void between lines
   label?: string;
+  labelYPct?: number;
   strokeColor?: string;
   appearAtFrame?: number;
 }
@@ -34,6 +35,7 @@ export interface HatchedPocketSpec {
 export interface WeakSideIsolationSpec {
   centerXPct: number;
   centerYPct: number;
+  labelYPct?: number;
   radiusPx?: number;
   label?: string;
   color?: string;
@@ -65,7 +67,8 @@ export interface StructureGeometryOverlayProps {
   canvasH?: number;
 }
 
-const MAX_PILL_Y_PCT = 74;
+const MAX_PILL_Y_PCT = 68;
+const SUPPRESS_ZONE_CENTER_Y_PCT = 72;
 
 const clampPillY = (yPct: number, canvasH: number): number => {
   const clamped = Math.max(8, Math.min(MAX_PILL_Y_PCT, yPct));
@@ -152,11 +155,11 @@ export const StructureGeometryOverlay: React.FC<StructureGeometryOverlayProps> =
             .join(' ');
           const cxPct = pk.polygonPct.reduce((s, pt) => s + pt[0], 0) / pk.polygonPct.length;
           const cyPct = pk.polygonPct.reduce((s, pt) => s + pt[1], 0) / pk.polygonPct.length;
-          if (pk.label) {
+          if (pk.label && cyPct <= SUPPRESS_ZONE_CENTER_Y_PCT) {
             floatingLabels.push({
               key: `pk-lbl-${idx}`,
               x: (cxPct / 100) * canvasW,
-              y: clampPillY(cyPct, canvasH),
+              y: clampPillY(pk.labelYPct ?? cyPct, canvasH),
               text: pk.label,
               color: pk.strokeColor || '#F8FAFC',
             });
@@ -218,11 +221,12 @@ export const StructureGeometryOverlay: React.FC<StructureGeometryOverlayProps> =
           const rx = (iso.radiusPx ?? 108) * (0.7 + 0.3 * p);
           const ry = rx * 0.42;
           const col = iso.color || '#F59E0B';
+          if (iso.centerYPct > SUPPRESS_ZONE_CENTER_Y_PCT) return null;
           if (iso.label) {
             floatingLabels.push({
               key: `iso-lbl-${idx}`,
               x: Math.max(140, Math.min(canvasW - 140, cx)),
-              y: clampPillY(iso.centerYPct - 8, canvasH),
+              y: clampPillY(iso.labelYPct ?? iso.centerYPct - 8, canvasH),
               text: iso.label,
               color: col,
             });
@@ -343,7 +347,7 @@ export const StructureGeometryOverlay: React.FC<StructureGeometryOverlayProps> =
         })}
       </svg>
 
-      {/* Clamped floating labels (always yPct <= 78% so zero subtitle collision) */}
+      {/* Clamped floating labels (always yPct <= 68% so zero subtitle collision) */}
       {floatingLabels.map((lb) => (
         <div
           key={lb.key}

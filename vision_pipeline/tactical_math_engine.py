@@ -106,8 +106,9 @@ def _estimate_velocities_at_index(
 
 
 def _is_ref(player: Dict[str, Any]) -> bool:
-    t = str(player.get("team", "")).upper()
-    return t in ("REF", "REFEREE", "")
+    t = str(player.get("team", "")).strip().upper()
+    r = str(player.get("role", "")).strip().upper()
+    return t in ("REF", "REFEREE", "OFFICIAL", "") or r in ("REF", "REFEREE", "OFFICIAL")
 
 
 def _player_label(player: Dict[str, Any]) -> str:
@@ -975,11 +976,14 @@ def compute_formation_and_subunit_geometry(
         by_team[str(p["team"])].append(p)
 
     def _pack_line(plist: List[Dict[str, Any]]) -> Dict[str, Any]:
+        # Strictly exclude REF / REFEREE / OFFICIAL from all formation geometry actors
+        clean_list = [p for p in plist if not _is_ref(p)]
         # Sort top-to-bottom along pitch width (y)
-        ordered = sorted(plist, key=lambda p: float(p["norm_xy"][1]))
+        ordered = sorted(clean_list, key=lambda p: float(p["norm_xy"][1]))
         return {
             "track_ids": [int(p["track_id"]) for p in ordered],
             "labels": [_player_label(p) for p in ordered],
+            "teams": [str(p.get("team", "")).strip().upper() for p in ordered],
             "norm_points": [[round(float(p["norm_xy"][0]), 4), round(float(p["norm_xy"][1]), 4)] for p in ordered],
             "screen_points": [_norm_to_screen((float(p["norm_xy"][0]), float(p["norm_xy"][1])), w_img, h_img) for p in ordered],
             "mean_x_norm": round(float(np.mean([float(p["norm_xy"][0]) for p in ordered])), 4) if ordered else 0.5,

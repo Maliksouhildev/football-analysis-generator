@@ -34,6 +34,23 @@ export interface DirectorSpotlightActor {
   visibility?: number[]; // Per-composition-frame 0..1 fade-out on track loss / edge exit
 }
 
+export interface DirectorSpokenPlayerTag {
+  trackId: number;
+  playerName: string;
+  label: string; // Compact uppercase last name
+  shirtNo?: number | string | null;
+  team?: string;
+  color?: string;
+  startFrame: number; // max(0, word_start_frame - 9)
+  endFrame: number; // word_end_frame + 36
+  wordStartFrame: number;
+  wordEndFrame: number;
+  xPct: number;
+  yPct: number;
+  trajectory: [number, number][]; // Per-composition-frame kinematic smoothed [xPct, yPct]
+  visibility: number[]; // Per-composition-frame 0..1 track-loss & edge fade-out
+}
+
 export interface DirectorPressZoneSpec {
   carrierXPct: number;
   carrierYPct: number;
@@ -90,6 +107,7 @@ export interface DirectorBeatSegmentData {
   chapterTimeline?: ChapterTimelineSpec;
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
+  spokenTags?: DirectorSpokenPlayerTag[];
   pressZone?: DirectorPressZoneSpec;
   passNetwork?: Omit<PassNetworkOverlayProps, 'startFrame' | 'durationFrames'>;
   ghostSimulation?: Omit<GhostCounterfactualOverlayProps, 'startFrame' | 'durationFrames'>;
@@ -599,6 +617,114 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
             canvasH={height}
           />
         )}
+
+        {/* Milestone A3: Automatic Spoken-Name -> Live Tracked Tag Binding ("Named = Tagged On Screen") */}
+        {Array.isArray(data.spokenTags) && data.spokenTags.length > 0 && (() => {
+          const activeTags = data.spokenTags
+            .map((tag, idx) => {
+              if (frame < tag.startFrame || frame > tag.endFrame) return null;
+              const fadeIn = interpolate(frame, [tag.startFrame, tag.startFrame + 6], [0, 1], {
+                extrapolateLeft: 'clamp',
+                extrapolateRight: 'clamp',
+              });
+              const fadeOut = interpolate(frame, [Math.max(tag.startFrame + 7, tag.endFrame - 9), tag.endFrame], [1, 0], {
+                extrapolateLeft: 'clamp',
+                extrapolateRight: 'clamp',
+              });
+              const traj = tag.trajectory;
+              const fIdx = Math.max(0, Math.min((traj?.length || 1) - 1, Math.round(frame)));
+              const xp = traj && traj.length > 0 ? traj[fIdx][0] : tag.xPct;
+              const yp = traj && traj.length > 0 ? traj[fIdx][1] : tag.yPct;
+              const rawVis = Array.isArray(tag.visibility) && tag.visibility.length > 0
+                ? Math.max(0, Math.min(1, Number(tag.visibility[Math.min(tag.visibility.length - 1, fIdx)] ?? 1)))
+                : 1;
+              const alpha = Math.min(fadeIn, fadeOut) * rawVis;
+              if (alpha <= 0.02) return null;
+              // Skip duplicate pill text ONLY if an identical lightBeam pill is already rendered during freeze
+              const beamHasSameLabel =
+                inFreeze &&
+                Boolean(data.lightBeams?.beams?.some((b) => compactLastName(b.label) === compactLastName(tag.label)));
+              return { tag, idx, xp, yp, alpha, showPill: !beamHasSameLabel };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null);
+          if (activeTags.length === 0) return null;
+          const pulse = 0.5 + 0.5 * Math.sin(frame * 0.16);
+          return (
+            <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 60 }}>
+              <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
+                {activeTags.map(({ tag, idx, xp, yp, alpha }) => {
+                  const ax = (xp / 100) * width;
+                  const ay = (yp / 100) * height;
+                  const col = tag.color || '#FACC15';
+                  return (
+                    <g key={`spk-ring-${tag.trackId}-${idx}`} opacity={alpha}>
+                      <ellipse cx={ax} cy={ay} rx={36 + pulse * 4} ry={12.5 + pulse * 1.4} fill="none" stroke="#050912" strokeWidth={6.5} />
+                      <ellipse cx={ax} cy={ay} rx={36 + pulse * 4} ry={12.5 + pulse * 1.4} fill={`${col}20`} stroke={col} strokeWidth={3.2} />
+                      <ellipse cx={ax} cy={ay} rx={21} ry={7.2} fill="none" stroke="rgba(255,255,255,0.72)" strokeWidth={1.6} />
+                    </g>
+                  );
+                })}
+              </svg>
+              {activeTags.map(({ tag, idx, xp, yp, alpha, showPill }) => {
+                if (!showPill) return null;
+                const col = tag.color || '#FACC15';
+                const sNo = safeShirt(tag.shirtNo);
+                const ax = Math.max(115, Math.min(width - 115, (xp / 100) * width));
+                const rawPillY = (yp / 100) * height - 54;
+                const pillY = Math.max(82, Math.min(height * 0.68, rawPillY));
+                return (
+                  <div
+                    key={`spk-pill-${tag.trackId}-${idx}`}
+                    style={{
+                      position: 'absolute',
+                      left: ax,
+                      top: pillY,
+                      transform: 'translate(-50%, 0)',
+                      opacity: alpha,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      padding: '4px 12px',
+                      borderRadius: 999,
+                      background: 'rgba(8,13,24,0.94)',
+                      border: `2px solid ${col}`,
+                      color: '#F8FAFC',
+                      fontFamily: 'Inter, system-ui, sans-serif',
+                      fontWeight: 900,
+                      fontSize: 14,
+                      letterSpacing: '0.07em',
+                      whiteSpace: 'nowrap',
+                      boxShadow: '0 8px 22px rgba(0,0,0,0.62)',
+                    }}
+                  >
+                    {sNo ? (
+                      <span
+                        style={{
+                          minWidth: 21,
+                          height: 21,
+                          padding: '0 4px',
+                          borderRadius: '50%',
+                          background: col,
+                          color: '#0B1220',
+                          fontSize: 12,
+                          fontWeight: 900,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        {sNo}
+                      </span>
+                    ) : (
+                      <span style={{ width: 8, height: 8, borderRadius: '50%', background: col }} />
+                    )}
+                    <span>{tag.label}</span>
+                  </div>
+                );
+              })}
+            </AbsoluteFill>
+          );
+        })()}
       </AbsoluteFill>
       )}
 

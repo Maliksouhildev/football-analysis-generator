@@ -283,7 +283,7 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
                 ],
                 "pressingCages": [{"polygonPct": [[42, 35], [56, 36], [58, 56], [44, 58]], "appearAtFrame": 10}],
                 "hatchedPockets": [{"polygonPct": [[34, 30], [46, 30], [46, 65], [34, 65]], "appearAtFrame": 20}],
-                "weakSideIsolations": [{"centerXPct": 64, "centerYPct": 82, "label": "1v1 ISOLATION", "appearAtFrame": 24}],
+                "weakSideIsolations": [{"centerXPct": 64, "centerYPct": 66, "labelYPct": 62, "label": "1v1 ISOLATION", "appearAtFrame": 24}],
                 "arrows": [
                     {"fromXPct": 50, "fromYPct": 52, "toXPct": 64, "toYPct": 82, "kind": "ball_curved", "appearAtFrame": 26},
                     {"fromXPct": 44, "fromYPct": 40, "toXPct": 49, "toYPct": 50, "kind": "run_dashed", "appearAtFrame": 12},

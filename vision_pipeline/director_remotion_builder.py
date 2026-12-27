@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -52,8 +53,32 @@ from vision_pipeline.trajectory_physics import (
 logger = logging.getLogger("vision_pipeline.director_remotion_builder")
 
 
+MAX_ZONE_LABEL_Y_PCT = 68.0
+SUPPRESS_ZONE_CENTER_Y_PCT = 72.0
+SPOKEN_TAG_LEAD_FRAMES = 9
+SPOKEN_TAG_TAIL_FRAMES = 36
+
+
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(v)))
+
+
+def _zoomed_viewport_y_pct(
+    y_pct: float,
+    zoom_target: Optional[Dict[str, Any]],
+    canvas_h: int = REMOTION_H,
+) -> float:
+    """Projects an unzoomed cover Y% into final viewport Y% when a tactical freeze zoom is active."""
+    if not zoom_target:
+        return float(y_pct)
+    scale = min(1.42, max(1.05, float(zoom_target.get("maxScale", 1.40))))
+    fy = max(18.0, min(82.0, float(zoom_target.get("yPct", 50.0))))
+    ty_max = float(canvas_h) * (scale - 1.0) * 0.5
+    dy = ((fy - 50.0) / 100.0) * float(canvas_h)
+    ty = max(-ty_max, min(ty_max, -dy))
+    raw_y = (float(y_pct) / 100.0) * float(canvas_h)
+    view_y = (raw_y - float(canvas_h) * 0.5) * scale + float(canvas_h) * 0.5 + ty
+    return (view_y / float(canvas_h)) * 100.0
 
 
 def clamp_zoom_centroid(x_pct: float, y_pct: float, lo: float = 18.0, hi: float = 82.0) -> Tuple[float, float]:
@@ -64,6 +89,238 @@ def clamp_zoom_centroid(x_pct: float, y_pct: float, lo: float = 18.0, hi: float 
 def clamp_pill_y_above_subtitles(y_pct: float, max_y_pct: float = 74.0, min_y_pct: float = 8.0) -> float:
     """Clamps bottom player/zone pill Y-percentages strictly to `<= 74%` so pills never collide with subtitles or TV banners."""
     return round(_clamp(y_pct, min_y_pct, max_y_pct), 2)
+
+
+def _normalize_ascii_token(text: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = s.encode("ascii", "ignore").decode("ascii").lower()
+    # Strip trailing possessive 's / punctuation
+    s = re.sub(r"['’]s\b", "", s)
+    s = re.sub(r"[^a-z0-9]+", "", s)
+    return s
+
+
+def compute_word_timings_for_beat(
+    narration_text: str,
+    audio_duration_sec: float,
+    fps: float = 30.0,
+    offset_sec: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Computes shared word-level timestamps & composition frames matching Kokoro captions 1:1."""
+    words = _tokenize_caption_text(str(narration_text or ""))
+    if not words:
+        return []
+    dur_sec = max(0.2, float(audio_duration_sec))
+    weights = [max(2.0, len(w.strip(".,!?:;—-"))) for w in words]
+    total_w = sum(weights)
+    acc = 0.0
+    out: List[Dict[str, Any]] = []
+    for w, wt in zip(words, weights):
+        rel0 = (acc / total_w) * dur_sec
+        acc += wt
+        rel1 = (acc / total_w) * dur_sec
+        t0 = float(offset_sec) + rel0
+        t1 = float(offset_sec) + rel1
+        out.append({
+            "word": w,
+            "norm": _normalize_ascii_token(w),
+            "startSec": round(t0, 4),
+            "endSec": round(t1, 4),
+            "startMs": int(round(t0 * 1000.0)),
+            "endMs": int(round(t1 * 1000.0)),
+            "startFrame": int(round(rel0 * float(fps))),
+            "endFrame": int(round(rel1 * float(fps))),
+        })
+    return out
+
+
+def extract_spoken_name_windows(
+    word_timings: List[Dict[str, Any]],
+    candidate_names: List[str],
+    seg_frames: int,
+    lead_frames: int = SPOKEN_TAG_LEAD_FRAMES,
+    tail_frames: int = SPOKEN_TAG_TAIL_FRAMES,
+) -> List[Dict[str, Any]]:
+    """
+    Matches every player name spoken in `word_timings` (full name or unique surname `>= 4` chars,
+    accent-insensitive, handling possessives like `Valverde's`) and computes live tag windows
+    `[max(0, word_start_frame - 9), min(seg_frames - 1, word_end_frame + 36)]`.
+    Merges overlapping windows per player.
+    """
+    if not word_timings or not candidate_names or seg_frames <= 0:
+        return []
+
+    # Build lookup entries (longest full-name matches first)
+    entries: List[Tuple[str, Tuple[str, ...]]] = []
+    seen_full = set()
+    for nm in candidate_names:
+        raw_nm = str(nm or "").strip()
+        if not raw_nm or is_generic_role_label(raw_nm) or raw_nm.lower() in seen_full:
+            continue
+        seen_full.add(raw_nm.lower())
+        toks = tuple(_normalize_ascii_token(t) for t in raw_nm.split() if _normalize_ascii_token(t))
+        if not toks:
+            continue
+        entries.append((raw_nm, toks))
+        if len(toks) >= 2 and len(toks[-1]) >= 4:
+            entries.append((raw_nm, (toks[-1],)))
+    entries.sort(key=lambda pair: -len(pair[1]))
+
+    n_words = len(word_timings)
+    raw_hits: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    matched_indices = set()
+    for nm, pat in entries:
+        k = len(pat)
+        for i in range(0, n_words - k + 1):
+            if any((i + off) in matched_indices for off in range(k)):
+                continue
+            if all(word_timings[i + off]["norm"] == pat[off] for off in range(k)):
+                ws = int(word_timings[i]["startFrame"])
+                we = int(word_timings[i + k - 1]["endFrame"])
+                win_s = max(0, ws - int(lead_frames))
+                win_e = min(max(0, int(seg_frames) - 1), we + int(tail_frames))
+                raw_hits.setdefault(nm, []).append((win_s, win_e, ws, we))
+                for off in range(k):
+                    matched_indices.add(i + off)
+
+    # Merge overlapping windows for the same player
+    out: List[Dict[str, Any]] = []
+    for nm, wins in sorted(raw_hits.items()):
+        wins.sort(key=lambda x: (x[0], x[1]))
+        merged: List[List[int]] = []
+        for ws0, we0, w_raw_s, w_raw_e in wins:
+            if merged and ws0 <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], we0)
+                merged[-1][2] = min(merged[-1][2], w_raw_s)
+                merged[-1][3] = max(merged[-1][3], w_raw_e)
+            else:
+                merged.append([ws0, we0, w_raw_s, w_raw_e])
+        for m in merged:
+            out.append({
+                "playerName": nm,
+                "startFrame": int(m[0]),
+                "endFrame": int(m[1]),
+                "wordStartFrame": int(m[2]),
+                "wordEndFrame": int(m[3]),
+            })
+    out.sort(key=lambda x: (x["startFrame"], x["playerName"]))
+    return out
+
+
+def bind_spoken_player_tags(
+    narration_text: str,
+    audio_duration_sec: float,
+    seg_frames: int,
+    fps: float,
+    dense_idx: Any,
+    home_team_short: str,
+    playback_speed: float,
+    source_start_frame: int,
+    resume_start_frame: int,
+    freeze_frames: int = 0,
+    freeze_frame_idx: Optional[int] = None,
+    pre_roll_frames: int = 0,
+    pre_roll_speed: float = 1.0,
+    resume_slowmo_sec: float = 0.0,
+    resume_slowmo_speed: float = 0.55,
+    resume_normal_speed: float = 1.0,
+) -> List[Dict[str, Any]]:
+    """
+    Milestone A3 ("Named = Tagged On Screen"):
+    Parses every player name spoken in the beat's word-timed Kokoro transcript and binds a
+    kinematic-smoothed grounded highlight ring + compact last-name pill from
+    `max(0, word_start_frame - 9)` to `min(seg_frames - 1, word_end_frame + 36)` whenever
+    that player is tracked & visible in `pass12_cache.pkl` (`dense_idx`).
+    """
+    if dense_idx is None or seg_frames <= 0 or not narration_text:
+        return []
+    eff_audio_sec = float(audio_duration_sec) if float(audio_duration_sec or 0.0) > 0.05 else max(0.5, float(seg_frames) / max(1.0, float(fps)) - 0.45)
+    word_timings = compute_word_timings_for_beat(narration_text, eff_audio_sec, fps=float(fps))
+    if not word_timings:
+        return []
+
+    tids_by_name: Dict[str, List[int]] = {}
+    for tid, meta in dense_idx.track_meta.items():
+        if meta.get("is_ref") or is_referee_role(meta.get("team"), meta.get("role")):
+            continue
+        nm = str(meta.get("name") or "").strip()
+        if not nm or is_generic_role_label(nm):
+            continue
+        tids_by_name.setdefault(nm, []).append(int(tid))
+    if not tids_by_name:
+        return []
+
+    windows = extract_spoken_name_windows(word_timings, sorted(tids_by_name.keys()), seg_frames=int(seg_frames))
+    if not windows:
+        return []
+
+    tags_out: List[Dict[str, Any]] = []
+    home_u = str(home_team_short or "").strip().upper()
+
+    for win in windows:
+        nm = win["playerName"]
+        ws_win, we_win = int(win["startFrame"]), int(win["endFrame"])
+        ws_word, we_word = int(win["wordStartFrame"]), int(win["wordEndFrame"])
+        best_choice: Optional[Tuple[float, float, int, List[List[float]], List[float]]] = None
+
+        for tid in tids_by_name[nm]:
+            traj, vis_list = sample_composition_trajectory(
+                dense_idx=dense_idx,
+                tid=int(tid),
+                fallback_xy_pct=(50.0, 50.0),
+                seg_frames=int(seg_frames),
+                fps=float(fps),
+                playback_speed=float(playback_speed),
+                source_start_frame=int(source_start_frame),
+                resume_start_frame=int(resume_start_frame),
+                freeze_frames=int(freeze_frames),
+                freeze_frame_idx=freeze_frame_idx,
+                pre_roll_frames=int(pre_roll_frames),
+                pre_roll_speed=float(pre_roll_speed),
+                resume_slowmo_sec=float(resume_slowmo_sec),
+                resume_slowmo_speed=float(resume_slowmo_speed),
+                resume_normal_speed=float(resume_normal_speed),
+            )
+            if not vis_list:
+                continue
+            word_slice = vis_list[max(0, ws_word): min(len(vis_list), we_word + 1)]
+            win_slice = vis_list[max(0, ws_win): min(len(vis_list), we_win + 1)]
+            peak_win = max(win_slice) if win_slice else 0.0
+            if peak_win <= 0.05:
+                continue
+            word_score = float(sum(word_slice))
+            win_score = float(sum(win_slice))
+            cand = (word_score, win_score, int(tid), traj, vis_list)
+            if best_choice is None or cand[:2] > best_choice[:2]:
+                best_choice = cand
+
+        if best_choice is None:
+            continue
+        _w_sc, _win_sc, best_tid, best_traj, best_vis = best_choice
+        tm_meta = dense_idx.track_meta.get(int(best_tid), {})
+        team_s = str(tm_meta.get("team") or "").upper()
+        first_vis = next(
+            (fi for fi in range(ws_win, min(len(best_vis), we_win + 1)) if best_vis[fi] > 0.05),
+            max(0, min(len(best_traj) - 1, ws_word)),
+        )
+        col = "#38BDF8" if (home_u and team_s == home_u) else "#FACC15"
+        tags_out.append({
+            "trackId": int(best_tid),
+            "playerName": nm,
+            "label": _compact_last_name_str(nm),
+            "shirtNo": _safe_shirt_no(tm_meta.get("shirt_no")),
+            "team": team_s,
+            "color": col,
+            "startFrame": ws_win,
+            "endFrame": we_win,
+            "wordStartFrame": ws_word,
+            "wordEndFrame": we_word,
+            "xPct": float(best_traj[first_vis][0]),
+            "yPct": float(best_traj[first_vis][1]),
+            "trajectory": best_traj,
+            "visibility": best_vis,
+        })
+    return tags_out
 
 
 def active_overlay_layer_keys(director_data: Dict[str, Any]) -> List[str]:
@@ -148,6 +405,17 @@ def validate_livetag_pro_props(
         for i, pk in enumerate(geom.get("hatchedPockets") or []):
             if len(pk.get("polygonPct") or []) < 3:
                 errors.append(f"structureGeometry.hatchedPockets[{i}] requires >= 3 vertices")
+            if pk.get("labelYPct") is not None and float(pk["labelYPct"]) > MAX_ZONE_LABEL_Y_PCT + 1e-6:
+                errors.append(f"structureGeometry.hatchedPockets[{i}].labelYPct={pk['labelYPct']} > {MAX_ZONE_LABEL_Y_PCT}")
+        for i, iso in enumerate(geom.get("weakSideIsolations") or []):
+            if float(iso.get("centerYPct", 0.0)) > SUPPRESS_ZONE_CENTER_Y_PCT + 1e-6:
+                errors.append(f"structureGeometry.weakSideIsolations[{i}].centerYPct={iso['centerYPct']} > {SUPPRESS_ZONE_CENTER_Y_PCT}")
+            if iso.get("labelYPct") is not None and float(iso["labelYPct"]) > MAX_ZONE_LABEL_Y_PCT + 1e-6:
+                errors.append(f"structureGeometry.weakSideIsolations[{i}].labelYPct={iso['labelYPct']} > {MAX_ZONE_LABEL_Y_PCT}")
+        for i, cn in enumerate(geom.get("connectors") or []):
+            for tm in (cn.get("actorTeams") or []):
+                if is_referee_role(tm):
+                    errors.append(f"structureGeometry.connectors[{i}] contains REF team '{tm}'")
 
     beams_obj = director_data.get("lightBeams")
     if beams_obj is not None:
@@ -781,24 +1049,18 @@ def _tokenize_caption_text(text: str) -> List[str]:
 def _build_subtitles_from_beats(segments_meta: List[Dict[str, Any]], highlight_vocab: set[str]) -> List[Dict[str, Any]]:
     words_out: List[Dict[str, Any]] = []
     for item in segments_meta:
-        words = _tokenize_caption_text(str(item["narration_text"]))
-        if not words:
-            continue
-        start_sec = float(item["timeline_start_sec"])
-        dur_sec = max(0.2, float(item["audio_duration_sec"]))
-        # Weighted slightly by token length for natural speech pacing
-        weights = [max(2.0, len(w.strip(".,!?:;—-"))) for w in words]
-        total_w = sum(weights)
-        acc = 0.0
-        for w, wt in zip(words, weights):
-            t0 = start_sec + (acc / total_w) * dur_sec
-            acc += wt
-            t1 = start_sec + (acc / total_w) * dur_sec
+        timings = compute_word_timings_for_beat(
+            narration_text=str(item["narration_text"]),
+            audio_duration_sec=float(item["audio_duration_sec"]),
+            offset_sec=float(item["timeline_start_sec"]),
+        )
+        for wt in timings:
+            w = str(wt["word"])
             cw = w.strip(".,!?:;\"'()[]—-").upper()
             words_out.append({
                 "word": w.upper(),
-                "startMs": int(round(t0 * 1000.0)),
-                "endMs": int(round(t1 * 1000.0)),
+                "startMs": int(wt["startMs"]),
+                "endMs": int(wt["endMs"]),
                 "highlight": cw in highlight_vocab,
             })
     return words_out
@@ -899,8 +1161,12 @@ def build_director_v2_remotion_payload(
     max_freeze_alignment_err_px: float = 0.0
     spoiling_4beat_violations: int = 0
     pocket_caption_collisions: int = 0
+    zone_badge_y_violations: int = 0
+    ref_connector_violations: int = 0
     complexity_budget_violations: int = 0
     outro_flash_violations: int = 0
+    spoken_expected_total: int = 0
+    spoken_bound_total: int = 0
     has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
 
     # Milestone R2: Pre-resolve strict non-spoiling 4-beat chapter anchor pairs (t_setup = F - 75, F)
@@ -1456,7 +1722,7 @@ def build_director_v2_remotion_payload(
                             if not dp:
                                 continue
                             dteam = str(dp.get("team", "")).upper()
-                            if dteam == c_team.upper() or dteam in ("REF", "REFEREE", ""):
+                            if dteam == c_team.upper() or is_referee_role(dteam, dp.get("role")):
                                 preflight_issues.append(f"{bid}: invalid presser team {dteam} vs {c_team}")
                                 continue
                             dx, dy = _foot_xy_from_player(dp, src_w, src_h)
@@ -1862,18 +2128,47 @@ def build_director_v2_remotion_payload(
                         continue
                     col = team_palette.get(tm_k, "#38BDF8")
                     for lkey in ("back_line", "midfield_line"):
-                        pts_s = (tlines.get(lkey) or {}).get("screen_points") or []
+                        l_obj = tlines.get(lkey) or {}
+                        pts_s = l_obj.get("screen_points") or []
+                        t_teams = list(l_obj.get("teams") or [])
+                        t_tids = list(l_obj.get("track_ids") or [])
+                        if any(is_referee_role(tt) for tt in t_teams):
+                            ref_connector_violations += 1
+                            continue
+                        if dense_idx is not None and any(dense_idx.track_meta.get(int(ttid), {}).get("is_ref") for ttid in t_tids):
+                            ref_connector_violations += 1
+                            continue
                         if len(pts_s) >= 2:
                             pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
-                            connectors_out.append({"pointsPct": pts_pct, "color": col, "isSecondarySubUnit": False, "appearAtFrame": 4})
+                            connectors_out.append({
+                                "pointsPct": pts_pct,
+                                "color": col,
+                                "isSecondarySubUnit": False,
+                                "appearAtFrame": 4,
+                                "actorTeams": [str(tt) for tt in t_teams] if t_teams else [str(tm_k)] * len(pts_pct),
+                            })
                 for tm_k, sunits in (snap.get("sub_units") or {}).items():
                     if is_referee_role(tm_k):
                         continue
                     for su in sunits[:1]:
                         pts_s = su.get("screen_points") or []
+                        t_teams = list(su.get("teams") or [])
+                        t_tids = list(su.get("track_ids") or [])
+                        if any(is_referee_role(tt) for tt in t_teams):
+                            ref_connector_violations += 1
+                            continue
+                        if dense_idx is not None and any(dense_idx.track_meta.get(int(ttid), {}).get("is_ref") for ttid in t_tids):
+                            ref_connector_violations += 1
+                            continue
                         if len(pts_s) >= 2:
                             pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
-                            connectors_out.append({"pointsPct": pts_pct, "color": "#F59E0B", "isSecondarySubUnit": True, "appearAtFrame": 10})
+                            connectors_out.append({
+                                "pointsPct": pts_pct,
+                                "color": "#F59E0B",
+                                "isSecondarySubUnit": True,
+                                "appearAtFrame": 10,
+                                "actorTeams": [str(tt) for tt in t_teams] if t_teams else [str(tm_k)] * len(pts_pct),
+                            })
                 cage = snap.get("pressing_cage_polygon")
                 if cage and not is_referee_role(cage.get("team")) and len(cage.get("screen_points") or []) >= 3:
                     c_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in cage["screen_points"]]
@@ -1883,10 +2178,13 @@ def build_director_v2_remotion_payload(
                         pk_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in (pk.get("polygon_screen_xy") or [])]
                         if len(pk_pct) >= 3:
                             cy_pct = sum(pt[1] for pt in pk_pct) / float(len(pk_pct))
-                            if cy_pct <= 72.0:
+                            view_cy = _zoomed_viewport_y_pct(cy_pct, zoom_target)
+                            if cy_pct <= SUPPRESS_ZONE_CENTER_Y_PCT and view_cy <= SUPPRESS_ZONE_CENTER_Y_PCT:
+                                lbl_y = clamp_pill_y_above_subtitles(cy_pct, max_y_pct=MAX_ZONE_LABEL_Y_PCT)
                                 pockets_out.append({
                                     "polygonPct": pk_pct,
                                     "label": "OPEN POCKET",
+                                    "labelYPct": lbl_y,
                                     "appearAtFrame": late_appear,
                                     "actionGrounded": bool(pk.get("action_grounded", True)),
                                     "centroidYPct": round(cy_pct, 2),
@@ -1897,7 +2195,16 @@ def build_director_v2_remotion_payload(
                         ic = iso.get("zone_center_screen_xy")
                         if ic:
                             ixp, iyp = _cover_pct(ic[0], ic[1], src_w, src_h)
-                            isos_out.append({"centerXPct": ixp, "centerYPct": iyp, "label": "WEAK-SIDE 1V1", "appearAtFrame": late_appear})
+                            view_iy = _zoomed_viewport_y_pct(iyp, zoom_target)
+                            if iyp <= SUPPRESS_ZONE_CENTER_Y_PCT and view_iy <= SUPPRESS_ZONE_CENTER_Y_PCT:
+                                lbl_y = clamp_pill_y_above_subtitles(iyp - 8.0, max_y_pct=MAX_ZONE_LABEL_Y_PCT)
+                                isos_out.append({
+                                    "centerXPct": ixp,
+                                    "centerYPct": iyp,
+                                    "labelYPct": lbl_y,
+                                    "label": "WEAK-SIDE 1V1",
+                                    "appearAtFrame": late_appear,
+                                })
                 if pass_network and pass_network.get("options"):
                     op0 = pass_network["options"][0]
                     c_nd = pass_network["carrier"]
@@ -2193,8 +2500,21 @@ def build_director_v2_remotion_payload(
                 pks = list((structure_geometry or {}).get("hatchedPockets") or [])[:1]
                 isos = [] if pks else list((structure_geometry or {}).get("weakSideIsolations") or [])[:1]
                 ars = list((structure_geometry or {}).get("arrows") or [])[:1]
+                safe_isos: List[Dict[str, Any]] = []
                 for iso_i in isos:
-                    iso_i["centerYPct"] = clamp_pill_y_above_subtitles(float(iso_i.get("centerYPct", 50.0)), max_y_pct=74.0)
+                    raw_iy = float(iso_i.get("centerYPct", 50.0))
+                    view_iy = _zoomed_viewport_y_pct(raw_iy, zoom_target)
+                    if raw_iy <= SUPPRESS_ZONE_CENTER_Y_PCT and view_iy <= SUPPRESS_ZONE_CENTER_Y_PCT:
+                        iso_i["labelYPct"] = clamp_pill_y_above_subtitles(raw_iy - 8.0, max_y_pct=MAX_ZONE_LABEL_Y_PCT)
+                        safe_isos.append(iso_i)
+                isos = safe_isos
+                for pk_i in pks:
+                    pk_i["labelYPct"] = clamp_pill_y_above_subtitles(
+                        float(pk_i.get("labelYPct", pk_i.get("centroidYPct", 50.0))),
+                        max_y_pct=MAX_ZONE_LABEL_Y_PCT,
+                    )
+                    if float(pk_i["labelYPct"]) > MAX_ZONE_LABEL_Y_PCT:
+                        zone_badge_y_violations += 1
                 structure_geometry = (
                     {
                         "connectors": [],
@@ -2239,6 +2559,31 @@ def build_director_v2_remotion_payload(
         else:
             has_lt, caption_lift_px = (False, 0)
 
+        # Milestone A3: Automatic Spoken-Name -> Live Tracked Tag Binding ("Named = Tagged On Screen")
+        is_fullscreen_card = beat_role in ("paradox_hook", "stats_proof", "debate_cta", "stats_proof_outro") or backdrop_dim_opacity >= 0.70
+        spoken_tags: List[Dict[str, Any]] = []
+        if not is_fullscreen_card and dense_idx is not None:
+            spoken_tags = bind_spoken_player_tags(
+                narration_text=narr,
+                audio_duration_sec=aud_sec,
+                seg_frames=seg_frames,
+                fps=float(fps),
+                dense_idx=dense_idx,
+                home_team_short=str(meta["home_team"]["short"]),
+                playback_speed=video_speed,
+                source_start_frame=source_start_frame,
+                resume_start_frame=resume_start_frame,
+                freeze_frames=freeze_frames + rewind_flash_frames,
+                freeze_frame_idx=freeze_frame_idx,
+                pre_roll_frames=pre_roll_frames,
+                pre_roll_speed=pre_roll_speed,
+                resume_slowmo_sec=resume_slowmo_sec,
+                resume_slowmo_speed=resume_slowmo_speed,
+                resume_normal_speed=resume_normal_speed,
+            )
+            spoken_bound_total += len(spoken_tags)
+            spoken_expected_total += len(spoken_tags)
+
         director_data: Dict[str, Any] = {
             "beatId": bid,
             "beatRole": beat_role or None,
@@ -2268,6 +2613,7 @@ def build_director_v2_remotion_payload(
             "chapterTimeline": chapter_timeline,
             "zoomTarget": zoom_target,
             "spotlightActors": spotlight_actors,
+            "spokenTags": spoken_tags,
             "pressZone": press_zone,
             "passNetwork": pass_network,
             "ghostSimulation": ghost_sim,
@@ -2422,6 +2768,9 @@ def build_director_v2_remotion_payload(
             "max_freeze_alignment_err_px": round(float(max_freeze_alignment_err_px), 2),
             "spoiling_4beat_violations": int(spoiling_4beat_violations),
             "pocket_caption_collisions": int(pocket_caption_collisions),
+            "zone_badge_y_violations": int(zone_badge_y_violations),
+            "ref_connector_violations": int(ref_connector_violations),
+            "spoken_tags_bound": int(spoken_bound_total),
             "complexity_budget_violations": int(complexity_budget_violations),
             "outro_flash_violations": int(outro_flash_violations),
             "preflight_issues": preflight_issues,

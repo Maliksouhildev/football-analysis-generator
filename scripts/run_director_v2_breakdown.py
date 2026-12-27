@@ -140,6 +140,9 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     outro_flash_violations = int(meta_info.get("outro_flash_violations", 0))
     meta_narration_violations = 0
     outcome_contradiction_violations = 0
+    ref_connector_violations = int(meta_info.get("ref_connector_violations", 0))
+    zone_badge_y_violations = int(meta_info.get("zone_badge_y_violations", 0))
+    bad_spoken_tag_windows = 0
 
     # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, seamless outro, and zero robotic meta-narration
     segs = payload.get("segments", [])
@@ -149,6 +152,29 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
             meta_narration_violations += 1
         if find_outcome_contradictions(str(d_cur.get("narrationText") or ""), d_cur.get("verifiedOutcome")):
             outcome_contradiction_violations += 1
+        sg_cur = d_cur.get("structureGeometry") or {}
+        for cn in sg_cur.get("connectors") or []:
+            if any(str(t).upper() in ("REF", "REFEREE", "OFFICIAL") for t in (cn.get("actorTeams") or [])):
+                ref_connector_violations += 1
+        for pk in sg_cur.get("hatchedPockets") or []:
+            ly = pk.get("labelYPct") if pk.get("labelYPct") is not None else pk.get("centroidYPct")
+            if ly is not None and float(ly) > 68.0 + 1e-6:
+                zone_badge_y_violations += 1
+        for iso in sg_cur.get("weakSideIsolations") or []:
+            if float(iso.get("centerYPct", 0.0)) > 72.0 + 1e-6:
+                zone_badge_y_violations += 1
+            if iso.get("labelYPct") is not None and float(iso["labelYPct"]) > 68.0 + 1e-6:
+                zone_badge_y_violations += 1
+        dur_cur_f = int(d_cur.get("durationInFrames", 135) or 135)
+        for st in d_cur.get("spokenTags") or []:
+            ws_f = int(st.get("wordStartFrame", 0))
+            we_f = int(st.get("wordEndFrame", 0))
+            s_f = int(st.get("startFrame", -1))
+            e_f = int(st.get("endFrame", -1))
+            exp_s = max(0, ws_f - 9)
+            exp_e = min(dur_cur_f - 1, we_f + 36)
+            if s_f > exp_s or e_f < exp_e:
+                bad_spoken_tag_windows += 1
         r_cur = str(d_cur.get("beatRole") or "")
         if r_cur in ("board_state_freeze", "loupe_motion", "causal_freeze"):
             if len(active_overlay_layer_keys(d_cur)) > 2:
@@ -204,6 +230,12 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {meta_narration_violations} robotic meta-narration stage directions")
     if outcome_contradiction_violations > 0:
         issues.append(f"Found {outcome_contradiction_violations} outcome-contradiction narrations (TURNOVER_LOST praised as press-break)")
+    if ref_connector_violations > 0:
+        issues.append(f"Found {ref_connector_violations} REF actors in formation connectors")
+    if zone_badge_y_violations > 0:
+        issues.append(f"Found {zone_badge_y_violations} zone badges exceeding safe yPct <= 68% / 72% gate")
+    if bad_spoken_tag_windows > 0:
+        issues.append(f"Found {bad_spoken_tag_windows} spoken-name tag windows shorter than [word_start-9, word_end+36]")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -236,6 +268,10 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "outro_flash_violations": outro_flash_violations,
         "meta_narration_violations": meta_narration_violations,
         "outcome_contradiction_violations": outcome_contradiction_violations,
+        "ref_connector_violations": ref_connector_violations,
+        "zone_badge_y_violations": zone_badge_y_violations,
+        "bad_spoken_tag_windows": bad_spoken_tag_windows,
+        "spoken_tags_bound": int(meta_info.get("spoken_tags_bound", 0)),
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
