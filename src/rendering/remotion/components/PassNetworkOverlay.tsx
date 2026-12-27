@@ -278,11 +278,12 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
           const ty = (opt.yPct / 100) * canvasH;
           const offsetY = ty < canvasH * 0.22 ? 26 : -48 - (idx === 1 ? 18 : 0);
           const offsetX = idx === 2 ? 22 : idx === 1 ? -18 : 0;
+          const maxPillTop = canvasH * 0.78; // Strictly above subtitle zone (yPct <= 78%)
           const safeLeft = Math.max(120, Math.min(canvasW - 120, tx + offsetX));
-          let safeTop = Math.max(96, Math.min(canvasH - 170, ty + offsetY));
+          let safeTop = Math.max(96, Math.min(maxPillTop, ty + offsetY));
           for (const pl of placed) {
             if (Math.abs(safeLeft - pl.x) < 185 && Math.abs(safeTop - pl.y) < 38) {
-              safeTop = safeTop >= pl.y ? Math.min(canvasH - 170, pl.y + 38) : Math.max(96, pl.y - 38);
+              safeTop = safeTop >= pl.y ? Math.min(maxPillTop, pl.y + 38) : Math.max(96, pl.y - 38);
             }
           }
           placed.push({ x: safeLeft, y: safeTop });

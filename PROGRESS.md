@@ -380,3 +380,16 @@
   - **Exploitable Zones & Curved Switches (`detect_exploitable_zones`, `pass_trajectory_style`)**: Detects `hatched_pockets` (`> 12m` wide between lines; `13` found) and `weak_side_isolations` (`>= 3v2` ball-side overload + isolated wide receiver; `6` found), and classifies ground (`straight`) vs lofted/diagonal switches (`curved`).
   - **Strict Chronological Windows (`enforce_non_overlapping_clip_windows`)**: Guarantees `clip[i+1].start_frame > clip[i].end_frame` across all narrative beats (`0` duplicate overlaps).
 - **Verification**: Re-enriched `tactical_analysis_enriched.json` (`58.5 ms`, `0` API tokens); **`66/66` unit tests passing (`20.96s`)**.
+
+## Milestone L2: LiveTag Pro Visual Language in Remotion
+- **5 New LiveTag Pro TSX Components (`src/rendering/remotion/components/`, synced to `remotion-server` & `cursor-mikow-remotion:/app/src`)**:
+  - `SpotlightLoupeOverlay.tsx`: Desaturates/dims full pitch (`grayscale(100%) brightness(0.68)`) underneath 1–2 tracked full-color clipped circular lenses (`clipPath: circle(r at x% y%)`) with white borders and compact dark pills clamped above `yPct <= 78%`.
+  - `StructureGeometryOverlay.tsx`: Grounded player rings joined by thick black-bordered solid bars (team color vs. amber/gold `#F59E0B` for secondary sub-units), closed `4–6`-player pressing-cage polygons, diagonal white-hatched polygons (`#livetag-white-hatch`) for open between-lines pockets, concentric ring zones for weak-side 1v1 isolations, and strict arrow grammar (thick solid straight = ground pass, quadratic Bezier curved = lofted switch; dashed = off-ball runs/presses).
+  - `LightBeamOverlay.tsx`: Translucent gold/yellow vertical spotlight cylinder shining straight down onto a player's glowing ring with progressive `appearAtFrame` reveal and per-frame trajectory support.
+  - `ParadoxHookIntro.tsx`: `10–14s` Ken Burns (`1.0 -> 1.12`) darkened match backdrop with bold centered broadcast match card + paradox stat chips so videos hook from frame 0.
+  - `StatsProofCard.tsx`: Full-screen Sofascore-style translucent comparison table (home vs. away animated bars + featured player 2D heatmap/pass-map SVG) over a heavily dimmed/blurred backdrop (`backdropFilter: 'blur(12px)'`) so stats never clash with unrelated player close-ups.
+- **Integration, Subtitle Guard & Schema Validation (`DirectorBeatView.tsx`, `PassNetworkOverlay.tsx`, `director_remotion_builder.py`)**:
+  - Wired all 5 LiveTag Pro overlays as optional typed props on `DirectorBeatSegmentData`, enforced bottom pill clamping strictly to `yPct <= 78%` across `PassNetworkOverlay`, `DirectorBeatView`, `SpotlightLoupeOverlay`, `StructureGeometryOverlay`, `LightBeamOverlay`, and `apply_pill_cap_and_repulsion()`, and added `clamp_pill_y_above_subtitles()` + `validate_livetag_pro_props()`.
+- **Verification**:
+  - **`67/67` unit tests passing** (`test_l2_livetag_pro_schemas_reveal_bounds_and_subtitle_pill_clamp` added).
+  - **`0` `tsc --noEmit` errors** across all 11 active TSX components; `/app/build` rebuilt (`exit 0`) with all 5 LiveTag Pro components verified in `/app/build/bundle.js`.

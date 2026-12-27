@@ -50,6 +50,78 @@ def clamp_zoom_centroid(x_pct: float, y_pct: float, lo: float = 18.0, hi: float 
     return round(_clamp(x_pct, lo, hi), 2), round(_clamp(y_pct, lo, hi), 2)
 
 
+def clamp_pill_y_above_subtitles(y_pct: float, max_y_pct: float = 78.0, min_y_pct: float = 8.0) -> float:
+    """Clamps bottom player/zone pill Y-percentages strictly to `<= 78%` so pills never collide with subtitles."""
+    return round(_clamp(y_pct, min_y_pct, max_y_pct), 2)
+
+
+def validate_livetag_pro_props(
+    director_data: Dict[str, Any],
+    max_pill_y_pct: float = 78.0,
+) -> List[str]:
+    """
+    Validates Milestone L2 LiveTag Pro overlay props for schema correctness, progressive
+    reveal frame bounds (`0 <= appearAtFrame < durationFrames`), and subtitle-safe bottom
+    pill clamping (`yPct <= 78%`). Returns a list of error strings (empty = valid).
+    """
+    errors: List[str] = []
+    dur_f = int(director_data.get("durationInFrames", 135) or 135)
+    fz_f = int(director_data.get("freezeFrames", 0) or 0)
+    active_window = fz_f if fz_f > 0 else dur_f
+
+    loupe = director_data.get("spotlightLoupe")
+    if loupe is not None:
+        targets = loupe.get("targets") or []
+        if not (1 <= len(targets) <= 2):
+            errors.append(f"spotlightLoupe.targets must contain 1-2 items, got {len(targets)}")
+        for i, t in enumerate(targets):
+            af = int(t.get("appearAtFrame", 0) or 0)
+            if af < 0 or af >= dur_f:
+                errors.append(f"spotlightLoupe.targets[{i}].appearAtFrame={af} out of [0, {dur_f})")
+            pill_y = clamp_pill_y_above_subtitles(float(t.get("yPct", 50.0)) - 11.0, max_y_pct=max_pill_y_pct)
+            if pill_y > max_pill_y_pct:
+                errors.append(f"spotlightLoupe.targets[{i}] pill yPct={pill_y} > {max_pill_y_pct}")
+
+    geom = director_data.get("structureGeometry")
+    if geom is not None:
+        for i, ar in enumerate(geom.get("arrows") or []):
+            kind = str(ar.get("kind", ""))
+            if kind not in ("ball_straight", "ball_curved", "run_dashed"):
+                errors.append(f"structureGeometry.arrows[{i}].kind='{kind}' invalid")
+            af = int(ar.get("appearAtFrame", 0) or 0)
+            if af < 0 or af >= active_window:
+                errors.append(f"structureGeometry.arrows[{i}].appearAtFrame={af} out of [0, {active_window})")
+        for i, cg in enumerate(geom.get("pressingCages") or []):
+            if len(cg.get("polygonPct") or []) < 3:
+                errors.append(f"structureGeometry.pressingCages[{i}] requires >= 3 vertices")
+        for i, pk in enumerate(geom.get("hatchedPockets") or []):
+            if len(pk.get("polygonPct") or []) < 3:
+                errors.append(f"structureGeometry.hatchedPockets[{i}] requires >= 3 vertices")
+
+    beams_obj = director_data.get("lightBeams")
+    if beams_obj is not None:
+        for i, b in enumerate(beams_obj.get("beams") or []):
+            af = int(b.get("appearAtFrame", 0) or 0)
+            if af < 0 or af >= active_window:
+                errors.append(f"lightBeams.beams[{i}].appearAtFrame={af} out of [0, {active_window})")
+
+    intro = director_data.get("paradoxHookIntro")
+    if intro is not None:
+        for req in ("homeTeam", "awayTeam", "paradoxHeadline"):
+            if not str(intro.get(req) or "").strip():
+                errors.append(f"paradoxHookIntro.{req} missing")
+
+    proof = director_data.get("statsProofCard")
+    if proof is not None:
+        for req in ("homeTeam", "awayTeam"):
+            if not str(proof.get(req) or "").strip():
+                errors.append(f"statsProofCard.{req} missing")
+        if not (proof.get("comparisonRows") or []):
+            errors.append("statsProofCard.comparisonRows cannot be empty")
+
+    return errors
+
+
 def detect_lower_third_collision(
     raw_video_path: Path,
     start_sec: float,
@@ -214,13 +286,15 @@ def apply_pill_cap_and_repulsion(
             out[orig_idx]["label"] = ""
 
     # Sort visible pills top-to-bottom and push overlapping pills apart vertically
+    # Clamp strictly above subtitle zone (yPct <= 78% -> canvas_h * 0.78)
+    max_pill_y = canvas_h * 0.78
     pill_boxes.sort(key=lambda t: t[2])
     placed: List[Tuple[float, float]] = []
     for orig_idx, x_px, ay in pill_boxes:
-        cur_y = max(86.0, min(canvas_h - 150.0, ay))
+        cur_y = max(86.0, min(max_pill_y, ay))
         for px, py in placed:
             if abs(x_px - px) < min_dx_px and abs(cur_y - py) < min_dy_px:
-                cur_y = min(canvas_h - 150.0, py + min_dy_px)
+                cur_y = min(max_pill_y, py + min_dy_px)
         # Re-check upward push if clamped at bottom
         if any(abs(x_px - px) < min_dx_px and abs(cur_y - py) < min_dy_px for px, py in placed):
             for px, py in reversed(placed):

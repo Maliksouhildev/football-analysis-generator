@@ -14,6 +14,11 @@ import {
 import { PassNetworkOverlay, PassNetworkOverlayProps } from './PassNetworkOverlay';
 import { GhostCounterfactualOverlay, GhostCounterfactualOverlayProps } from './GhostCounterfactualOverlay';
 import { StatAndMapCard, StatAndMapCardProps } from './StatAndMapCard';
+import { SpotlightLoupeOverlay, SpotlightLoupeOverlayProps } from './SpotlightLoupeOverlay';
+import { StructureGeometryOverlay, StructureGeometryOverlayProps } from './StructureGeometryOverlay';
+import { LightBeamOverlay, LightBeamOverlayProps } from './LightBeamOverlay';
+import { ParadoxHookIntro, ParadoxHookIntroProps } from './ParadoxHookIntro';
+import { StatsProofCard, StatsProofCardProps } from './StatsProofCard';
 
 export interface DirectorSpotlightActor {
   trackId?: number;
@@ -85,6 +90,11 @@ export interface DirectorBeatSegmentData {
   passNetwork?: Omit<PassNetworkOverlayProps, 'startFrame' | 'durationFrames'>;
   ghostSimulation?: Omit<GhostCounterfactualOverlayProps, 'startFrame' | 'durationFrames'>;
   statAndMapCard?: Omit<StatAndMapCardProps, 'startFrame' | 'durationFrames'>;
+  spotlightLoupe?: Omit<SpotlightLoupeOverlayProps, 'videoUrl' | 'freezeFrameUrl' | 'isFrozen' | 'startFrame' | 'durationFrames'>;
+  structureGeometry?: Omit<StructureGeometryOverlayProps, 'startFrame' | 'durationFrames'>;
+  lightBeams?: Omit<LightBeamOverlayProps, 'startFrame' | 'durationFrames'>;
+  paradoxHookIntro?: Omit<ParadoxHookIntroProps, 'durationFrames'>;
+  statsProofCard?: Omit<StatsProofCardProps, 'startFrame' | 'durationFrames'>;
 }
 
 const modeBadgeText = (mode: string, isWhatIf: boolean = false): { text: string; color: string } => {
@@ -145,13 +155,14 @@ const computeRepelledPills = (
     .sort((p, q) => priority(p.a.role) - priority(q.a.role) || p.idx - q.idx)
     .slice(0, maxPills);
 
+  const maxPillY = height * 0.78; // Strictly above subtitle zone (yPct <= 78%)
   const items = candidates
     .map(({ a, idx, lbl }) => {
       const [xp, yp] = resolveActorPct(a, frame);
       const ax = Math.max(120, Math.min(width - 120, (xp / 100) * width));
       const ay = (yp / 100) * height;
       const baseY = a.role === 'carrier' ? ay + 24 : ay - 44;
-      return { idx, x: ax, y: Math.max(88, Math.min(height - 150, baseY)), label: lbl };
+      return { idx, x: ax, y: Math.max(88, Math.min(maxPillY, baseY)), label: lbl };
     })
     .sort((p, q) => p.y - q.y);
 
@@ -161,7 +172,7 @@ const computeRepelledPills = (
     let curY = it.y;
     for (const pl of placed) {
       if (Math.abs(it.x - pl.x) < minDxPx && Math.abs(curY - pl.y) < minDyPx) {
-        curY = Math.min(height - 150, pl.y + minDyPx);
+        curY = Math.min(maxPillY, pl.y + minDyPx);
       }
     }
     if (placed.some((pl) => Math.abs(it.x - pl.x) < minDxPx && Math.abs(curY - pl.y) < minDyPx)) {
@@ -509,7 +520,60 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
             canvasH={height}
           />
         )}
+
+        {/* LiveTag Pro Overlay A: Grayscale + Tracked Color Loupe (motion or freeze) */}
+        {data.spotlightLoupe && (data.spotlightLoupe.targets?.length || 0) > 0 && (
+          <SpotlightLoupeOverlay
+            {...data.spotlightLoupe}
+            videoUrl={inPreRoll && data.preRollVideoUrl ? data.preRollVideoUrl : data.videoUrl}
+            freezeFrameUrl={data.freezeFrameUrl}
+            isFrozen={inFreeze}
+            startFrame={0}
+            durationFrames={dur}
+            canvasW={width}
+            canvasH={height}
+          />
+        )}
+
+        {/* LiveTag Pro Overlay B: Formation Bars, Sub-Units, Pressing Cages, Hatched Pockets & Arrow Grammar */}
+        {data.structureGeometry && (!hasFreezePhase || inFreeze) && (
+          <StructureGeometryOverlay
+            {...data.structureGeometry}
+            startFrame={hasFreezePhase ? freezeStartF : 0}
+            durationFrames={hasFreezePhase ? Math.max(40, maxFreezeF) : dur}
+            canvasW={width}
+            canvasH={height}
+          />
+        )}
+
+        {/* LiveTag Pro Overlay C: Vertical Yellow Light-Beam Spotlight Cylinder */}
+        {data.lightBeams && (data.lightBeams.beams?.length || 0) > 0 && (!hasFreezePhase || inFreeze) && (
+          <LightBeamOverlay
+            {...data.lightBeams}
+            startFrame={hasFreezePhase ? freezeStartF : 0}
+            durationFrames={hasFreezePhase ? Math.max(40, maxFreezeF) : dur}
+            canvasW={width}
+            canvasH={height}
+          />
+        )}
       </AbsoluteFill>
+
+      {/* LiveTag Pro Overlay D: Paradox Hook Broadcast Intro (Ken Burns + Title + Paradox Badge) */}
+      {data.paradoxHookIntro && (
+        <ParadoxHookIntro
+          {...data.paradoxHookIntro}
+          durationFrames={dur}
+        />
+      )}
+
+      {/* LiveTag Pro Overlay E: Full-Screen Frosted Stats Proof Card (never over unrelated player close-ups) */}
+      {data.statsProofCard && (
+        <StatsProofCard
+          {...data.statsProofCard}
+          startFrame={8}
+          durationFrames={Math.max(60, dur - 14)}
+        />
+      )}
 
       {/* Optional dimmed tactical backdrop for full-match summary / outro stat cards */}
       {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && (

@@ -13,10 +13,12 @@ from vision_pipeline.director_remotion_builder import (
     _tokenize_caption_text,
     apply_pill_cap_and_repulsion,
     build_director_v2_remotion_payload,
+    clamp_pill_y_above_subtitles,
     clamp_zoom_centroid,
     compute_max_post_freeze_overlap_sec,
     detect_lower_third_collision,
     is_generic_role_label,
+    validate_livetag_pro_props,
 )
 from vision_pipeline.tactical_director import generate_chronological_clip_documentary
 
@@ -243,6 +245,79 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             prev_s = payload["segments"][-2]["director_data"]["chapterTimeline"]["sourceStartFrame"]
             out_s = payload["segments"][-1]["director_data"]["chapterTimeline"]["sourceStartFrame"]
             self.assertGreater(out_s, prev_s)
+
+    def test_l2_livetag_pro_schemas_reveal_bounds_and_subtitle_pill_clamp(self) -> None:
+        # 1) Bottom pill clamping strictly <= 78% (prevents CUCURELLA 95% / bottom pills colliding with subtitles)
+        self.assertEqual(clamp_pill_y_above_subtitles(94.5), 78.0)
+        self.assertEqual(clamp_pill_y_above_subtitles(78.0), 78.0)
+        self.assertEqual(clamp_pill_y_above_subtitles(42.3), 42.3)
+
+        bottom_actors = [
+            {"xPct": 50.0, "yPct": 93.0, "label": "Marc Cucurella", "role": "carrier"},
+        ]
+        clamped = apply_pill_cap_and_repulsion(bottom_actors, max_pills=3, min_dy_px=34.0)
+        final_y_pct = (clamped[0]["yPct"] * 10.8 + clamped[0]["pillOffsetY"]) / 10.8
+        self.assertLessEqual(final_y_pct, 78.05)
+
+        # 2) Valid full LiveTag Pro prop bundle passes schema + progressive reveal bounds
+        valid_dd = {
+            "durationInFrames": 360,
+            "freezeFrames": 126,
+            "spotlightLoupe": {
+                "targets": [
+                    {"xPct": 48.0, "yPct": 52.0, "label": "Valv", "radiusPx": 96, "appearAtFrame": 6},
+                    {"xPct": 62.0, "yPct": 88.0, "label": "Cucu", "radiusPx": 96, "appearAtFrame": 18},
+                ]
+            },
+            "structureGeometry": {
+                "connectors": [
+                    {"pointsPct": [[30, 22], [32, 50], [31, 76]], "color": "#FFFFFF"},
+                    {"pointsPct": [[48, 42], [52, 56]], "color": "#F59E0B", "isSecondarySubUnit": True},
+                ],
+                "pressingCages": [{"polygonPct": [[42, 35], [56, 36], [58, 56], [44, 58]], "appearAtFrame": 10}],
+                "hatchedPockets": [{"polygonPct": [[34, 30], [46, 30], [46, 65], [34, 65]], "appearAtFrame": 20}],
+                "weakSideIsolations": [{"centerXPct": 64, "centerYPct": 82, "label": "1v1 ISOLATION", "appearAtFrame": 24}],
+                "arrows": [
+                    {"fromXPct": 50, "fromYPct": 52, "toXPct": 64, "toYPct": 82, "kind": "ball_curved", "appearAtFrame": 26},
+                    {"fromXPct": 44, "fromYPct": 40, "toXPct": 49, "toYPct": 50, "kind": "run_dashed", "appearAtFrame": 12},
+                ],
+            },
+            "lightBeams": {"beams": [{"xPct": 48.0, "yPct": 52.0, "label": "VALVERDE", "appearAtFrame": 30}]},
+            "paradoxHookIntro": {
+                "homeTeam": "Barcelona",
+                "awayTeam": "Real Madrid",
+                "scoreline": "1 - 2",
+                "paradoxHeadline": "Real Madrid won 2-1 despite 62% Barcelona possession & 18 shots",
+            },
+            "statsProofCard": {
+                "homeTeam": "Barcelona",
+                "awayTeam": "Real Madrid",
+                "comparisonRows": [
+                    {"label": "POSSESSION", "homeValue": "62%", "awayValue": "38%", "homeNumeric": 62, "awayNumeric": 38},
+                ],
+            },
+        }
+        self.assertEqual(validate_livetag_pro_props(valid_dd), [])
+
+        # 3) Out-of-bounds progressive reveal frame & invalid arrow kind MUST be caught
+        bad_dd = json.loads(json.dumps(valid_dd))
+        bad_dd["lightBeams"]["beams"][0]["appearAtFrame"] = 999
+        bad_dd["structureGeometry"]["arrows"][0]["kind"] = "wavy_invalid"
+        errs = validate_livetag_pro_props(bad_dd)
+        self.assertGreaterEqual(len(errs), 2)
+
+        # 4) Verify all 5 TSX components exist and enforce MAX_PILL_Y_PCT / 0.78 subtitle guard
+        comp_dir = Path("src/rendering/remotion/components")
+        for fname in (
+            "SpotlightLoupeOverlay.tsx",
+            "StructureGeometryOverlay.tsx",
+            "LightBeamOverlay.tsx",
+            "ParadoxHookIntro.tsx",
+            "StatsProofCard.tsx",
+        ):
+            self.assertTrue((comp_dir / fname).is_file(), f"Missing {fname}")
+        self.assertIn("0.78", (comp_dir / "PassNetworkOverlay.tsx").read_text(encoding="utf-8"))
+        self.assertIn("0.78", (comp_dir / "DirectorBeatView.tsx").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
