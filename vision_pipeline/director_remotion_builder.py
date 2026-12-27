@@ -332,6 +332,8 @@ def count_progressive_visual_reveals(director_data: Dict[str, Any]) -> int:
     sg = director_data.get("structureGeometry") or {}
     if sg.get("screeningBarriers"):
         n += 1
+    if sg.get("connectors"):
+        n += len(sg["connectors"])
     if sg.get("hatchedPockets"):
         n += 1
     if sg.get("weakSideIsolations"):
@@ -2828,8 +2830,9 @@ def build_director_v2_remotion_payload(
                 "endFrame": t_end_m,
             }
 
-        # Milestone F1: Cap any freeze beat with < 2 progressive visual reveals to <= 8.0s!
-        if freeze_frames > int(round(8.0 * fps)):
+        # Milestone F1: Cap any freeze beat with < 2 progressive visual reveals to <= 8.0s
+        # (ONLY when `resume_frames > 0`, so we never leave a tail past freeze without an extracted `.mp4`!)
+        if freeze_frames > int(round(8.0 * fps)) and resume_frames > 0:
             prog_cnt = count_progressive_visual_reveals({
                 "lightBeams": light_beams,
                 "structureGeometry": structure_geometry,
@@ -2839,6 +2842,11 @@ def build_director_v2_remotion_payload(
             if prog_cnt < 2:
                 logger.warning("[F1] %s has only %d progressive reveals -> capping freeze to 8.0s", bid, prog_cnt)
                 freeze_frames = int(round(8.0 * fps))
+
+        # Safety assertion: never emit a non-zero tail past freeze without a real extracted video file
+        if extract_media and (pre_roll_frames + rewind_flash_frames + freeze_frames) < seg_frames and not is_fullscreen_card:
+            if not (assets_clips / clip_name).is_file():
+                preflight_issues.append(f"{bid}: missing resume clip {clip_name} for frames [{pre_roll_frames + rewind_flash_frames + freeze_frames}..{seg_frames}]")
 
         director_data: Dict[str, Any] = {
             "beatId": bid,

@@ -561,3 +561,18 @@
 - **Verification**:
   - Synced `DirectorBeatView.tsx` and `StructureGeometryOverlay.tsx` to `remotion-server` and `cursor-mikow-remotion`; confirmed **`ACTIVE_TSC_ZERO_ERRORS`**, rebuilt `/app/build` (exit `0`), and verified bundle symbols (`turnoverMarker: 2`, `screeningBarriers: 2`).
   - Added `tests/test_f1_diagnostics_and_visual_fixes.py` (`4/4` OK); full 13-suite regression **`91/91` OK** (`duplicate_pill_violations=0`, `robotic_zero_presser_strings=0`, `thin_long_freezes=0`, `ref_connector_violations=0`, `max_post_whatif_sec=5.0s`).
+
+## Milestone F2: Full `v8` Proof Render & Strict 5-Gate Verification
+- **Render Fix (`vision_pipeline/director_remotion_builder.py`)**: Fixed Remotion `404` on `b5_lc_ch1_a_board.mp4` caused by capping `freeze_frames` below `seg_frames` on a pure `board_state_freeze` (`resume_frames == 0`). Guarded freeze-capping on `resume_frames > 0`, counted `structureGeometry.connectors` inside `count_progressive_visual_reveals()`, and added an extracted-clip existence safety check.
+- **End-to-End `v8` Render (`final_breakdown_v8.mp4` & `breakdown_v8_preview.mp4`)**:
+  - **Explicit AI Status:** `director_mode=offline_le_coach_director` (`.env` exists at workspace root; `source=key_missing_in_dotenv`, `PASS3_GEMINI_API_KEY` missing — zero silent fallback).
+  - Synthesized `11` fresh Kokoro TTS WAVs (`149.20s`, `voice=bm_george`), `10` rendered segments (`stats_proof` + `debate_cta` merged seamlessly), `331` synced captions, `8` timed programmatic SFX cues, `-14 LUFS` `loudnorm`, `48000 Hz stereo AAC`, `max_vol=-1.00 dB`.
+  - `output/screen_rec_171709_v13_prod/final_breakdown_v8.mp4`: **`43.59 MB`** (`1920x1080`, `30fps`, `149.40s`).
+  - `output/screen_rec_171709_v13_prod/breakdown_v8_preview.mp4`: **`6.94 MB`** (`1280x720`, `24fps`, `+faststart`, `48kHz stereo AAC`).
+- **5-Gate Visual & Technical Audit (`v8_01`..`v8_11`, 16 extracted frames)**:
+  1. **Diagnostics & natural copy (`PASS`):** Explicit `.env`/API status logged; `robotic_zero_presser_strings=0`; zero repeated verbatim sentences across consecutive beats.
+  2. **Zero stacked duplicate pills (`PASS`):** `duplicate_pill_violations=0` verified visually on `VALVERDE` (`v8_03`, `v8_05`), `TCHOUAMÉNI` & `CUCURELLA` (`v8_07`, `v8_07b`), and `GHOST CANCELO (+3.7m)` (`v8_08b`).
+  3. **Zero referee pin at `12:04` (`PASS`):** `ref_connector_violations=0`, `ref_overlay_violations=0`; HSV kit-outlier referee guard active (`v8_06` shows white rings strictly on genuine `REA` players, `132px` caption lift clears DAZN `0-0` graphic).
+  4. **Screening freeze visuals (`PASS`):** `lc_ch1_c_causal` tightened from `19.7s` empty freeze to **`10.8s`** drawing **3 staggered graphics**: yellow `8 VALVERDE` beam (`f=9`), red **`SCREENING LINE`** across 4 `BAR` defenders (`f=18`), and dashed orange touchline-trap arrow (`f=60`) (`v8_04`, `v8_04b`).
+  5. **Clearer & longer payoffs (`PASS`):** Beat 5 (`v8_05b`) displays pulsing red **`TURNOVER`** marker directly on the `11:44` touchline duel; Beat 9 (`lc_ch2_d_payoff`) runs **`5.67s`** (`12:07 -> 12:12`, `v8_09` -> `v8_09b`) showing Cucurella receive the switch and Diomande `#25` drive into the penalty box.
+- **Verification**: Full 13-suite regression **`91/91` OK** (`207.723s`); `max_freeze_alignment_err_px=0.18px`, `spoiling_4beat_violations=0`, `outcome_contradiction_violations=0`, `zone_badge_y_violations=0`, `max_post_freeze_overlap_sec=0.0s`, beat audio slack `[0.46s, 0.51s]`.
