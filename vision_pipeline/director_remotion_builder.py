@@ -2247,6 +2247,7 @@ def build_director_v2_remotion_payload(
             "title": str(beat.get("title", "")),
             "clock": clock,
             "narrationText": narr,
+            "verifiedOutcome": focus.get("verified_outcome"),
             "playbackMode": mode,
             "statBacking": str(beat.get("stat_backing", "")),
             "preRollVideoUrl": pre_roll_url,

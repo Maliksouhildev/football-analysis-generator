@@ -17,9 +17,17 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+import cv2
 import numpy as np
 
+from vision_pipeline.tactical_director import (
+    build_chapter_contact_sheet,
+    find_outcome_contradictions,
+    generate_le_coach_documentary,
+    validate_le_coach_documentary,
+)
 from vision_pipeline.tactical_event_timeline import (
     VALID_VERIFIED_OUTCOMES,
     build_tactical_event_timeline,
@@ -32,8 +40,10 @@ from vision_pipeline.tactical_event_timeline import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-V13_TL = REPO_ROOT / "output" / "screen_rec_171709_v13_prod" / "tactical_timeline.json"
+V13_DIR = REPO_ROOT / "output" / "screen_rec_171709_v13_prod"
+V13_TL = V13_DIR / "tactical_timeline.json"
 CLASICO_WS = REPO_ROOT / "output" / "el_clasico_1993934" / "whoscored_raw_1993934.json"
+RAW_VIDEO = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
 
 
 class TestTacticalEventTimelineA1(unittest.TestCase):
@@ -215,6 +225,135 @@ class TestTacticalEventTimelineA1(unittest.TestCase):
             seq_final = res["sequences"][-1]
             self.assertEqual(seq_final["team"], "REA")
             self.assertEqual(seq_final["verified_outcome"], "PROGRESSION_SUCCESS")
+
+    @unittest.skipUnless(
+        (V13_DIR / "rich_match_dossier.json").is_file()
+        and (V13_DIR / "tactical_analysis_enriched.json").is_file()
+        and (V13_DIR / "tactical_event_timeline.json").is_file()
+        and RAW_VIDEO.is_file(),
+        "v13_prod A2 assets not present",
+    )
+    def test_a2_multimodal_contact_sheets_outcome_honesty_and_connected_narrative(self) -> None:
+        # 1) Outcome contradiction detector catches press-break praise on TURNOVER_LOST
+        self.assertGreaterEqual(
+            len(find_outcome_contradictions("The entire counter-press collapses and territory flips instantly.", "TURNOVER_LOST")),
+            2,
+        )
+        self.assertEqual(
+            find_outcome_contradictions("The receiver is immediately trapped on the touchline and possession flips straight back.", "TURNOVER_LOST"),
+            [],
+        )
+
+        # 2) Direct 3-frame chapter contact sheet generation (640px x 3 panels horizontal JPEG)
+        with tempfile.TemporaryDirectory() as td:
+            strip_p = Path(td) / "chapter_1.jpg"
+            res_p = build_chapter_contact_sheet(
+                raw_video_path=RAW_VIDEO,
+                t_setup_sec=694.5,
+                t_decision_sec=697.0,
+                t_outcome_sec=701.5,
+                out_jpg=strip_p,
+                clip_start_abs_sec=660.0,
+                panel_width=640,
+                chapter_label="CH1",
+                verified_outcome="TURNOVER_LOST",
+                active_pressers=0,
+                retreating_screeners=2,
+            )
+            self.assertIsNotNone(res_p)
+            self.assertTrue(strip_p.is_file())
+            img = cv2.imread(str(strip_p))
+            self.assertIsNotNone(img)
+            self.assertEqual(img.shape[1], 640 * 3 + 4)  # 3 panels + two 2px dividers
+            self.assertGreater(img.shape[0], 300)
+
+            # 3) Offline LE COACH director strictly obeys A1 verified_outcome & exact active_pressers counts
+            sb_out = Path(td) / "le_coach_a2.json"
+            sb = generate_le_coach_documentary(
+                rich_dossier_path=V13_DIR / "rich_match_dossier.json",
+                enriched_path=V13_DIR / "tactical_analysis_enriched.json",
+                out_path=sb_out,
+                api_key="",
+                force_regenerate=True,
+                event_timeline_path=V13_DIR / "tactical_event_timeline.json",
+                raw_video_path=RAW_VIDEO,
+            )
+            self.assertEqual(validate_le_coach_documentary(sb), [])
+            self.assertTrue(sb["event_timeline_grounded"])
+            self.assertIn("chapter_1", sb["contact_sheets"])
+            self.assertIn("chapter_2", sb["contact_sheets"])
+            self.assertTrue(Path(sb["contact_sheets"]["chapter_1"]).is_file())
+            self.assertTrue(Path(sb["contact_sheets"]["chapter_2"]).is_file())
+
+            # Chapter 1 is TURNOVER_LOST with AP=0 -> ZERO press-break praise, exact AP count matched!
+            ch1 = next(c for c in sb["chapters"] if c["chapter_id"] == "chapter_01_press_4beat")
+            self.assertEqual(ch1["verified_outcome"], "TURNOVER_LOST")
+            self.assertEqual(ch1["active_presser_count"], 0)
+            ch1_text = " ".join(b["narration_text"] for b in ch1["beats"])
+            self.assertEqual(find_outcome_contradictions(ch1_text, "TURNOVER_LOST"), [], ch1_text)
+            self.assertIn("0 active pressers", ch1_text)
+
+            # Chapter 2 is PROGRESSION_SUCCESS with AP=3 -> connected contrast bridge referencing CH1 turnover + exact AP=3!
+            ch2 = next(c for c in sb["chapters"] if c["chapter_id"] == "chapter_02_switch_4beat")
+            self.assertEqual(ch2["verified_outcome"], "PROGRESSION_SUCCESS")
+            self.assertEqual(ch2["active_presser_count"], 3)
+            self.assertIn("turnover", ch2["beats"][0]["narration_text"].lower())
+            self.assertIn("3 active", ch2["beats"][0]["narration_text"].lower())
+
+            # 4) Multimodal live Gemini call sends inline JPEG contact sheets AND rejects contradicting LLM beats!
+            captured_payload = {}
+            fake_resp = mock.MagicMock()
+            fake_resp.status_code = 200
+            fake_resp.json.return_value = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "narrations": {
+                                    "lc_00_paradox": "Barcelona held sixty-two percent possession yet lost two-one.",
+                                    "lc_ch1_a_board": "Barcelona drops two screening defenders centrally ahead of Federico Valverde.",
+                                    "lc_ch1_b_loupe": "Zero active pressers dive in as Barcelona guides Valverde wide.",
+                                    "lc_ch1_c_causal": "Why does this attack stall wide? Because Barcelona screens the inside lane.",
+                                    # Deliberate contradicting hallucination on TURNOVER_LOST -> MUST be rejected back to safe fallback!
+                                    "lc_ch1_d_payoff": "The press collapses and territory flips instantly.",
+                                    "lc_ch2_a_board": "Contrast that earlier turnover to three active pressers jumping centrally here.",
+                                    "lc_ch2_b_loupe": "Tchouameni lifts his head as Marc Cucurella stays open on the weak side.",
+                                    "lc_ch2_c_causal": "When three active pressers collapse inside, Cancelo must tuck inside.",
+                                    "lc_ch2_d_payoff": "Watch the switch land.",
+                                    "lc_98_stats_proof": "Across ninety minutes Andrii Lunin made five saves to seal the win.",
+                                    "lc_99_debate_cta": "Did screening discipline or weak-side switches decide it?",
+                                }
+                            })
+                        }]
+                    }
+                }]
+            }
+
+            def _fake_post(url, json=None, timeout=60):
+                captured_payload["body"] = json
+                return fake_resp
+
+            sb_live_p = Path(td) / "le_coach_live.json"
+            with mock.patch("vision_pipeline.tactical_director.requests.post", side_effect=_fake_post):
+                sb_live = generate_le_coach_documentary(
+                    rich_dossier_path=V13_DIR / "rich_match_dossier.json",
+                    enriched_path=V13_DIR / "tactical_analysis_enriched.json",
+                    out_path=sb_live_p,
+                    api_key="dummy_test_key",
+                    force_regenerate=True,
+                    event_timeline_path=V13_DIR / "tactical_event_timeline.json",
+                    raw_video_path=RAW_VIDEO,
+                )
+
+            parts = captured_payload["body"]["contents"][0]["parts"]
+            img_parts = [p for p in parts if "inline_data" in p and p["inline_data"].get("mime_type") == "image/jpeg"]
+            self.assertEqual(len(img_parts), 2, "Expected 2 inline JPEG chapter contact sheets sent to gemini-2.5-flash")
+            self.assertEqual(sb_live["source"], "gemini:gemini-2.5-flash")
+            self.assertEqual(validate_le_coach_documentary(sb_live), [])
+            # Confirm contradicting LLM beat `lc_ch1_d_payoff` was rejected and replaced by outcome-honest fallback!
+            b1d = next(b for b in sb_live["beats"] if b["beat_id"] == "lc_ch1_d_payoff")
+            self.assertEqual(find_outcome_contradictions(b1d["narration_text"], "TURNOVER_LOST"), [])
+            self.assertNotIn("press collapses", b1d["narration_text"].lower())
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ grounded strictly in `match_dossier.json` and `tactical_analysis_enriched.json`:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import math
@@ -88,6 +89,16 @@ _BANNED_META_NARRATION_PATTERNS = [
     re.compile(r"\bcolor\s+(?:spotlight|lenses)\b", re.I),
 ]
 
+_PRESS_BREAK_PRAISE_PATTERNS = [
+    re.compile(r"\bpress\s+collapses\b", re.I),
+    re.compile(r"\bbreaks?\s+the\s+(?:counter-)?press\b", re.I),
+    re.compile(r"\bbreaking\s+the\s+(?:counter-)?press\b", re.I),
+    re.compile(r"\bterritory\s+flips\b", re.I),
+    re.compile(r"\bflips?\s+territory\b", re.I),
+    re.compile(r"\bclean\s+press[\s-]break\b", re.I),
+    re.compile(r"\bescapes?\s+cleanly\b", re.I),
+]
+
 
 def find_meta_narration_violations(text: str) -> List[str]:
     """Returns any robotic stage-direction / meta-editing phrases detected in `text`."""
@@ -96,6 +107,173 @@ def find_meta_narration_violations(text: str) -> List[str]:
         for m in pat.finditer(str(text or "")):
             hits.append(m.group(0))
     return hits
+
+
+def find_outcome_contradictions(text: str, verified_outcome: Optional[str]) -> List[str]:
+    """
+    Enforces Milestone A2 Outcome Honesty: if `verified_outcome == 'TURNOVER_LOST'`,
+    narration MUST NEVER praise the sequence as a press-break or territory flip.
+    """
+    if str(verified_outcome or "").upper() != "TURNOVER_LOST":
+        return []
+    hits: List[str] = []
+    for pat in _PRESS_BREAK_PRAISE_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+def _fmt_mmss(sec: float) -> str:
+    s = max(0, int(round(float(sec))))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def build_chapter_contact_sheet(
+    raw_video_path: Path | str,
+    t_setup_sec: float,
+    t_decision_sec: float,
+    t_outcome_sec: float,
+    out_jpg: Path | str,
+    clip_start_abs_sec: float = 0.0,
+    panel_width: int = 640,
+    chapter_label: str = "",
+    verified_outcome: str = "",
+    active_pressers: Optional[int] = None,
+    retreating_screeners: Optional[int] = None,
+) -> Optional[Path]:
+    """
+    Milestone A2 Low-Token Chapter Contact Sheet:
+    Extracts 3 clean 640px wide panels (`t_setup`, `t_decision`, `t_outcome`) from the raw
+    broadcast video, stamps crisp timestamp/telemetry headers, and stitches them horizontally
+    into a single compact JPEG (`output/.../director_strips/chapter_N.jpg`) for cheap
+    multimodal visual inspection by `gemini-2.5-flash`.
+    """
+    video_p = Path(raw_video_path)
+    if not video_p.is_file():
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except Exception as exc:
+        logger.warning("[A2 ContactSheet] OpenCV/NumPy unavailable: %s", exc)
+        return None
+
+    cap = cv2.VideoCapture(str(video_p))
+    if not cap.isOpened():
+        return None
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total_f <= 0:
+        cap.release()
+        return None
+
+    pw = max(320, int(panel_width))
+    specs = [
+        ("SETUP", float(t_setup_sec)),
+        ("DECISION", float(t_decision_sec)),
+        ("OUTCOME", float(t_outcome_sec)),
+    ]
+    panels = []
+    for tag, t_abs in specs:
+        loc_sec = max(0.0, float(t_abs) - float(clip_start_abs_sec))
+        f_idx = max(0, min(total_f - 1, int(round(loc_sec * fps))))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        h, w = frame.shape[:2]
+        ph = max(180, int(round(pw * (float(h) / max(1.0, float(w))))))
+        resized = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
+
+        # Crisp dark header ribbon (34px) so visual pitch area remains completely unobstructed
+        ribbon = np.full((34, pw, 3), (18, 13, 8), dtype=np.uint8)
+        hdr = f"{tag} {_fmt_mmss(t_abs)}"
+        if tag == "DECISION" and active_pressers is not None:
+            hdr += f" | AP={active_pressers} RS={retreating_screeners or 0}"
+        elif tag == "OUTCOME" and verified_outcome:
+            hdr += f" | {verified_outcome}"
+        elif tag == "SETUP" and chapter_label:
+            hdr = f"{chapter_label} | {hdr}"
+        cv2.putText(ribbon, hdr[:48], (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (245, 248, 250), 1, cv2.LINE_AA)
+        panels.append(np.vstack([ribbon, resized]))
+    cap.release()
+
+    if len(panels) != 3:
+        return None
+
+    # Normalize heights cleanly and stitch horizontally with crisp 2px vertical dividers
+    min_h = min(p.shape[0] for p in panels)
+    div = np.full((min_h, 2, 3), (235, 235, 235), dtype=np.uint8)
+    strip = np.hstack([panels[0][:min_h], div, panels[1][:min_h], div, panels[2][:min_h]])
+
+    out_p = Path(out_jpg)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_p), strip, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    logger.info("[A2 ContactSheet] Saved %s (%dx%d, %.1f KB)", out_p.name, strip.shape[1], strip.shape[0], out_p.stat().st_size / 1024.0)
+    return out_p
+
+
+def _lookup_event_timeline_context(
+    event_timeline: Optional[Dict[str, Any]],
+    t_sec: float,
+    team_hint: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Finds the exact A1 sequence & nearest event ground truth around `t_sec`."""
+    if not event_timeline:
+        return None
+    events = list(event_timeline.get("events") or [])
+    seqs = list(event_timeline.get("sequences") or [])
+    if not events and not seqs:
+        return None
+
+    # Match nearest event within 4.5s (preferring same team if team_hint provided)
+    best_ev = None
+    best_dist = 4.6
+    for ev in events:
+        dt = abs(float(ev.get("t", -999.0)) - float(t_sec))
+        t_bonus = -0.75 if (team_hint and str(ev.get("team", "")).upper() == str(team_hint).upper()) else 0.0
+        if dt <= 4.5 and (dt + t_bonus) < best_dist:
+            best_dist = dt + t_bonus
+            best_ev = ev
+
+    # Match enclosing or nearest sequence
+    best_seq = None
+    for sq in seqs:
+        if float(sq.get("t_start", 0.0)) - 1.5 <= float(t_sec) <= float(sq.get("t_end", 0.0)) + 1.5:
+            if team_hint is None or str(sq.get("team", "")).upper() == str(team_hint).upper():
+                best_seq = sq
+                break
+    if best_seq is None and seqs:
+        best_seq = min(seqs, key=lambda sq: min(abs(float(sq.get("t_start", 0)) - t_sec), abs(float(sq.get("t_end", 0)) - t_sec)))
+
+    if best_ev is None and best_seq is None:
+        return None
+
+    ev_out = str((best_ev or {}).get("verified_outcome_6s") or "")
+    seq_out = str((best_seq or {}).get("verified_outcome") or "")
+    # Hard A1/A2 rule: if EITHER the exact event 6s lookahead OR enclosing sequence flipped possession -> TURNOVER_LOST!
+    if ev_out == "TURNOVER_LOST" or seq_out == "TURNOVER_LOST":
+        verified_out = "TURNOVER_LOST"
+    else:
+        verified_out = ev_out or seq_out or "PROGRESSION_SUCCESS"
+
+    ap_cnt = int((best_ev or {}).get("active_presser_count", (best_seq or {}).get("peak_active_pressers", 0)))
+    rs_cnt = int((best_ev or {}).get("retreating_screener_count", (best_seq or {}).get("peak_retreating_screeners", 0)))
+    ch_cnt = len((best_ev or {}).get("chasing_from_behind") or [])
+    return {
+        "sequence_id": (best_seq or {}).get("sequence_id"),
+        "team": (best_ev or best_seq or {}).get("team"),
+        "t_event": float((best_ev or {}).get("t", t_sec)),
+        "t_start": float((best_seq or {}).get("t_start", max(0.0, t_sec - 2.5))),
+        "t_end": float((best_seq or {}).get("t_end", t_sec + 4.0)),
+        "verified_outcome": verified_out,
+        "outcome_reason": str((best_ev or {}).get("outcome_reason") or (best_seq or {}).get("outcome_reason") or ""),
+        "active_presser_count": ap_cnt,
+        "retreating_screener_count": rs_cnt,
+        "chasing_from_behind_count": ch_cnt,
+        "marking_state": str((best_ev or {}).get("marking_state") or "TRANSITIONAL_SHAPE"),
+    }
 
 
 def sanitize_football_narration(text: str) -> str:
@@ -1372,6 +1550,10 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
             mv = find_meta_narration_violations(nt)
             if mv:
                 errs.append(f"{b.get('beat_id')}: meta_narration={mv}")
+            v_out = ch.get("verified_outcome") or (b.get("focus_entities") or {}).get("verified_outcome")
+            oc = find_outcome_contradictions(nt, v_out)
+            if oc:
+                errs.append(f"{b.get('beat_id')}: outcome_contradiction({v_out})={oc}")
             if raw_clock_re.search(nt):
                 errs.append(f"{b.get('beat_id')}: raw clock timestamp in narration: {nt}")
 
@@ -1389,18 +1571,21 @@ def generate_le_coach_documentary(
     force_regenerate: bool = False,
     max_retries: int = 3,
     base_backoff_sec: float = 1.0,
+    event_timeline_path: Optional[Path | str] = None,
+    raw_video_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
-    Milestone L3 Pedagogical AI Director (LE COACH 4-Beat Loop):
+    Milestone L3 + A2 Multimodal Tactical Investigator Director (LE COACH 4-Beat Loop):
       Macro Arc:
         Paradox Hook (10-14s) -> Chronological Tactical Chapters 1..N (each executing
         Beat A Board-State Freeze -> Beat B Grayscale Color-Loupe Motion ->
         Beat C Causal Freeze + Progressive Reveal -> Beat D Unfrozen Payoff F+1) ->
         Full-Screen Stats Proof Card -> Binary Debate CTA Outro.
 
-    Feeds the full `rich_match_dossier.json` + 8-lens `tactical_analysis_enriched.json`
-    into live `gemini-2.5-flash` via `.env` `PASS3_GEMINI_API_KEY`, falling back cleanly
-    to the pedagogical Socratic causal offline director when unset.
+    Feeds `tactical_event_timeline.json` + `rich_match_dossier.json` + compact 3-frame
+    chapter contact sheets (`t_setup`, `t_decision`, `t_outcome`) into live `gemini-2.5-flash`
+    via `.env` `PASS3_GEMINI_API_KEY`, falling back cleanly to the outcome-honest,
+    connected-narrative offline director when unset.
     """
     target_out = Path(out_path)
     if target_out.is_file() and not force_regenerate:
@@ -1414,6 +1599,15 @@ def generate_le_coach_documentary(
 
     dossier = json.loads(Path(rich_dossier_path).read_text(encoding="utf-8"))
     enriched = json.loads(Path(enriched_path).read_text(encoding="utf-8"))
+
+    # Milestone A2: Load A1 `tactical_event_timeline.json` (explicit or auto-discovered beside enriched JSON)
+    et_p = Path(event_timeline_path) if event_timeline_path is not None else (Path(enriched_path).parent / "tactical_event_timeline.json")
+    event_timeline: Optional[Dict[str, Any]] = None
+    if et_p.is_file():
+        try:
+            event_timeline = json.loads(et_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("[LeCoach Director] Could not read %s (%s)", et_p, exc)
     meta = enriched.get("metadata", {}) or dossier.get("metadata", {})
     home_name = str((meta.get("home_team") or {}).get("name", "Home"))
     away_name = str((meta.get("away_team") or {}).get("name", "Away"))
@@ -1475,12 +1669,60 @@ def generate_le_coach_documentary(
     if int(away_s.get("gk_saves", 0)) >= 3 or int(home_s.get("gk_saves", 0)) >= 3:
         paradox_chips.append({"label": "GK SAVES", "value": f"{home_s.get('gk_saves', 0)} vs {away_s.get('gk_saves', 0)}", "accentColor": "#A855F7"})
 
-    # Optional live gemini-2.5-flash pedagogical script rewriting (strictly validated; falls back cleanly)
+    # Pre-resolve A1 ground-truth event context & compact 3-frame chapter contact sheets (`t_setup`, `t_decision`, `t_outcome`)
+    ch1_ctx = (
+        _lookup_event_timeline_context(event_timeline, float(best_press.get("t_sec", 697.0)), team_hint=best_press.get("carrier_team"))
+        if best_press is not None
+        else None
+    )
+    ch2_ctx = (
+        _lookup_event_timeline_context(event_timeline, float(best_net.get("abs_sec", 727.0)), team_hint=best_net.get("carrier_team"))
+        if best_net is not None
+        else None
+    )
+
+    strips_dir = target_out.parent / "director_strips"
+    chapter_contact_sheets: Dict[str, str] = {}
+    if raw_video_path is not None and Path(raw_video_path).is_file():
+        if best_press is not None:
+            p_t_c = float(best_press.get("t_sec", 697.0))
+            cs1 = build_chapter_contact_sheet(
+                raw_video_path=raw_video_path,
+                t_setup_sec=max(clip_s + 6.0, p_t_c - 2.5),
+                t_decision_sec=p_t_c,
+                t_outcome_sec=min(clip_e - 1.0, p_t_c + 4.5),
+                out_jpg=strips_dir / "chapter_1.jpg",
+                clip_start_abs_sec=clip_s,
+                chapter_label="CH1",
+                verified_outcome=str((ch1_ctx or {}).get("verified_outcome", "")),
+                active_pressers=(ch1_ctx or {}).get("active_presser_count"),
+                retreating_screeners=(ch1_ctx or {}).get("retreating_screener_count"),
+            )
+            if cs1 is not None:
+                chapter_contact_sheets["chapter_1"] = str(cs1)
+        if best_net is not None:
+            n_t_c = float(best_net.get("abs_sec", 727.0))
+            cs2 = build_chapter_contact_sheet(
+                raw_video_path=raw_video_path,
+                t_setup_sec=max(clip_s + 20.0, n_t_c - 2.5),
+                t_decision_sec=n_t_c,
+                t_outcome_sec=min(clip_e - 1.0, n_t_c + 4.5),
+                out_jpg=strips_dir / "chapter_2.jpg",
+                clip_start_abs_sec=clip_s,
+                chapter_label="CH2",
+                verified_outcome=str((ch2_ctx or {}).get("verified_outcome", "")),
+                active_pressers=(ch2_ctx or {}).get("active_presser_count"),
+                retreating_screeners=(ch2_ctx or {}).get("retreating_screener_count"),
+            )
+            if cs2 is not None:
+                chapter_contact_sheets["chapter_2"] = str(cs2)
+
+    # Optional live multimodal gemini-2.5-flash pedagogical script rewriting (strictly validated; falls back cleanly)
     eff_key = api_key if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
     llm_narration_overrides: Dict[str, str] = {}
     director_source = "offline_le_coach_director"
     if eff_key:
-        logger.info("[LeCoach Director] director_mode=gemini_2.5_flash")
+        logger.info("[LeCoach Director] director_mode=gemini_2.5_flash (contact_sheets=%d)", len(chapter_contact_sheets))
         rich_prompt_data = {
             "match": f"{home_name} vs {away_name}",
             "score": score_str,
@@ -1490,7 +1732,22 @@ def generate_le_coach_documentary(
                 {k: s[k] for k in ("minute", "team_name", "player_on_name", "player_off_name", "delta_shots_per_15m", "delta_progressive_per_15m")}
                 for s in substitutions[:4]
             ],
+            "event_timeline_sequences": [
+                {
+                    "sequence_id": sq.get("sequence_id"),
+                    "team": sq.get("team"),
+                    "start_clock": sq.get("start_clock"),
+                    "end_clock": sq.get("end_clock"),
+                    "peak_active_pressers": sq.get("peak_active_pressers"),
+                    "peak_retreating_screeners": sq.get("peak_retreating_screeners"),
+                    "verified_outcome": sq.get("verified_outcome"),
+                    "outcome_reason": sq.get("outcome_reason"),
+                }
+                for sq in ((event_timeline or {}).get("sequences") or [])
+            ],
+            "chapter_1_ground_truth": ch1_ctx,
             "chapter_1_press": best_press,
+            "chapter_2_ground_truth": ch2_ctx,
             "chapter_2_switch": best_net,
             "chapter_2_ghost": best_ghost,
             "proof_player": {
@@ -1499,24 +1756,35 @@ def generate_le_coach_documentary(
             } if proof_player else None,
         }
         prompt = (
-            "You are LE COACH, an elite broadcast football tactician writing voiceover scripts.\n"
-            f"Study this full match telemetry dossier:\n{json.dumps(rich_prompt_data, ensure_ascii=False)}\n\n"
-            "Write punchy, pedagogical coaching narration for each beat_id in JSON:\n"
+            "You are LE COACH, an elite broadcast football tactician investigating real match footage.\n"
+            f"Study this full match telemetry dossier + A1 play-by-play event timeline:\n{json.dumps(rich_prompt_data, ensure_ascii=False)}\n\n"
+            "You are also given 3-frame chapter contact sheets (SETUP | DECISION | OUTCOME) when available — visually verify marking, body shape, and turnovers.\n"
+            "Write punchy, nuanced, contradiction-free coaching narration for each beat_id in JSON:\n"
             "Keys: lc_00_paradox, lc_ch1_a_board, lc_ch1_b_loupe, lc_ch1_c_causal, lc_ch1_d_payoff, "
             "lc_ch2_a_board, lc_ch2_b_loupe, lc_ch2_c_causal, lc_ch2_d_payoff, lc_98_stats_proof, lc_99_debate_cta.\n"
             "STRICT RULES:\n"
-            "1. Deterministic Causal Chaining: When X happens -> it forces Y -> inevitably opening Z.\n"
-            "2. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
-            "3. Include an explicit Pattern Callback in lc_ch2_a_board linking back to Chapter 1.\n"
-            f"4. Use ONLY accessible coaching lexicon when drawn on screen: {', '.join(CONTROLLED_COACHING_LEXICON)}.\n"
-            "5. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
-            "6. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'. Narrate the football directly like a real TV analyst ('Look at Barcelona's midfield shape...', 'Watch Valverde's first touch...', 'The moment he turns, the press collapses').\n"
-            "7. End lc_99_debate_cta with a binary audience debate question.\n"
+            "1. OUTCOME HONESTY (CRITICAL): If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain the real nuance of why the retreating/screening defenders trapped the next pass and won possession back!\n"
+            "2. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers'!\n"
+            "3. CONNECTED MATCH ARCHITECTURE: Chapter 2 (`lc_ch2_a_board`) MUST explicitly bridge and contrast against Chapter 1's verified outcome (e.g., contrast Chapter 1's touchline turnover against Chapter 2's weak-side switch!).\n"
+            "4. ON-SCREEN IDENTITY DISCIPLINE: Only name players identified in the telemetry; never invent or name invisible players.\n"
+            "5. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
+            f"6. Use ONLY accessible coaching lexicon when drawn on screen: {', '.join(CONTROLLED_COACHING_LEXICON)}.\n"
+            "7. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
+            "8. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'.\n"
+            "9. Keep lc_ch2_d_payoff ultra-crisp (<= 5 words) and end lc_99_debate_cta with a binary audience debate question.\n"
             'Return ONLY valid JSON: {"narrations": {"lc_00_paradox": "...", ...}}'
         )
+        parts_payload: List[Dict[str, Any]] = [{"text": prompt}]
+        for cs_key in sorted(chapter_contact_sheets.keys()):
+            cs_p = Path(chapter_contact_sheets[cs_key])
+            if cs_p.is_file():
+                b64_img = base64.b64encode(cs_p.read_bytes()).decode("ascii")
+                parts_payload.append({"text": f"Visual verification strip for {cs_key} (SETUP | DECISION | OUTCOME):"})
+                parts_payload.append({"inline_data": {"mime_type": "image/jpeg", "data": b64_img}})
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={eff_key}"
         payload_req = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"parts": parts_payload}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.35},
         }
         for attempt in range(max(1, int(max_retries))):
@@ -1530,12 +1798,28 @@ def generate_le_coach_documentary(
                     raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                     parsed = json.loads(raw_txt)
                     if isinstance(parsed.get("narrations"), dict) and len(parsed["narrations"]) >= 8:
-                        llm_narration_overrides = {
+                        cand_map = {
                             str(k): strip_raw_clock_stamps(str(v))
                             for k, v in parsed["narrations"].items()
                             if str(v).strip()
                         }
-                        director_source = "gemini:gemini-2.5-flash"
+                        # Guard: discard any LLM beat that contradicts verified_outcome or violates meta-narration/jargon
+                        safe_map: Dict[str, str] = {}
+                        for k_b, v_t in cand_map.items():
+                            v_out_b = (
+                                (ch1_ctx or {}).get("verified_outcome")
+                                if k_b.startswith("lc_ch1_")
+                                else ((ch2_ctx or {}).get("verified_outcome") if k_b.startswith("lc_ch2_") else None)
+                            )
+                            if (
+                                not find_jargon_violations(v_t)
+                                and not find_meta_narration_violations(v_t)
+                                and not find_outcome_contradictions(v_t, v_out_b)
+                            ):
+                                safe_map[k_b] = v_t
+                        if len(safe_map) >= 6:
+                            llm_narration_overrides = safe_map
+                            director_source = "gemini:gemini-2.5-flash"
                 break
             except Exception as exc:
                 logger.warning("[LeCoach Director] Live Gemini error (attempt %d/%d): %s", attempt + 1, max_retries, exc)
@@ -1591,7 +1875,8 @@ def generate_le_coach_documentary(
     })
     flat_beats.append(hook_beat)
 
-    # --- 2) CHAPTER 1: 4-BEAT LOOP ON PRESSING TRIGGER ---
+    # --- 2) CHAPTER 1: 4-BEAT LOOP ON PRESSING / SCREENING TRIGGER (OUTCOME-HONEST!) ---
+    ch1_verified_outcome = str((ch1_ctx or {}).get("verified_outcome") or "")
     if best_press is not None:
         pt_short = str(best_press.get("pressing_team", home_short))
         ct_short = str(best_press.get("carrier_team", away_short))
@@ -1612,47 +1897,83 @@ def generate_le_coach_documentary(
         )
         passive_lbl = str(passive.get("name") or passive.get("label")) if has_verified_passive else None
         passive_gap = float(passive.get("dist_to_action_m", passive.get("gap_m", 4.2))) if has_verified_passive else 0.0
-        closers = max(2, int(best_press.get("counter_press_closers", 3)))
+
+        # Milestone A2: Exact velocity-classified presser & retreating-screener counts from A1 timeline!
+        if ch1_ctx is not None:
+            ap_cnt_1 = int(ch1_ctx["active_presser_count"])
+            rs_cnt_1 = int(ch1_ctx["retreating_screener_count"])
+            ch1_verified_outcome = str(ch1_ctx["verified_outcome"])
+        else:
+            ap_cnt_1 = max(0, int(best_press.get("counter_press_closers", 0)))
+            rs_cnt_1 = max(1, int(best_press.get("defenders_within_12m", 2)) - ap_cnt_1)
+            ch1_verified_outcome = "PROGRESSION_SUCCESS" if outcome == "BROKEN" else "TURNOVER_LOST"
+
+        def _press_phrase(ap_n: int, rs_n: int, team_n: str) -> str:
+            if ap_n == 0:
+                return f"0 active pressers dive in while {max(1, rs_n)} {team_n} defenders retreat and screen the lanes"
+            if ap_n == 1:
+                return f"1 active presser closes in while {max(1, rs_n)} {team_n} teammates hold their screening retreat"
+            return f"{ap_n} active {team_n} pressers step up while {rs_n} teammates screen behind"
+
+        p1_desc = _press_phrase(ap_cnt_1, rs_cnt_1, pt_name)
 
         # Beat A: Board-State Setup (natural broadcast analyst tone — ZERO robotic stage directions!)
-        n_1a = _narr(
-            "lc_ch1_a_board",
-            f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
-        )
-        # Beat B: Live Motion Trigger — never blame an irrelevant distant player!
-        if has_verified_passive and passive_lbl:
+        if ch1_verified_outcome == "TURNOVER_LOST":
+            n_1a = _narr(
+                "lc_ch1_a_board",
+                f"Look at {pt_name}'s midfield shape right before the ball arrives. Instead of diving in recklessly, {max(1, rs_cnt_1)} defenders hold a screening line centrally while {ct_name} positions {c_lbl} between the lines.",
+            )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl} and {passive_lbl} as the pass travels in. The moment {c_lbl} checks toward the touchline, {closers} {pt_name} players sprint to close him down.",
+                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc}, steering the play straight toward the touchline.",
             )
-        else:
+            n_1c = _narr(
+                "lc_ch1_c_causal",
+                f"Why does this sequence end in a turnover instead of clean progression? "
+                f"Because {p1_desc}, refusing to bite centrally and forcing {c_lbl} wide into a touchline trap where the next touch has nowhere left to go.",
+            )
+            n_1d = _narr(
+                "lc_ch1_d_payoff",
+                f"{c_lbl} shakes off the trailing chase and slips the wide pass, but because {pt_name} held their retreat, the receiver is immediately trapped on the touchline and possession flips straight back.",
+            )
+        elif outcome == "BROKEN":
+            n_1a = _narr(
+                "lc_ch1_a_board",
+                f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
+            )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl}'s movement as the pass arrives. The instant the ball reaches his feet, {closers} {pt_name} players jump aggressively toward the touchline.",
+                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc} toward the touchline.",
             )
-        # Beat C: Causal Breakdown + Socratic Question (5-9s, 1.38x zoom)
-        if outcome == "BROKEN":
             if has_verified_passive and passive_lbl:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
                     f"What did {c_lbl} spot before turning away from that pressure? "
-                    f"When {pt_name} commits three defenders to the ball, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, leaving a huge pocket wide open between the lines.",
+                    f"With {p1_desc}, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, leaving a huge pocket wide open between the lines.",
                 )
             else:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
                     f"What did {c_lbl} spot before turning away from that pressure? "
-                    f"When {pt_name} commits three players hard to the ball, the structural gap behind the pressing line stretches wide open, carving out a clean pocket between the lines.",
+                    f"With {p1_desc}, the structural gap behind the line stretches wide open, carving out a clean pocket between the lines.",
                 )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"The moment {c_lbl} turns into that half-space, the entire counter-press collapses in one touch and territory flips instantly.",
+                f"The moment {c_lbl} turns into that half-space, the vertical lane opens in one touch and {ct_name} progresses cleanly upfield.",
             )
         else:
+            n_1a = _narr(
+                "lc_ch1_a_board",
+                f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
+            )
+            n_1b = _narr(
+                "lc_ch1_b_loupe",
+                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc}.",
+            )
             n_1c = _narr(
                 "lc_ch1_c_causal",
                 f"Why has {c_lbl} suddenly run out of safe angles? "
-                f"With {closers} {pt_name} defenders locking the trap, their cover shadow shuts off the vertical lane and forces a hurried exit.",
+                f"Because {p1_desc}, closing the cover shadow on the vertical lane and forcing a hurried exit.",
             )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
@@ -1667,7 +1988,7 @@ def generate_le_coach_documentary(
                 "beat_id": "lc_ch1_a_board",
                 "beat_role": "board_state_freeze",
                 "phase": "board_state_freeze",
-                "title": "Board State: Pressing Shape",
+                "title": "Board State: Screening Shape" if ch1_verified_outcome == "TURNOVER_LOST" else "Board State: Pressing Shape",
                 "clock": pre_clk,
                 "t_sec": round(pre_t, 2),
                 "playback_mode": "freeze",
@@ -1675,8 +1996,16 @@ def generate_le_coach_documentary(
                 "estimated_duration_sec": min(7.0, max(4.5, _estimate_beat_duration_sec(n_1a, min_sec=5.0))),
                 "narration_text": n_1a,
                 "visual_layers": ["structure_geometry", "spotlight"],
-                "focus_entities": {"carrier_track_id": c_tid, "carrier_label": c_lbl, "carrier_team": ct_short, "pressing_team": pt_short},
-                "stat_backing": f"Static structure before {best_press['press_class']}",
+                "focus_entities": {
+                    "carrier_track_id": c_tid,
+                    "carrier_label": c_lbl,
+                    "carrier_team": ct_short,
+                    "pressing_team": pt_short,
+                    "verified_outcome": ch1_verified_outcome,
+                    "active_presser_count": ap_cnt_1,
+                    "retreating_screener_count": rs_cnt_1,
+                },
+                "stat_backing": f"AP={ap_cnt_1}, RS={rs_cnt_1} | outcome={ch1_verified_outcome}",
             },
             {
                 "beat_id": "lc_ch1_b_loupe",
@@ -1694,14 +2023,17 @@ def generate_le_coach_documentary(
                 "focus_entities": {
                     "loupe_track_ids": ch1_loupe_ids,
                     "loupe_labels": ch1_loupe_lbls,
+                    "verified_outcome": ch1_verified_outcome,
+                    "active_presser_count": ap_cnt_1,
+                    "retreating_screener_count": rs_cnt_1,
                 },
-                "stat_backing": f"Tracked loupe on {' & '.join(ch1_loupe_lbls)}",
+                "stat_backing": f"Tracked loupe on {' & '.join(ch1_loupe_lbls)} (AP={ap_cnt_1}, RS={rs_cnt_1})",
             },
             {
                 "beat_id": "lc_ch1_c_causal",
                 "beat_role": "causal_freeze",
                 "phase": "causal_freeze",
-                "title": "Causal Breakdown: Broken Press" if outcome == "BROKEN" else "Causal Breakdown: Pressing Trap",
+                "title": "Causal Breakdown: Touchline Trap" if ch1_verified_outcome == "TURNOVER_LOST" else ("Causal Breakdown: Open Pocket" if outcome == "BROKEN" else "Causal Breakdown: Pressing Trap"),
                 "clock": p_clk,
                 "t_sec": round(p_t, 2),
                 "playback_mode": "freeze",
@@ -1723,12 +2055,11 @@ def generate_le_coach_documentary(
                     "structural_gap_fallback": not has_verified_passive,
                     "pressing_team": pt_short,
                     "press_outcome": outcome,
+                    "verified_outcome": ch1_verified_outcome,
+                    "active_presser_count": ap_cnt_1,
+                    "retreating_screener_count": rs_cnt_1,
                 },
-                "stat_backing": (
-                    f"Press verdict: {outcome} (escort gap {passive_gap:.1f}m)"
-                    if has_verified_passive
-                    else f"Press verdict: {outcome} (team structural gap behind press)"
-                ),
+                "stat_backing": f"Verified outcome: {ch1_verified_outcome} (AP={ap_cnt_1}, RS={rs_cnt_1})",
             },
             {
                 "beat_id": "lc_ch1_d_payoff",
@@ -1742,22 +2073,31 @@ def generate_le_coach_documentary(
                 "estimated_duration_sec": min(7.0, max(4.2, _estimate_beat_duration_sec(n_1d, min_sec=4.5))),
                 "narration_text": n_1d,
                 "visual_layers": ["spotlight"],
-                "focus_entities": {"carrier_track_id": c_tid, "carrier_label": c_lbl},
-                "stat_backing": "Strict F+1 consequence payoff",
+                "focus_entities": {
+                    "carrier_track_id": c_tid,
+                    "carrier_label": c_lbl,
+                    "verified_outcome": ch1_verified_outcome,
+                },
+                "stat_backing": f"Strict F+1 consequence payoff ({ch1_verified_outcome})",
             },
         ]
         chapters.append({
             "chapter_id": "chapter_01_press_4beat",
             "chapter_type": "tactical_4beat",
-            "title": f"Chapter 1: {pt_name}'s {outcome.title()} Counter-Press",
+            "title": f"Chapter 1: {pt_name}'s Screening Trap & Touchline Turnover" if ch1_verified_outcome == "TURNOVER_LOST" else f"Chapter 1: {pt_name}'s {outcome.title()} Counter-Press",
             "start_clock": pre_clk,
             "end_clock": p_clk,
+            "verified_outcome": ch1_verified_outcome,
+            "active_presser_count": ap_cnt_1,
+            "retreating_screener_count": rs_cnt_1,
+            "contact_sheet_path": chapter_contact_sheets.get("chapter_1"),
             "featured_players": [],
             "beats": ch1_beats,
         })
         flat_beats.extend(ch1_beats)
 
-    # --- 3) CHAPTER 2: PATTERN CALLBACK + WEAK-SIDE SWITCH + WHAT-IF FIX (4-BEAT LOOP) ---
+    # --- 3) CHAPTER 2: CONNECTED CONTRAST BRIDGE + WEAK-SIDE SWITCH + WHAT-IF FIX (4-BEAT LOOP) ---
+    ch2_verified_outcome = str((ch2_ctx or {}).get("verified_outcome") or "PROGRESSION_SUCCESS")
     if best_net is not None and best_net.get("top_options"):
         opt0 = best_net["top_options"][0]
         c_lbl = best_net.get("carrier_label") or "the ball carrier"
@@ -1776,12 +2116,20 @@ def generate_le_coach_documentary(
         sh_m = float(gh.get("shift_distance_m", 3.7))
         p_bef = int(gh.get("lane_prob_before", o_pct))
         p_aft = int(gh.get("lane_prob_after", 0))
+        ap_cnt_2 = int((ch2_ctx or {}).get("active_presser_count", 3))
+        rs_cnt_2 = int((ch2_ctx or {}).get("retreating_screener_count", 2))
 
-        # Beat A: Board-State Freeze with Explicit Pattern Callback (4-7s)
-        n_2a = _narr(
-            "lc_ch2_a_board",
-            f"Remember how that broken counter-press pulled the midfield out of shape earlier? Watch the exact same pattern repeat: the ball-side overload squeezes centrally while the far flank opens into an island.",
-        )
+        # Beat A: Explicit Connected Bridge contrasting Chapter 1's verified outcome!
+        if ch1_verified_outcome == "TURNOVER_LOST":
+            n_2a = _narr(
+                "lc_ch2_a_board",
+                f"Now compare that earlier touchline turnover to what happens moments later. When {ap_cnt_2} active pressers jump onto the ball side, {away_name} refuses to play into the trap and unlocks the far flank instead.",
+            )
+        else:
+            n_2a = _narr(
+                "lc_ch2_a_board",
+                f"Remember how that earlier pressure pulled the midfield out of shape? Watch the exact same thread repeat: {ap_cnt_2} active pressers squeeze centrally while the far flank opens into an island.",
+            )
         # Beat B: Live Motion Build-Up (3-6s)
         n_2b = _narr(
             "lc_ch2_b_loupe",
@@ -1790,7 +2138,7 @@ def generate_le_coach_documentary(
         # Beat C: Causal Breakdown (Curved Switch -> What-If Ghost Fix, 5-9s, 1.38x zoom)
         n_2c = _narr(
             "lc_ch2_c_causal",
-            f"When defenders collapse onto the ball side, it opens a {p_bef} percent weak-side switch straight to {r_lbl}. "
+            f"When {ap_cnt_2} active defenders collapse onto the ball side, it opens a {p_bef} percent weak-side switch straight to {r_lbl}. "
             f"If {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
         )
         # Beat D: Ultra-crisp Unfrozen Payoff (4 words -> ~1.7s WAV -> ~2.2s beat, strictly <= 3.0s post-What-If!)
@@ -1804,7 +2152,7 @@ def generate_le_coach_documentary(
                 "beat_id": "lc_ch2_a_board",
                 "beat_role": "board_state_freeze",
                 "phase": "board_state_freeze",
-                "title": "Pattern Callback: Weak-Side Overload",
+                "title": "Pattern Contrast: Weak-Side Overload" if ch1_verified_outcome == "TURNOVER_LOST" else "Pattern Callback: Weak-Side Overload",
                 "clock": pre2_clk,
                 "t_sec": round(pre2_t, 2),
                 "playback_mode": "freeze",
@@ -1812,8 +2160,15 @@ def generate_le_coach_documentary(
                 "estimated_duration_sec": min(7.0, max(4.5, _estimate_beat_duration_sec(n_2a, min_sec=5.0))),
                 "narration_text": n_2a,
                 "visual_layers": ["structure_geometry", "spotlight"],
-                "focus_entities": {"carrier_track_id": c_tid, "carrier_label": c_lbl, "receiver_track_id": r_tid},
-                "stat_backing": "Pattern callback: ball-side compression -> weak-side isolation",
+                "focus_entities": {
+                    "carrier_track_id": c_tid,
+                    "carrier_label": c_lbl,
+                    "receiver_track_id": r_tid,
+                    "verified_outcome": ch2_verified_outcome,
+                    "active_presser_count": ap_cnt_2,
+                    "retreating_screener_count": rs_cnt_2,
+                },
+                "stat_backing": f"Connected bridge from CH1 ({ch1_verified_outcome}) -> CH2 ({ch2_verified_outcome})",
             },
             {
                 "beat_id": "lc_ch2_b_loupe",
@@ -1831,8 +2186,10 @@ def generate_le_coach_documentary(
                 "focus_entities": {
                     "loupe_track_ids": [t for t in (c_tid, r_tid) if t is not None],
                     "loupe_labels": [c_lbl, r_lbl],
+                    "verified_outcome": ch2_verified_outcome,
+                    "active_presser_count": ap_cnt_2,
                 },
-                "stat_backing": f"Color lenses on {c_lbl} & {r_lbl}",
+                "stat_backing": f"Tracked spotlight on {c_lbl} & {r_lbl}",
             },
             {
                 "beat_id": "lc_ch2_c_causal",
@@ -1862,8 +2219,11 @@ def generate_le_coach_documentary(
                     "pass_trajectory_style": str(opt0.get("pass_trajectory_style", "curved")),
                     "lane_prob_before": p_bef,
                     "lane_prob_after": p_aft,
+                    "verified_outcome": ch2_verified_outcome,
+                    "active_presser_count": ap_cnt_2,
+                    "retreating_screener_count": rs_cnt_2,
                 },
-                "stat_backing": f"Curved switch {p_bef}% -> Ghost shift {sh_m:.1f}m drops lane to {p_aft}%",
+                "stat_backing": f"Curved switch {p_bef}% -> Ghost shift {sh_m:.1f}m drops lane to {p_aft}% ({ch2_verified_outcome})",
             },
             {
                 "beat_id": "lc_ch2_d_payoff",
@@ -1878,7 +2238,12 @@ def generate_le_coach_documentary(
                 "estimated_duration_sec": 3.0,
                 "narration_text": n_2d,
                 "visual_layers": ["spotlight"],
-                "focus_entities": {"carrier_track_id": c_tid, "receiver_track_id": r_tid, "receiver_label": r_lbl},
+                "focus_entities": {
+                    "carrier_track_id": c_tid,
+                    "receiver_track_id": r_tid,
+                    "receiver_label": r_lbl,
+                    "verified_outcome": ch2_verified_outcome,
+                },
                 "stat_backing": "Crisp <=3s post-What-If payoff",
             },
         ]
@@ -1888,6 +2253,10 @@ def generate_le_coach_documentary(
             "title": "Chapter 2: Weak-Side Switch & What-If Fix",
             "start_clock": pre2_clk,
             "end_clock": n_clk,
+            "verified_outcome": ch2_verified_outcome,
+            "active_presser_count": ap_cnt_2,
+            "retreating_screener_count": rs_cnt_2,
+            "contact_sheet_path": chapter_contact_sheets.get("chapter_2"),
             "featured_players": [],
             "beats": ch2_beats,
         })
@@ -1950,11 +2319,17 @@ def generate_le_coach_documentary(
     # --- 5) BINARY DEBATE CTA OUTRO ---
     cta_t = min(clip_e - 2.0, proof_t + 3.0)
     cta_clk = f"{int(cta_t)//60:02d}:{int(cta_t)%60:02d}"
-    cta_narr = _narr(
-        "lc_99_debate_cta",
-        f"So here is the real debate: was this clash decided by {home_name}'s broken counter-press leaving pockets between the lines, "
-        f"or by {away_name}'s ruthless weak-side switches and goalkeeping? Drop your verdict below.",
-    )
+    if ch1_verified_outcome == "TURNOVER_LOST":
+        cta_default = (
+            f"So here is the real debate: should {home_name} have trusted that patient screening shape all night instead of jumping in with three pressers, "
+            f"or were {away_name}'s weak-side switches and goalkeeping simply unstoppable? Drop your verdict below."
+        )
+    else:
+        cta_default = (
+            f"So here is the real debate: was this clash decided by {home_name}'s midfield gaps between the lines, "
+            f"or by {away_name}'s ruthless weak-side switches and goalkeeping? Drop your verdict below."
+        )
+    cta_narr = _narr("lc_99_debate_cta", cta_default)
     cta_beat = {
         "beat_id": "lc_99_debate_cta",
         "beat_role": "debate_cta",
@@ -1996,6 +2371,8 @@ def generate_le_coach_documentary(
         "scoreline": score_str,
         "team_summary": team_summary,
         "paradox_hooks": paradox_hooks[:4],
+        "contact_sheets": chapter_contact_sheets,
+        "event_timeline_grounded": bool(event_timeline is not None),
         "chapters": chapters,
         "beats": flat_beats,
         "total_estimated_duration_sec": round(sum(b["estimated_duration_sec"] for b in flat_beats), 2),

@@ -41,11 +41,13 @@ from vision_pipeline.director_remotion_builder import (
 )
 from vision_pipeline.tactical_director import (
     find_meta_narration_violations,
+    find_outcome_contradictions,
     generate_chronological_clip_documentary,
     generate_le_coach_documentary,
     is_player_mentioned_in_narration,
     synthesize_storyboard_audio,
 )
+from vision_pipeline.tactical_event_timeline import export_tactical_event_timeline
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -137,6 +139,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     complexity_budget_violations = int(meta_info.get("complexity_budget_violations", 0))
     outro_flash_violations = int(meta_info.get("outro_flash_violations", 0))
     meta_narration_violations = 0
+    outcome_contradiction_violations = 0
 
     # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, seamless outro, and zero robotic meta-narration
     segs = payload.get("segments", [])
@@ -144,6 +147,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         d_cur = segs[si].get("director_data") or {}
         if find_meta_narration_violations(str(d_cur.get("narrationText") or "")):
             meta_narration_violations += 1
+        if find_outcome_contradictions(str(d_cur.get("narrationText") or ""), d_cur.get("verifiedOutcome")):
+            outcome_contradiction_violations += 1
         r_cur = str(d_cur.get("beatRole") or "")
         if r_cur in ("board_state_freeze", "loupe_motion", "causal_freeze"):
             if len(active_overlay_layer_keys(d_cur)) > 2:
@@ -197,6 +202,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {outro_flash_violations} unmerged Proof->Debate outro transitions risking raw flash")
     if meta_narration_violations > 0:
         issues.append(f"Found {meta_narration_violations} robotic meta-narration stage directions")
+    if outcome_contradiction_violations > 0:
+        issues.append(f"Found {outcome_contradiction_violations} outcome-contradiction narrations (TURNOVER_LOST praised as press-break)")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -228,6 +235,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "complexity_budget_violations": complexity_budget_violations,
         "outro_flash_violations": outro_flash_violations,
         "meta_narration_violations": meta_narration_violations,
+        "outcome_contradiction_violations": outcome_contradiction_violations,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
@@ -292,11 +300,16 @@ def main() -> int:
         audio_dir = run_dir / "director_audio_le_coach"
         rich_p = run_dir / "rich_match_dossier.json"
         dos_p = rich_p if rich_p.is_file() else (run_dir / "match_dossier.json")
+        et_p = run_dir / "tactical_event_timeline.json"
+        if not et_p.is_file() and (run_dir / "tactical_timeline.json").is_file():
+            export_tactical_event_timeline(run_dir / "tactical_timeline.json", out_path=et_p)
         sb_data = generate_le_coach_documentary(
             rich_dossier_path=dos_p,
             enriched_path=run_dir / "tactical_analysis_enriched.json",
             out_path=sb_path,
             force_regenerate=args.regen_director,
+            event_timeline_path=et_p if et_p.is_file() else None,
+            raw_video_path=raw_video if raw_video.is_file() else None,
         )
         director_src = str(sb_data.get("source", "offline_le_coach_director"))
         mode_tag = "gemini_2.5_flash" if "gemini" in director_src else "offline_le_coach_director"

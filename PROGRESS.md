@@ -507,3 +507,13 @@
 - **Verification (`tests/test_tactical_event_timeline.py`)**:
   - Generated `output/screen_rec_171709_v13_prod/tactical_event_timeline.json` in **`78.2 ms` (`0` tokens)**: `6` sequences, `36` events, `11` true `ACTIVE_PRESSER` vs `103` `RETREATING_SCREENING` observations (`11:39` Valverde sequence accurately tagged `TURNOVER_LOST` with `0` active pressers; `12:02->12:22` Tchouaméni->Cucurella->Diomande accurately tagged `PROGRESSION_SUCCESS`).
   - **`81/81` active unit & integration tests passing** across all 11 active suites (`tests/test_tactical_event_timeline.py` `4/4` in `0.095s`).
+
+## Milestone A2: Multimodal Tactical Investigator Director
+- **Low-Token 3-Frame Chapter Contact Sheets (`vision_pipeline/tactical_director.py` -> `build_chapter_contact_sheet()`)**:
+  - Extracts 3 clean 640px raw broadcast panels (`t_setup`, `t_decision`, `t_outcome`) stamped with dark non-occluding header ribbons (`SETUP`, `DECISION | AP=N RS=M`, `OUTCOME | verified_outcome`) and stitches them horizontally into compact JPEGs (`output/.../director_strips/chapter_1.jpg` `1924x381`, `110.1 KB`; `chapter_2.jpg` `118.7 KB`).
+- **Outcome-Honest, Contradiction-Free Multimodal Director (`tactical_director.py`, `director_remotion_builder.py`, `run_director_v2_breakdown.py`)**:
+  - Feeds `tactical_event_timeline.json` + `rich_match_dossier.json` + inline base64 JPEG chapter contact sheets into live `gemini-2.5-flash` (`PASS3_GEMINI_API_KEY`), with automatic per-beat validation that rejects any LLM beat contradicting `verified_outcome` or violating jargon/meta-narration rules cleanly back to the verified offline fallback.
+  - Added `find_outcome_contradictions()` and `_lookup_event_timeline_context()`: enforces hard Outcome Honesty (`TURNOVER_LOST` sequences NEVER praise press-breaks or territory flips; `active_presser_count` vs `retreating_screener_count` matches `tactical_event_timeline.json` verbatim — `0 active pressers` in Chapter 1, `3 active pressers` in Chapter 2).
+  - Enforces **Connected Match Architecture**: Chapter 2 (`lc_ch2_a_board`) explicitly contrasts Chapter 1's touchline turnover against Chapter 2's weak-side switch progression (`PROGRESSION_SUCCESS`).
+  - Wired `outcome_contradiction_violations == 0` into `validate_le_coach_documentary()` and `run_preflight_audit()`, and auto-wired `tactical_event_timeline.json` + `raw_video_path` inside `scripts/run_director_v2_breakdown.py`.
+- **Verification**: Added `test_a2_multimodal_contact_sheets_outcome_honesty_and_connected_narrative` in `tests/test_tactical_event_timeline.py` -> **`82/82` active unit & integration tests passing** across all 11 suites.
