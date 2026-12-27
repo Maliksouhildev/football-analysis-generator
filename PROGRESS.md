@@ -393,3 +393,18 @@
 - **Verification**:
   - **`67/67` unit tests passing** (`test_l2_livetag_pro_schemas_reveal_bounds_and_subtitle_pill_clamp` added).
   - **`0` `tsc --noEmit` errors** across all 11 active TSX components; `/app/build` rebuilt (`exit 0`) with all 5 LiveTag Pro components verified in `/app/build/bundle.js`.
+
+## Milestone L3: The 4-Beat Tactical Loop & Pedagogical Storytelling Engine
+- **LE COACH Pedagogical Director (`vision_pipeline/tactical_director.py` -> `le_coach_documentary.json`)**:
+  - Added `generate_le_coach_documentary()` and `validate_le_coach_documentary()` consuming `rich_match_dossier.json` + 8-lens `tactical_analysis_enriched.json` (live `gemini-2.5-flash` via `.env` `PASS3_GEMINI_API_KEY` + upgraded offline pedagogical director).
+  - Enforces full Macro Arc: `Paradox Hook Intro (10–14s)` -> `Chronological Tactical Chapters 1..N` (strict 4-beat loop: `board_state_freeze -> loupe_motion -> causal_freeze -> unfrozen_payoff`) -> `Full-Screen Stats Proof Card` (100% entity-aligned `player_id in featured_players`) -> `Binary Debate CTA Outro`.
+  - Enforces deterministic causal chaining (*When X -> forces Y -> opens Z*), Socratic questions (`?`), cross-chapter pattern callbacks, controlled accessible coaching lexicon (`CONTROLLED_COACHING_LEXICON`), zero raw clock timestamps (`strip_raw_clock_stamps`), and zero jargon violations.
+- **4-Beat Builder & Progressive Reveal Engine (`vision_pipeline/director_remotion_builder.py`, `DirectorBeatView.tsx`, `scripts/run_director_v2_breakdown.py`)**:
+  - Wired all 7 L3 beat roles (`paradox_hook`, `board_state_freeze`, `loupe_motion`, `causal_freeze`, `unfrozen_payoff`, `stats_proof`, `debate_cta`) into `build_director_v2_remotion_payload()`:
+    - Beat A (`board_state_freeze`, `4–7s`): static `StructureGeometryOverlay` (formation lines, amber sub-unit, pressing cage).
+    - Beat B (`loupe_motion`, `3–6s`): grayscale pitch + 1–2 per-frame tracked color lenses (`SpotlightLoupeOverlay`).
+    - Beat C (`causal_freeze`, `5–9s`, `1.38x` zoom): staggered progressive reveals (`LightBeamOverlay` at `9f` -> hatched pocket / curved Bezier switch / ghost fix at `72–78f`).
+    - Beat D (`unfrozen_payoff`, strict `F+1` resume): live payoff with hard `<= 3.0s` cap after What-If simulations (`max_post_whatif_sec = 3.0s`, zero 15s corner-flag drag).
+    - Full-screen frosted `StatsProofCard` (`backdropDimOpacity = 0.86`) over 7 team comparison rows + featured player heatmap/pass map.
+  - Updated `DirectorBeatView.tsx` (`beatRole` freeze caps, synced & bundled into `/app/build`, `0` active `tsc` errors) and `run_preflight_audit()` (`validate_livetag_pro_props`, `max_post_whatif_sec <= 4.0s`).
+- **Verification**: Exported `output/screen_rec_171709_v13_prod/le_coach_documentary.json` (`5` chapters, `11` beats, `~93.0s`); **`68/68` unit tests passing (`25.24s`)** with `passed=true`, `chronological_violations=0`, `max_post_freeze_overlap_sec=0.0`, `max_post_whatif_sec=3.0`, `broken_f_plus_1=0`.

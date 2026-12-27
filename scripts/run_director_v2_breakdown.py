@@ -31,6 +31,7 @@ from vision_pipeline.director_remotion_builder import (
     build_director_v2_remotion_payload,
     compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
+    validate_livetag_pro_props,
 )
 from vision_pipeline.tactical_director import (
     generate_chronological_clip_documentary,
@@ -74,13 +75,18 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
             gd = (dd["ghostSimulation"].get("defender") or {}).get("label", "")
             if gd and is_generic_role_label(gd):
                 generic_pills += 1
-        if dd.get("statAndMapCard"):
+        if dd.get("statAndMapCard") or dd.get("statsProofCard"):
             overlays_seen["stat_and_map_card"] = True
         if dd.get("chapterBannerPosition") != "top-center":
             bad_banners += 1
+        beat_role = str(dd.get("beatRole") or "")
+        freeze_limit_f = 285 if beat_role == "causal_freeze" else (225 if beat_role == "board_state_freeze" else 135)
         if dd.get("playbackMode") == "freeze" or int(dd.get("freezeFrames", 0)) > 0:
-            if (int(dd.get("freezeFrames", 0)) > 135) or not dd.get("visualLayers"):
+            if (int(dd.get("freezeFrames", 0)) > freeze_limit_f) or not dd.get("visualLayers"):
                 dead_freezes += 1
+        lt_errs = validate_livetag_pro_props(dd)
+        if lt_errs:
+            issues.extend(f"{dd.get('beatId')}: {e}" for e in lt_errs)
         actors = dd.get("spotlightActors") or []
         layers_set = set(dd.get("visualLayers") or [])
         has_trigger = bool(layers_set & {"press_zone", "pass_network", "ghost_simulation", "stat_card", "heatmap_card"})
@@ -113,6 +119,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     max_overlap_sec = compute_max_post_freeze_overlap_sec(payload.get("segments", []), fps=30.0)
     chronological_violations = int(meta_info.get("chronological_violations", 0))
     backward_pass_lanes = int(meta_info.get("backward_pass_lanes", 0))
+    max_post_whatif_sec = float(meta_info.get("max_post_whatif_sec", 0.0))
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
@@ -134,6 +141,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {chronological_violations} chronological time-jump violations")
     if backward_pass_lanes > 0:
         issues.append(f"Found {backward_pass_lanes} backward primary pass/ghost lanes (forward_gain <= 0)")
+    if max_post_whatif_sec > 4.0:
+        issues.append(f"Post-What-If payoff exceeded 4.0s cap ({max_post_whatif_sec:.2f}s)")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -156,6 +165,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "unmentioned_decorative_pills": unmentioned_decorative_pills,
         "chronological_violations": chronological_violations,
         "backward_pass_lanes": backward_pass_lanes,
+        "max_post_whatif_sec": max_post_whatif_sec,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),

@@ -63,6 +63,7 @@ export interface ChapterTimelineSpec {
 
 export interface DirectorBeatSegmentData {
   beatId: string;
+  beatRole?: string | null;
   beatIndex: number;
   totalBeats: number;
   title: string;
@@ -205,7 +206,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
   const isWhatIf = Boolean(ct?.isWhatIfRewind);
   const preRollF = Math.max(0, data.preRollFrames ?? ct?.preRollFrames ?? 0);
   const rewindF = Math.max(0, data.rewindFlashFrames ?? ct?.rewindFlashFrames ?? 0);
-  const maxFreezeF = Math.min(Math.round(fps * 4.5), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
+  const freezeCapSec = data.beatRole === 'causal_freeze' ? 9.5 : data.beatRole === 'board_state_freeze' ? 7.5 : 4.5;
+  const maxFreezeF = Math.min(Math.round(fps * freezeCapSec), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
   const hasFreezePhase = maxFreezeF > 0 && Boolean(data.freezeFrameUrl);
   const freezeStartF = preRollF + rewindF;
   const freezeEndF = freezeStartF + (hasFreezePhase ? maxFreezeF : 0);

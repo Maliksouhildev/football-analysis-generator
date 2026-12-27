@@ -773,7 +773,8 @@ def build_director_v2_remotion_payload(
     sb_path = Path(storyboard_path) if storyboard_path is not None else (run_dir / "director_storyboard.json")
     storyboard = json.loads(sb_path.read_text(encoding="utf-8"))
     enriched = json.loads((run_dir / "tactical_analysis_enriched.json").read_text(encoding="utf-8"))
-    dossier = json.loads((run_dir / "match_dossier.json").read_text(encoding="utf-8"))
+    rich_dossier_p = run_dir / "rich_match_dossier.json"
+    dossier = json.loads((rich_dossier_p if rich_dossier_p.is_file() else (run_dir / "match_dossier.json")).read_text(encoding="utf-8"))
     timeline = json.loads((run_dir / "tactical_timeline.json").read_text(encoding="utf-8"))
 
     meta = timeline["metadata"]
@@ -788,7 +789,9 @@ def build_director_v2_remotion_payload(
     pressing_list = enriched.get("pressing_analysis", []) or []
     pass_nets = enriched.get("passing_networks", []) or []
     ghosts = enriched.get("counterfactual_ghosts", []) or []
+    spatial_snaps = enriched.get("spatial_geometry", []) or []
     profiles = dossier.get("player_profiles", {}) or {}
+    team_summary = dossier.get("team_summary") or storyboard.get("team_summary") or {}
 
     # Load dense per-frame player trajectories (pass12_cache.pkl -> fallback keyframes_1hz)
     dense_samples = _load_dense_track_samples(run_dir, keyframes, clip_start_abs_sec, float(fps), src_w, src_h)
@@ -829,12 +832,17 @@ def build_director_v2_remotion_payload(
     prev_chapter_end_frame: Optional[int] = None
     prev_chapter_freeze_url: Optional[str] = None
     prev_non_whatif_start_frame: int = -1
+    prev_board_freeze_frame: Optional[int] = None
+    prev_causal_freeze_frame: Optional[int] = None
+    prev_was_what_if: bool = False
+    max_post_whatif_sec: float = 0.0
     chronological_violations: int = 0
     backward_pass_lanes: int = 0
     has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
 
     for idx, beat in enumerate(beats, 1):
         bid = str(beat["beat_id"])
+        beat_role = str(beat.get("beat_role") or "")
         mode = str(beat.get("playback_mode", "normal_1.0x"))
         layers = list(beat.get("visual_layers", []) or [])
         narr = str(beat.get("narration_text", ""))
@@ -851,22 +859,36 @@ def build_director_v2_remotion_payload(
         # Strict audio-locked duration (never truncate Kokoro TTS!)
         wav_src = Path(str(beat.get("audio_wav_path", "")))
         aud_sec = float(beat.get("audio_duration_sec", 0.0))
-        min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(float(beat.get("segment_duration_sec", 5.0)) * fps))
+        est_sec = float(beat.get("estimated_duration_sec", 5.0))
+        default_sec = float(beat.get("segment_duration_sec", est_sec))
+        min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(default_sec * fps))
         seg_frames = max(min_locked_frames, int(math.ceil(float(beat.get("segment_duration_sec", 0.0)) * fps)))
+        # Enforce strict <= 3.0s post-What-If payoff cap when narration allows (never > 4.0s!)
+        if beat_role == "unfrozen_payoff" and (prev_was_what_if or beat.get("max_payoff_sec") is not None):
+            cap_s = min(3.0, float(beat.get("max_payoff_sec", 3.0)))
+            if aud_sec > 0:
+                cap_s = min(3.95, max(cap_s, aud_sec + 0.35))
+            seg_frames = min(seg_frames, int(round(cap_s * fps)))
         seg_sec_exact = seg_frames / float(fps)
 
-        if seg_sec_exact < aud_sec + 0.30:
+        if aud_sec > 0 and seg_sec_exact < aud_sec + 0.30:
             preflight_issues.append(f"{bid}: seg_dur {seg_sec_exact:.3f} < wav {aud_sec:.3f} + 0.30")
 
+        is_le_coach_role = beat_role in (
+            "paradox_hook", "board_state_freeze", "loupe_motion", "causal_freeze",
+            "unfrozen_payoff", "stats_proof", "debate_cta",
+        )
         # Detect if this beat is a WHAT-IF SIMULATION following the previous chapter's freeze frame
         is_what_if_rewind = (
-            "ghost_simulation" in layers
+            not is_le_coach_role
+            and "ghost_simulation" in layers
             and prev_chapter_freeze_frame is not None
             and prev_chapter_freeze_abs_sec is not None
             and abs(t_abs_sec - prev_chapter_freeze_abs_sec) <= 2.5
         )
         is_continuous_chapter = (
-            not is_what_if_rewind
+            not is_le_coach_role
+            and not is_what_if_rewind
             and (mode == "freeze" or "pass_network" in layers or "press_zone" in layers)
         )
 
@@ -909,8 +931,118 @@ def build_director_v2_remotion_payload(
         source_end_frame = min(max_src_frame, target_frame + seg_frames)
         freeze_url: Optional[str] = None
         pre_roll_url: Optional[str] = None
+        post_whatif_sec_this_beat: Optional[float] = None
+        last_used_end = max([min_clean_frame - 1] + [u1 for (_u0, u1) in used_source_intervals])
 
-        if is_continuous_chapter:
+        if beat_role == "paradox_hook":
+            rs_f = max(min_clean_frame, last_used_end + 1)
+            if extract_media:
+                best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, rs_f + 12, assets_frames / freeze_name, window=4)
+                freeze_frame_idx = int(best_f)
+            else:
+                freeze_frame_idx = int(rs_f + 12)
+            freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = min(max_src_frame, rs_f + 45)
+            freeze_frames = 0
+            resume_frames = seg_frames
+            local_target_sec = freeze_frame_idx / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
+        elif beat_role == "board_state_freeze":
+            # Beat A: Board-State Freeze (4-7s) strictly chronological after prior beat
+            cand_f = max(min_clean_frame, last_used_end + 1, target_frame)
+            cand_f = min(max_src_frame - 90, cand_f)
+            if extract_media:
+                best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
+                freeze_frame_idx = int(best_f)
+            else:
+                freeze_frame_idx = int(cand_f)
+            freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+            freeze_frames = seg_frames
+            resume_frames = 0
+            source_start_frame = freeze_frame_idx
+            resume_start_frame = freeze_frame_idx
+            source_end_frame = freeze_frame_idx
+            local_target_sec = freeze_frame_idx / float(fps)
+            prev_board_freeze_frame = freeze_frame_idx
+            prev_was_what_if = False
+
+        elif beat_role == "loupe_motion":
+            # Beat B: Grayscale Color-Loupe Motion [F_board + 1 -> F_decision]
+            rs_f = max(min_clean_frame, last_used_end + 1, (prev_board_freeze_frame + 1) if prev_board_freeze_frame is not None else target_frame)
+            end_abs = float(beat.get("end_t_sec", t_abs_sec + 3.2))
+            desired_end = int(round((end_abs - clip_start_abs_sec) * fps))
+            re_f = max(rs_f + 30, min(max_src_frame - 30, desired_end))
+            video_speed = _clamp(((re_f - rs_f) / float(fps)) / max(1.0, seg_sec_exact), 0.45, 1.15)
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            freeze_frames = 0
+            resume_frames = seg_frames
+            local_target_sec = (0.5 * (rs_f + re_f)) / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
+        elif beat_role == "causal_freeze":
+            # Beat C: Causal Freeze + Progressive Reveal (5-9s) at decision frame F_dec with 1.38x zoom
+            cand_f = max(min_clean_frame, last_used_end + 1, target_frame)
+            cand_f = min(max_src_frame - 45, cand_f)
+            if extract_media:
+                best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, cand_f, assets_frames / freeze_name, window=4)
+                freeze_frame_idx = int(best_f)
+            else:
+                freeze_frame_idx = int(cand_f)
+            freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+            freeze_frames = seg_frames
+            resume_frames = 0
+            source_start_frame = freeze_frame_idx
+            resume_start_frame = freeze_frame_idx
+            source_end_frame = freeze_frame_idx
+            local_target_sec = freeze_frame_idx / float(fps)
+            prev_causal_freeze_frame = freeze_frame_idx
+            prev_was_what_if = bool(beat.get("is_what_if") or "ghost_simulation" in layers)
+
+        elif beat_role == "unfrozen_payoff":
+            # Beat D: Unfrozen Payoff — strict F+1 resume from causal_freeze; capped <= 3.0s post-What-If!
+            f_anchor = prev_causal_freeze_frame if prev_causal_freeze_frame is not None else max(min_clean_frame, last_used_end)
+            freeze_frame_idx = int(f_anchor)
+            rs_f = int(f_anchor) + 1
+            if prev_was_what_if:
+                post_whatif_sec_this_beat = round(seg_sec_exact, 3)
+                max_post_whatif_sec = max(max_post_whatif_sec, post_whatif_sec_this_beat)
+                video_speed = 1.0
+                span_f = max(30, min(max_src_frame - rs_f, int(round(seg_sec_exact * fps))))
+            else:
+                resume_slowmo_sec = min(2.0, seg_sec_exact)
+                slow_src_f = int(round(resume_slowmo_sec * resume_slowmo_speed * fps))
+                norm_src_f = int(round(max(0.0, seg_sec_exact - resume_slowmo_sec) * resume_normal_speed * fps))
+                span_f = max(30, min(max_src_frame - rs_f, slow_src_f + norm_src_f))
+                video_speed = resume_normal_speed
+            re_f = min(max_src_frame, rs_f + span_f)
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            freeze_frames = 0
+            resume_frames = seg_frames
+            local_target_sec = rs_f / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+            prev_was_what_if = False
+
+        elif beat_role in ("stats_proof", "debate_cta"):
+            # Full-screen frosted Stats Proof / Binary Debate Outro (strictly chronological, zero overlap)
+            rs_f = max(min_clean_frame, min(max_src_frame - 20, last_used_end + 1))
+            re_f = min(max_src_frame, rs_f + 30)
+            video_speed = _clamp(((re_f - rs_f) / float(fps)) / max(1.0, seg_sec_exact), 0.35, 1.0)
+            source_start_frame = rs_f
+            resume_start_frame = rs_f
+            source_end_frame = re_f
+            freeze_frames = 0
+            resume_frames = seg_frames
+            local_target_sec = rs_f / float(fps)
+            used_source_intervals.append((source_start_frame, source_end_frame))
+
+        elif is_continuous_chapter:
             # Phase B: Sharpest Laplacian freeze within +-4 frames of decision point (<= 4.5s ONLY with graphic)
             if extract_media:
                 best_f, lap_v = _extract_sharp_freeze_jpg(raw_video_path, target_frame, assets_frames / freeze_name, window=4)
@@ -1088,6 +1220,12 @@ def build_director_v2_remotion_payload(
         ghost_sim: Optional[Dict[str, Any]] = None
         stat_card: Optional[Dict[str, Any]] = None
         zoom_target: Optional[Dict[str, Any]] = None
+        spotlight_loupe: Optional[Dict[str, Any]] = None
+        structure_geometry: Optional[Dict[str, Any]] = None
+        light_beams: Optional[Dict[str, Any]] = None
+        paradox_hook_intro: Optional[Dict[str, Any]] = None
+        stats_proof_card: Optional[Dict[str, Any]] = None
+        zoom_max_scale = float(beat.get("zoom_scale", 1.38 if beat_role == "causal_freeze" else 1.40))
 
         if "spotlight" in layers and "pass_network" not in layers and "ghost_simulation" not in layers:
             # Beat 1 (setup) or Beat 2 (press)
@@ -1274,7 +1412,210 @@ def build_director_v2_remotion_payload(
                     },
                 }
                 zx, zy = clamp_zoom_centroid((l1xp + l2xp) * 0.5, (l1yp + l2yp) * 0.5)
-                zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.40}
+                zoom_target = {"xPct": zx, "yPct": zy, "maxScale": zoom_max_scale}
+
+        # --- MILESTONE L2/L3 LIVETAG PRO OVERLAYS ---
+        if "paradox_hook" in layers or beat_role == "paradox_hook":
+            paradox_hook_intro = {
+                "homeTeam": str(focus.get("home_team") or meta["home_team"]["name"]),
+                "awayTeam": str(focus.get("away_team") or meta["away_team"]["name"]),
+                "scoreline": str(focus.get("scoreline") or storyboard.get("scoreline") or ""),
+                "paradoxHeadline": str(focus.get("paradox_headline") or storyboard.get("headline") or ""),
+                "subtitle": "LE COACH · TACTICAL BREAKDOWN",
+                "statChips": list(focus.get("stat_chips") or []),
+                "backgroundFrameUrl": freeze_url,
+            }
+
+        if "spotlight_loupe" in layers or beat_role == "loupe_motion":
+            loupe_tids = [int(t) for t in (focus.get("loupe_track_ids") or []) if t is not None]
+            loupe_lbls = list(focus.get("loupe_labels") or [])
+            loupe_targets: List[Dict[str, Any]] = []
+            for li, ltid in enumerate(loupe_tids[:2]):
+                lp = p_by_tid.get(ltid)
+                if lp:
+                    lx, ly = _foot_xy_from_player(lp, src_w, src_h)
+                    lxp, lyp = _cover_pct(lx, ly, src_w, src_h)
+                    raw_l = lp.get("name") or (loupe_lbls[li] if li < len(loupe_lbls) else "")
+                else:
+                    lxp, lyp = (46.0 + li * 12.0, 50.0)
+                    raw_l = loupe_lbls[li] if li < len(loupe_lbls) else ""
+                traj = _build_per_frame_trajectory(
+                    track_rows=dense_samples.get(ltid),
+                    fallback_xy=(lxp, lyp),
+                    clip_start_abs_sec=res_abs_start,
+                    seg_frames=seg_frames,
+                    fps=float(fps),
+                    playback_speed=video_speed,
+                    freeze_frames=0,
+                    freeze_abs_sec=anchor_abs_sec,
+                    resume_start_abs_sec=res_abs_start,
+                )
+                loupe_targets.append({
+                    "trackId": ltid,
+                    "xPct": lxp,
+                    "yPct": lyp,
+                    "label": _compact_last_name_str(raw_l),
+                    "radiusPx": 96,
+                    "appearAtFrame": min(max(0, seg_frames - 15), li * 12),
+                    "borderColor": "#FFFFFF" if li == 0 else "#FACC15",
+                    "trajectory": traj,
+                })
+            if not loupe_targets:
+                # Fallback to nearest visible named player
+                vis_named = [p for p in kf.get("players", []) if not is_generic_role_label(p.get("name"))]
+                if vis_named:
+                    p0 = vis_named[0]
+                    lx, ly = _foot_xy_from_player(p0, src_w, src_h)
+                    lxp, lyp = _cover_pct(lx, ly, src_w, src_h)
+                    loupe_targets.append({"trackId": int(p0["track_id"]), "xPct": lxp, "yPct": lyp, "label": _compact_last_name_str(p0.get("name")), "radiusPx": 96, "appearAtFrame": 0})
+            if loupe_targets:
+                spotlight_loupe = {"targets": loupe_targets, "dimBrightness": 0.68}
+
+        if "structure_geometry" in layers or beat_role in ("board_state_freeze", "causal_freeze"):
+            snap = (
+                min(spatial_snaps, key=lambda s: abs(float(s.get("abs_sec", 0.0)) - anchor_abs_sec))
+                if spatial_snaps else None
+            )
+            connectors_out: List[Dict[str, Any]] = []
+            cages_out: List[Dict[str, Any]] = []
+            pockets_out: List[Dict[str, Any]] = []
+            isos_out: List[Dict[str, Any]] = []
+            arrows_out: List[Dict[str, Any]] = []
+            reveal_sched = list(beat.get("reveal_schedule") or [])
+            late_appear = min(max(12, seg_frames - 30), int(reveal_sched[1]["appear_at_frame"]) if len(reveal_sched) >= 2 else 72)
+
+            if snap is not None:
+                team_palette = {str(meta["home_team"]["short"]): "#A855F7", str(meta["away_team"]["short"]): "#F8FAFC"}
+                for tm_k, tlines in (snap.get("team_lines") or {}).items():
+                    col = team_palette.get(tm_k, "#38BDF8")
+                    for lkey in ("back_line", "midfield_line"):
+                        pts_s = (tlines.get(lkey) or {}).get("screen_points") or []
+                        if len(pts_s) >= 2:
+                            pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
+                            connectors_out.append({"pointsPct": pts_pct, "color": col, "isSecondarySubUnit": False, "appearAtFrame": 4})
+                for tm_k, sunits in (snap.get("sub_units") or {}).items():
+                    for su in sunits[:1]:
+                        pts_s = su.get("screen_points") or []
+                        if len(pts_s) >= 2:
+                            pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
+                            connectors_out.append({"pointsPct": pts_pct, "color": "#F59E0B", "isSecondarySubUnit": True, "appearAtFrame": 10})
+                cage = snap.get("pressing_cage_polygon")
+                if cage and len(cage.get("screen_points") or []) >= 3:
+                    c_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in cage["screen_points"]]
+                    cages_out.append({"polygonPct": c_pct, "color": "#EF4444", "appearAtFrame": 6})
+                if beat_role == "causal_freeze":
+                    for pk in (snap.get("hatched_pockets") or [])[:1]:
+                        pk_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in (pk.get("polygon_screen_xy") or [])]
+                        if len(pk_pct) >= 3:
+                            pockets_out.append({"polygonPct": pk_pct, "label": "OPEN POCKET", "appearAtFrame": late_appear})
+                    for iso in (snap.get("weak_side_isolations") or [])[:1]:
+                        ic = iso.get("zone_center_screen_xy")
+                        if ic:
+                            ixp, iyp = _cover_pct(ic[0], ic[1], src_w, src_h)
+                            isos_out.append({"centerXPct": ixp, "centerYPct": iyp, "label": "WEAK-SIDE 1V1", "appearAtFrame": late_appear})
+                if pass_network and pass_network.get("options"):
+                    op0 = pass_network["options"][0]
+                    c_nd = pass_network["carrier"]
+                    style_kind = "ball_curved" if str(focus.get("pass_trajectory_style", "curved")) == "curved" else "ball_straight"
+                    arrows_out.append({
+                        "fromXPct": c_nd["xPct"],
+                        "fromYPct": c_nd["yPct"],
+                        "toXPct": op0["xPct"],
+                        "toYPct": op0["yPct"],
+                        "kind": style_kind,
+                        "color": "#10B981",
+                        "appearAtFrame": 12 if beat_role == "causal_freeze" else 6,
+                    })
+                elif beat_role == "causal_freeze" and press_zone and press_zone.get("defenders"):
+                    d0 = press_zone["defenders"][0]
+                    arrows_out.append({
+                        "fromXPct": d0["xPct"],
+                        "fromYPct": d0["yPct"],
+                        "toXPct": press_zone["carrierXPct"],
+                        "toYPct": press_zone["carrierYPct"],
+                        "kind": "run_dashed",
+                        "color": "#EF4444",
+                        "appearAtFrame": late_appear,
+                    })
+            if connectors_out or cages_out or pockets_out or isos_out or arrows_out:
+                structure_geometry = {
+                    "connectors": connectors_out[:4],
+                    "pressingCages": cages_out[:1],
+                    "hatchedPockets": pockets_out[:1],
+                    "weakSideIsolations": isos_out[:1],
+                    "arrows": arrows_out[:2],
+                }
+
+        if "light_beam" in layers or beat_role == "causal_freeze":
+            beam_tid = focus.get("defender_track_id") if beat.get("is_what_if") else focus.get("carrier_track_id")
+            if beam_tid is None:
+                beam_tid = focus.get("carrier_track_id")
+            bp = p_by_tid.get(int(beam_tid)) if beam_tid is not None else None
+            if bp:
+                bx, by = _foot_xy_from_player(bp, src_w, src_h)
+                bxp, byp = _cover_pct(bx, by, src_w, src_h)
+                beam_lbl = _compact_last_name_str(bp.get("name"))
+                beam_sno = _safe_shirt_no(bp.get("shirt_no"))
+            else:
+                bxp, byp = (50.0, 52.0)
+                beam_lbl = _compact_last_name_str(focus.get("carrier_label") or focus.get("defender_label"))
+                beam_sno = None
+            reveal_sched = list(beat.get("reveal_schedule") or [])
+            beam_appear = min(max(0, seg_frames - 20), int(reveal_sched[0]["appear_at_frame"]) if reveal_sched else 9)
+            light_beams = {
+                "beams": [{
+                    "trackId": int(beam_tid) if beam_tid is not None else None,
+                    "xPct": bxp,
+                    "yPct": byp,
+                    "label": beam_lbl,
+                    "shirtNo": beam_sno,
+                    "appearAtFrame": beam_appear,
+                    "color": "#FACC15",
+                }]
+            }
+            if zoom_target is None:
+                zx, zy = clamp_zoom_centroid(bxp, byp)
+                zoom_target = {"xPct": zx, "yPct": zy, "maxScale": zoom_max_scale}
+
+        if "stats_proof_card" in layers or beat_role in ("stats_proof", "debate_cta"):
+            hs = team_summary.get("home") or {}
+            as_ = team_summary.get("away") or {}
+            cmp_rows = [
+                {"label": "POSSESSION", "homeValue": f"{hs.get('possession_pct', 50):.0f}%", "awayValue": f"{as_.get('possession_pct', 50):.0f}%", "homeNumeric": float(hs.get("possession_pct", 50)), "awayNumeric": float(as_.get("possession_pct", 50))},
+                {"label": "SHOTS (ON TARGET)", "homeValue": f"{hs.get('shots', 0)} ({hs.get('shots_on_target', 0)})", "awayValue": f"{as_.get('shots', 0)} ({as_.get('shots_on_target', 0)})", "homeNumeric": float(hs.get("shots", 0)), "awayNumeric": float(as_.get("shots", 0))},
+                {"label": "GK SAVES", "homeValue": str(hs.get("gk_saves", 0)), "awayValue": str(as_.get("gk_saves", 0)), "homeNumeric": float(hs.get("gk_saves", 0)), "awayNumeric": float(as_.get("gk_saves", 0))},
+                {"label": "PASS ACCURACY", "homeValue": f"{hs.get('pass_accuracy_pct', 0):.0f}%", "awayValue": f"{as_.get('pass_accuracy_pct', 0):.0f}%", "homeNumeric": float(hs.get("pass_accuracy_pct", 0)), "awayNumeric": float(as_.get("pass_accuracy_pct", 0))},
+                {"label": "LONG-BALL ACC", "homeValue": f"{hs.get('long_ball_accuracy_pct', 0):.0f}%", "awayValue": f"{as_.get('long_ball_accuracy_pct', 0):.0f}%", "homeNumeric": float(hs.get("long_ball_accuracy_pct", 0)), "awayNumeric": float(as_.get("long_ball_accuracy_pct", 0))},
+                {"label": "PRESS RECOVERIES", "homeValue": str(hs.get("pressing_recoveries", 0)), "awayValue": str(as_.get("pressing_recoveries", 0)), "homeNumeric": float(hs.get("pressing_recoveries", 0)), "awayNumeric": float(as_.get("pressing_recoveries", 0))},
+                {"label": "AERIALS WON", "homeValue": f"{hs.get('aerial_win_pct', 50):.0f}%", "awayValue": f"{as_.get('aerial_win_pct', 50):.0f}%", "homeNumeric": float(hs.get("aerial_win_pct", 50)), "awayNumeric": float(as_.get("aerial_win_pct", 50))},
+            ]
+            fp_id = focus.get("player_id")
+            fp_prof = profiles.get(str(fp_id)) if fp_id is not None else None
+            feat_proof = None
+            if fp_prof:
+                saves_n = int(fp_prof.get("gk_saves", 0))
+                lb_l, lb_a = int(fp_prof.get("long_balls_lost", 0)), int(fp_prof.get("long_balls_attempted", 0))
+                feat_proof = {
+                    "playerName": str(fp_prof.get("name", "")),
+                    "teamName": str(fp_prof.get("team_name", "")),
+                    "shirtNo": _safe_shirt_no(fp_prof.get("shirt_no")),
+                    "position": str(fp_prof.get("position", "")),
+                    "headlineStatLabel": "SAVES · LONG BALLS LOST" if saves_n > 0 else "LONG BALLS LOST",
+                    "headlineStatValue": f"{saves_n} SAVES · {lb_l}/{lb_a}" if saves_n > 0 else f"{lb_l}/{lb_a}",
+                    "heatmap12x8": fp_prof.get("heatmap_12x8"),
+                    "passMap": [
+                        {"x": pm["x"], "y": pm["y"], "endX": pm["endX"], "endY": pm["endY"], "outcome": pm["outcome"], "isLongBall": bool(pm.get("is_long_ball")), "isProgressive": bool(pm.get("is_progressive"))}
+                        for pm in (fp_prof.get("pass_map") or [])
+                    ],
+                }
+            stats_proof_card = {
+                "title": "FULL-MATCH TELEMETRY PROOF" if beat_role == "stats_proof" else "THE TACTICAL VERDICT",
+                "homeTeam": str(hs.get("team_name") or meta["home_team"]["name"]),
+                "awayTeam": str(as_.get("team_name") or meta["away_team"]["name"]),
+                "scoreline": str(focus.get("scoreline") or storyboard.get("scoreline") or ""),
+                "comparisonRows": cmp_rows,
+                "featuredPlayer": feat_proof,
+            }
 
         if "stat_card" in layers or "heatmap_card" in layers:
             p_name = str(focus.get("player_name", ""))
@@ -1373,9 +1714,10 @@ def build_director_v2_remotion_payload(
                 shutil.copy2(wav_src, assets_audio / audio_name)
 
         chapter_timeline: Dict[str, Any] = {
-            "isContinuousChapter": bool(is_continuous_chapter),
+            "isContinuousChapter": bool(is_continuous_chapter or beat_role == "unfrozen_payoff"),
             "isWhatIfRewind": bool(is_what_if_rewind),
             "whatIfLabel": "WHAT-IF SIMULATION" if is_what_if_rewind else None,
+            "postWhatIfDurationSec": post_whatif_sec_this_beat,
             "sourceStartFrame": int(source_start_frame),
             "freezeFrame": int(freeze_frame_idx) if freeze_frame_idx is not None else None,
             "resumeStartFrame": int(resume_start_frame),
@@ -1405,6 +1747,7 @@ def build_director_v2_remotion_payload(
 
         director_data: Dict[str, Any] = {
             "beatId": bid,
+            "beatRole": beat_role or None,
             "beatIndex": idx,
             "totalBeats": total_beats,
             "title": str(beat.get("title", "")),
@@ -1422,6 +1765,7 @@ def build_director_v2_remotion_payload(
             "durationInFrames": seg_frames,
             "audioUrl": f"{asset_base_url}/audio/director_v2/{audio_name}",
             "visualLayers": layers,
+            "revealSchedule": list(beat.get("reveal_schedule") or []),
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.5,
             "captionBottomOffsetPx": int(caption_lift_px if has_lt else 0),
@@ -1433,6 +1777,11 @@ def build_director_v2_remotion_payload(
             "passNetwork": pass_network,
             "ghostSimulation": ghost_sim,
             "statAndMapCard": stat_card,
+            "spotlightLoupe": spotlight_loupe,
+            "structureGeometry": structure_geometry,
+            "lightBeams": light_beams,
+            "paradoxHookIntro": paradox_hook_intro,
+            "statsProofCard": stats_proof_card,
         }
 
         segments.append({
@@ -1477,6 +1826,7 @@ def build_director_v2_remotion_payload(
             "total_duration_sec": round(timeline_cursor_sec, 2),
             "chronological_violations": int(chronological_violations),
             "backward_pass_lanes": int(backward_pass_lanes),
+            "max_post_whatif_sec": round(float(max_post_whatif_sec), 3),
             "preflight_issues": preflight_issues,
         },
     }

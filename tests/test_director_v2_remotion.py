@@ -20,7 +20,12 @@ from vision_pipeline.director_remotion_builder import (
     is_generic_role_label,
     validate_livetag_pro_props,
 )
-from vision_pipeline.tactical_director import generate_chronological_clip_documentary
+from vision_pipeline.tactical_director import (
+    LE_COACH_4BEAT_ROLES,
+    generate_chronological_clip_documentary,
+    generate_le_coach_documentary,
+    validate_le_coach_documentary,
+)
 
 
 class TestDirectorV2RemotionBuilder(unittest.TestCase):
@@ -318,6 +323,83 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertTrue((comp_dir / fname).is_file(), f"Missing {fname}")
         self.assertIn("0.78", (comp_dir / "PassNetworkOverlay.tsx").read_text(encoding="utf-8"))
         self.assertIn("0.78", (comp_dir / "DirectorBeatView.tsx").read_text(encoding="utf-8"))
+
+    def test_l3_le_coach_4beat_loop_progressive_reveals_and_post_whatif_cap(self) -> None:
+        run_dir = Path("output/screen_rec_171709_v13_prod")
+        raw_video = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
+        rich_p = run_dir / "rich_match_dossier.json"
+        enr_p = run_dir / "tactical_analysis_enriched.json"
+        if not (rich_p.is_file() and enr_p.is_file()):
+            self.skipTest("v13_prod rich dossier/enriched artifacts not present")
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            sb_out = Path(tmp) / "le_coach_documentary.json"
+            sb = generate_le_coach_documentary(
+                rich_dossier_path=rich_p,
+                enriched_path=enr_p,
+                out_path=sb_out,
+                api_key="",
+                force_regenerate=True,
+            )
+            self.assertEqual(validate_le_coach_documentary(sb), [])
+            tactical_chs = [c for c in sb["chapters"] if c["chapter_type"] == "tactical_4beat"]
+            self.assertGreaterEqual(len(tactical_chs), 2)
+            for ch in tactical_chs:
+                self.assertEqual(tuple(b["beat_role"] for b in ch["beats"]), LE_COACH_4BEAT_ROLES)
+
+            payload = build_director_v2_remotion_payload(
+                run_dir=run_dir,
+                raw_video_path=raw_video,
+                extract_media=False,
+                storyboard_path=sb_out,
+            )
+            audit = run_preflight_audit(payload)
+            self.assertTrue(audit["passed"], msg=f"L3 preflight issues: {audit['issues']}")
+            self.assertEqual(audit["chronological_violations"], 0)
+            self.assertEqual(audit["backward_pass_lanes"], 0)
+            self.assertEqual(audit["broken_f_plus_1"], 0)
+            self.assertEqual(audit["max_post_freeze_overlap_sec"], 0.0)
+            self.assertLessEqual(audit["max_post_whatif_sec"], 4.0)
+            self.assertGreater(audit["max_post_whatif_sec"], 0.0)
+
+            segs = payload["segments"]
+            # Beat 0: Paradox Hook Intro
+            self.assertIsNotNone(segs[0]["director_data"]["paradoxHookIntro"])
+            self.assertIn("Real Madrid", segs[0]["director_data"]["paradoxHookIntro"]["paradoxHeadline"])
+
+            # Verify 4-beat sequence overlays & progressive reveals in Beat C (`causal_freeze`)
+            causal_dds = [s["director_data"] for s in segs if s["director_data"].get("beatRole") == "causal_freeze"]
+            loupe_dds = [s["director_data"] for s in segs if s["director_data"].get("beatRole") == "loupe_motion"]
+            board_dds = [s["director_data"] for s in segs if s["director_data"].get("beatRole") == "board_state_freeze"]
+            self.assertGreaterEqual(len(board_dds), 2)
+            self.assertGreaterEqual(len(loupe_dds), 2)
+            self.assertGreaterEqual(len(causal_dds), 2)
+            for ldd in loupe_dds:
+                self.assertIsNotNone(ldd["spotlightLoupe"])
+                self.assertGreaterEqual(len(ldd["spotlightLoupe"]["targets"]), 1)
+            for cdd in causal_dds:
+                self.assertIsNotNone(cdd["lightBeams"])
+                self.assertIsNotNone(cdd["structureGeometry"])
+                self.assertAlmostEqual(cdd["zoomTarget"]["maxScale"], 1.38, places=2)
+                # Progressive reveal: light beam early, secondary geometry >= 45f later
+                beam_af = cdd["lightBeams"]["beams"][0]["appearAtFrame"]
+                later_afs = [
+                    item.get("appearAtFrame", 0)
+                    for k in ("hatchedPockets", "weakSideIsolations", "arrows")
+                    for item in (cdd["structureGeometry"].get(k) or [])
+                ]
+                self.assertTrue(any(af >= beam_af + 45 for af in later_afs), f"Missing progressive stagger in {cdd['beatId']}: beam={beam_af}, later={later_afs}")
+
+            # Verify Full-Screen Stats Proof Card is 100% entity-aligned over frosted backdrop
+            proof_dd = next(s["director_data"] for s in segs if s["director_data"].get("beatRole") == "stats_proof")
+            self.assertGreaterEqual(proof_dd["backdropDimOpacity"], 0.80)
+            spc = proof_dd["statsProofCard"]
+            self.assertIsNotNone(spc)
+            self.assertGreaterEqual(len(spc["comparisonRows"]), 6)
+            self.assertIsNotNone(spc["featuredPlayer"])
+            proof_ch = next(c for c in sb["chapters"] if c["chapter_type"] == "stats_proof")
+            self.assertEqual(spc["featuredPlayer"]["playerName"], proof_ch["featured_players"][0]["name"])
 
 
 if __name__ == "__main__":
