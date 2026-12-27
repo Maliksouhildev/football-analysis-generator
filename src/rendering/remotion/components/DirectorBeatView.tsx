@@ -31,6 +31,7 @@ export interface DirectorSpotlightActor {
   color?: string;
   role?: 'carrier' | 'presser' | 'receiver' | 'defender' | string;
   trajectory?: [number, number][]; // Per-composition-frame [xPct, yPct]
+  visibility?: number[]; // Per-composition-frame 0..1 fade-out on track loss / edge exit
 }
 
 export interface DirectorPressZoneSpec {
@@ -141,6 +142,15 @@ const resolveActorPct = (actor: DirectorSpotlightActor, frame: number): [number,
   return [actor.xPct, actor.yPct];
 };
 
+const resolveActorVisibility = (actor: DirectorSpotlightActor, frame: number): number => {
+  const vis = actor.visibility;
+  if (Array.isArray(vis) && vis.length > 0) {
+    const idx = Math.max(0, Math.min(vis.length - 1, Math.round(frame)));
+    return Math.max(0, Math.min(1, Number(vis[idx] ?? 1)));
+  }
+  return 1;
+};
+
 const computeRepelledPills = (
   actors: DirectorSpotlightActor[],
   frame: number,
@@ -152,8 +162,8 @@ const computeRepelledPills = (
 ): Map<number, { x: number; y: number; label: string }> => {
   const priority = (r?: string) => (r === 'carrier' ? 0 : r === 'receiver' ? 1 : r === 'defender' ? 2 : 3);
   const candidates = actors
-    .map((a, idx) => ({ a, idx, lbl: compactLastName(a.label) }))
-    .filter(({ a, lbl }) => Boolean(lbl) && a.showPill !== false)
+    .map((a, idx) => ({ a, idx, lbl: compactLastName(a.label), vis: resolveActorVisibility(a, frame) }))
+    .filter(({ a, lbl, vis }) => Boolean(lbl) && a.showPill !== false && vis > 0.05)
     .sort((p, q) => priority(p.a.role) - priority(q.a.role) || p.idx - q.idx)
     .slice(0, maxPills);
 
@@ -380,13 +390,15 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           <AbsoluteFill style={{ pointerEvents: 'none', opacity: hasFreezePhase ? (inPreRoll ? 0.72 : inFreeze ? 0.96 : 0.0) : 0.94 }}>
             <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
               {visibleSpotlightActors.map((a, idx) => {
+                const vis = resolveActorVisibility(a, frame);
+                if (vis <= 0.01) return null;
                 const [xp, yp] = resolveActorPct(a, frame);
                 const ax = (xp / 100) * width;
                 const ay = (yp / 100) * height;
                 const col = a.color || (a.role === 'presser' ? '#EF4444' : '#38BDF8');
                 const p = 0.5 + 0.5 * Math.sin((frame + idx * 9) * 0.14);
                 return (
-                  <g key={`spot-ring-${idx}`}>
+                  <g key={`spot-ring-${idx}`} opacity={vis}>
                     <ellipse cx={ax} cy={ay} rx={36 + p * 4} ry={12.5 + p * 1.4} fill={`${col}24`} stroke={col} strokeWidth={3} />
                     <ellipse cx={ax} cy={ay} rx={22} ry={7.5} fill="none" stroke="rgba(255,255,255,0.52)" strokeWidth={1.4} />
                   </g>
@@ -395,7 +407,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
             </svg>
             {visibleSpotlightActors.map((a, idx) => {
               const pill = repelledPills.get(idx);
-              if (!pill) return null; // UNKNOWN or capped: clean pulsing ground ring only!
+              const vis = resolveActorVisibility(a, frame);
+              if (!pill || vis <= 0.01) return null; // UNKNOWN, capped, or faded out on track loss
               const col = a.color || (a.role === 'presser' ? '#EF4444' : '#38BDF8');
               const sNo = safeShirt(a.shirtNo);
               return (
@@ -406,6 +419,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                     left: pill.x,
                     top: pill.y,
                     transform: 'translate(-50%, 0)',
+                    opacity: vis,
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: 7,

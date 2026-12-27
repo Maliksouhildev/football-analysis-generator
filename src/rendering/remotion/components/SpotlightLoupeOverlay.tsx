@@ -19,6 +19,7 @@ export interface LoupeTargetSpec {
   appearAtFrame?: number;
   borderColor?: string;
   trajectory?: [number, number][]; // Per-composition-frame [xPct, yPct]
+  visibility?: number[]; // Per-composition-frame 0..1 fade-out on track loss / edge exit
 }
 
 export interface SpotlightLoupeOverlayProps {
@@ -41,6 +42,14 @@ const resolvePos = (t: LoupeTargetSpec, frame: number): [number, number] => {
     return [t.trajectory[idx][0], t.trajectory[idx][1]];
   }
   return [t.xPct, t.yPct];
+};
+
+const resolveVisibility = (t: LoupeTargetSpec, frame: number): number => {
+  if (Array.isArray(t.visibility) && t.visibility.length > 0) {
+    const idx = Math.max(0, Math.min(t.visibility.length - 1, Math.round(frame)));
+    return Math.max(0, Math.min(1, Number(t.visibility[idx] ?? 1)));
+  }
+  return 1;
 };
 
 const compactLoupeTag = (raw: string): string => {
@@ -111,6 +120,8 @@ export const SpotlightLoupeOverlay: React.FC<SpotlightLoupeOverlayProps> = ({
       {activeTargets.map((t, idx) => {
         const appear = Math.max(0, t.appearAtFrame ?? idx * 8);
         if (relFrame < appear) return null;
+        const vis = resolveVisibility(t, frame);
+        if (vis <= 0.01) return null;
         const pop = spring({
           frame: Math.max(0, relFrame - appear),
           fps,
@@ -129,11 +140,12 @@ export const SpotlightLoupeOverlay: React.FC<SpotlightLoupeOverlayProps> = ({
         const pillX = Math.max(110, Math.min(canvasW - 110, cx));
         const pillY = (clampedPillYPct / 100) * canvasH;
 
-        const revealOpacity = interpolate(relFrame - appear, [0, 8], [0, 1], {
-          extrapolateLeft: 'clamp',
-          extrapolateRight: 'clamp',
-          easing: Easing.out(Easing.cubic),
-        });
+        const revealOpacity =
+          interpolate(relFrame - appear, [0, 8], [0, 1], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+            easing: Easing.out(Easing.cubic),
+          }) * vis;
 
         return (
           <React.Fragment key={`loupe-${idx}`}>

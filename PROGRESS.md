@@ -432,3 +432,17 @@
 - **Zero-Touch Daily Match Factory (`scripts/run_daily_match_factory.py` + `tests/test_daily_match_factory.py`)**:
   - Single-command 6-stage pipeline (`rich_dossier -> selective_slice -> tracking_and_math -> director_and_audio -> render_and_master -> publish_pack`) with Data-First selective slicing (`scan_uncut_wide_shot` + `enforce_non_overlapping_clip_windows`), crash-resumable `checkpoint_state.json` (`0.0s` instant resume), auto-generated `publish_pack.json`, and `1920x1080` `thumbnail_best.jpg`.
 - **Verification**: **`72/72` active unit & integration tests passing** across all 9 active test suites.
+
+## Milestone R1: Pixel-Exact Freeze Grounding & Human-Physics Kinematic Tracking
+- **Kinematic Physics Tracker (`vision_pipeline/trajectory_physics.py`)**:
+  - Built `DenseFrameIndex` & `load_dense_frame_index()` reading exact dense per-frame detections directly from `pass12_cache.pkl` + `tracking_report.json` (`68` non-REF tracks indexed across `1251` dense frames on El Clasico, strictly excluding `1229` REF frames).
+  - Implemented `smooth_track_kinematics_kalman_sg()` (2D Constant-Velocity Kalman Filter with physical velocity clamping & spike rejection + Savitzky-Golay smoothing over contiguous visible segments + graceful 6-frame fade-out forcing `visibility == 0.0` strictly whenever nearest real detection gap `> 6` frames or `xPct < 3%` / `xPct > 97%`).
+  - Implemented `sample_composition_trajectory()` mapping every Remotion composition frame to its exact native source frame (`src_frame = round(t_sec * native_fps)`) and returning paired `(trajectory, visibility)` arrays, plus `snap_freeze_frame_players()` (exact `F ± 1` max non-REF boot snap) and `verify_freeze_foot_alignment()` (`<= 10.0px` foot alignment & `0` REF auditor).
+- **Remotion Builder, TSX Fade-Out & Preflight Gate (`director_remotion_builder.py`, `SpotlightLoupeOverlay.tsx`, `DirectorBeatView.tsx`, `run_director_v2_breakdown.py`)**:
+  - Wired `snap_freeze_frame_players()` into every static freeze beat so `structureGeometry` (formation lines, sub-units, pressing cages, pockets), `passNetwork`, `ghostSimulation`, `lightBeams`, `pressZone`, and `spotlightActors` anchor strictly to exact `F ± 1` non-REF detections (zero stale 1Hz / 10s snapshot drift).
+  - Wired `sample_composition_trajectory()` `(trajectory, visibility)` arrays into `spotlightActors` and `spotlightLoupe`, and updated `SpotlightLoupeOverlay.tsx` + `DirectorBeatView.tsx` (`resolveVisibility` / `resolveActorVisibility`) to fade out and hide rings/loupes cleanly whenever `visibility <= 0.01` (zero stranded empty-grass loupes).
+  - Synced updated TSX to `remotion-server` & `cursor-mikow-remotion`, confirmed **`0` `tsc` errors** across all 11 active TSX files (`ACTIVE_TSC_OK`), and rebuilt `/app/build/bundle.js` cleanly.
+  - Wired `freeze_alignment_violations == 0` and `ref_overlay_violations == 0` hard gates into `run_preflight_audit()`.
+- **Verification (`tests/test_trajectory_physics.py`)**:
+  - Real El Clasico `v13_prod` LE COACH & V3 payloads: **`max_freeze_alignment_err_px = 0.18px`** (`<= 10.0px` gate), **`freeze_alignment_violations = 0`**, **`ref_overlay_violations = 0`**.
+  - **`76/76` active unit & integration tests passing** across all 10 active test suites.

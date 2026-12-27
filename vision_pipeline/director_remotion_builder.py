@@ -29,6 +29,10 @@ from vision_pipeline.tactical_director import (
     find_jargon_violations,
     is_player_mentioned_in_narration,
 )
+from vision_pipeline.tactical_math_engine import (
+    compute_formation_and_subunit_geometry,
+    detect_exploitable_zones,
+)
 from vision_pipeline.timeline_to_remotion_adapter import (
     DEFAULT_ASSET_BASE_URL,
     DEFAULT_DOCKER_RENDERS_DIR,
@@ -36,6 +40,13 @@ from vision_pipeline.timeline_to_remotion_adapter import (
     REMOTION_W,
     map_point_to_remotion_cover,
     select_sharpest_freeze_frame,
+)
+from vision_pipeline.trajectory_physics import (
+    is_referee_role,
+    load_dense_frame_index,
+    sample_composition_trajectory,
+    snap_freeze_frame_players,
+    verify_freeze_foot_alignment,
 )
 
 logger = logging.getLogger("vision_pipeline.director_remotion_builder")
@@ -793,8 +804,13 @@ def build_director_v2_remotion_payload(
     profiles = dossier.get("player_profiles", {}) or {}
     team_summary = dossier.get("team_summary") or storyboard.get("team_summary") or {}
 
-    # Load dense per-frame player trajectories (pass12_cache.pkl -> fallback keyframes_1hz)
+    # Load dense per-frame player trajectories (R1 Kalman+SG kinematic index + legacy fallback)
+    dense_idx = load_dense_frame_index(run_dir, timeline, fps=float(fps), src_w=src_w, src_h=src_h)
     dense_samples = _load_dense_track_samples(run_dir, keyframes, clip_start_abs_sec, float(fps), src_w, src_h)
+    attack_dirs = enriched.get("attacking_directions") or {
+        str(meta["home_team"]["short"]): 1,
+        str(meta["away_team"]["short"]): -1,
+    }
     clean_start_local_sec = (
         detect_bottom_chrome_skip_sec(raw_video_path, min_skip_sec=2.2)
         if extract_media
@@ -838,6 +854,9 @@ def build_director_v2_remotion_payload(
     max_post_whatif_sec: float = 0.0
     chronological_violations: int = 0
     backward_pass_lanes: int = 0
+    freeze_alignment_violations: int = 0
+    ref_overlay_violations: int = 0
+    max_freeze_alignment_err_px: float = 0.0
     has_trailing_dimmed_outro = any(float(b.get("backdrop_dim_opacity", 0.0) or 0.0) > 0.0 for b in beats[-1:])
 
     for idx, beat in enumerate(beats, 1):
@@ -1174,7 +1193,58 @@ def build_director_v2_remotion_payload(
 
         clip_start_local = resume_start_frame / float(fps)
         kf = _find_nearest_keyframe(keyframes, clip_start_abs_sec + local_target_sec) or {"players": []}
-        p_by_tid = {int(p["track_id"]): p for p in kf.get("players", [])}
+
+        # Milestone R1: On static freezes, anchor strictly to exact frame-F (±1f max) non-REF detections!
+        is_freeze_snap = bool(dense_idx is not None and freeze_frame_idx is not None and freeze_frames > 0)
+        snapped_players: List[Dict[str, Any]] = (
+            snap_freeze_frame_players(dense_idx, int(freeze_frame_idx), max_frame_delta=1)
+            if is_freeze_snap and dense_idx is not None
+            else []
+        )
+        if snapped_players:
+            p_by_tid = {int(p["track_id"]): p for p in snapped_players}
+        else:
+            p_by_tid = {
+                int(p["track_id"]): p
+                for p in kf.get("players", [])
+                if not is_referee_role(p.get("team"), p.get("role"))
+            }
+
+        def _resolve_snapped_player(
+            tid: Optional[int],
+            fallback_name: Any = None,
+            fallback_team: Any = None,
+            fallback_xy_px: Optional[Tuple[float, float]] = None,
+            max_px_radius: float = 240.0,
+        ) -> Optional[Dict[str, Any]]:
+            if tid is not None and int(tid) in p_by_tid:
+                return p_by_tid[int(tid)]
+            pool = snapped_players if snapped_players else list(p_by_tid.values())
+            if not pool:
+                return None
+            # 2) Match by player last name if track ID changed across a nearby occlusion
+            lbl_key = _compact_last_name_str(fallback_name).lower()
+            if lbl_key:
+                for cand in pool:
+                    if lbl_key == _compact_last_name_str(cand.get("name")).lower():
+                        return cand
+            # 3) Spatial snap to closest visible non-REF player (matching team if provided)
+            if fallback_xy_px is not None:
+                fx0, fy0 = float(fallback_xy_px[0]), float(fallback_xy_px[1])
+                team_u = str(fallback_team or "").strip().upper()
+                sub = [c for c in pool if not team_u or str(c.get("team", "")).upper() == team_u] or pool
+                best_c = min(
+                    sub,
+                    key=lambda c: math.hypot(
+                        _foot_xy_from_player(c, src_w, src_h)[0] - fx0,
+                        _foot_xy_from_player(c, src_w, src_h)[1] - fy0,
+                    ),
+                )
+                bx0, by0 = _foot_xy_from_player(best_c, src_w, src_h)
+                if math.hypot(bx0 - fx0, by0 - fy0) <= float(max_px_radius):
+                    return best_c
+            return None
+
         pre_abs_start = clip_start_abs_sec + (source_start_frame / float(fps))
         res_abs_start = clip_start_abs_sec + (resume_start_frame / float(fps))
         anchor_abs_sec = clip_start_abs_sec + local_target_sec
@@ -1189,25 +1259,45 @@ def build_director_v2_remotion_payload(
             role: str,
         ) -> Dict[str, Any]:
             lbl = _compact_last_name_str(raw_label)
-            t_rows = dense_samples.get(int(tid))
-            traj = _build_per_frame_trajectory(
-                track_rows=t_rows,
-                fallback_xy=(xp, yp),
-                clip_start_abs_sec=res_abs_start,
-                seg_frames=seg_frames,
-                fps=float(fps),
-                playback_speed=video_speed,
-                freeze_frames=freeze_frames + rewind_flash_frames,
-                freeze_abs_sec=anchor_abs_sec,
-                pre_roll_frames=pre_roll_frames,
-                pre_roll_speed=pre_roll_speed,
-                pre_start_abs_sec=pre_abs_start,
-                resume_start_abs_sec=res_abs_start,
-                resume_slowmo_sec=resume_slowmo_sec,
-                resume_slowmo_speed=resume_slowmo_speed,
-                resume_normal_speed=resume_normal_speed,
-            )
-            return {
+            vis_list: Optional[List[float]] = None
+            if dense_idx is not None:
+                traj, vis_list = sample_composition_trajectory(
+                    dense_idx=dense_idx,
+                    tid=int(tid),
+                    fallback_xy_pct=(xp, yp),
+                    seg_frames=seg_frames,
+                    fps=float(fps),
+                    playback_speed=video_speed,
+                    source_start_frame=source_start_frame,
+                    resume_start_frame=resume_start_frame,
+                    freeze_frames=freeze_frames + rewind_flash_frames,
+                    freeze_frame_idx=freeze_frame_idx,
+                    pre_roll_frames=pre_roll_frames,
+                    pre_roll_speed=pre_roll_speed,
+                    resume_slowmo_sec=resume_slowmo_sec,
+                    resume_slowmo_speed=resume_slowmo_speed,
+                    resume_normal_speed=resume_normal_speed,
+                )
+            else:
+                t_rows = dense_samples.get(int(tid))
+                traj = _build_per_frame_trajectory(
+                    track_rows=t_rows,
+                    fallback_xy=(xp, yp),
+                    clip_start_abs_sec=res_abs_start,
+                    seg_frames=seg_frames,
+                    fps=float(fps),
+                    playback_speed=video_speed,
+                    freeze_frames=freeze_frames + rewind_flash_frames,
+                    freeze_abs_sec=anchor_abs_sec,
+                    pre_roll_frames=pre_roll_frames,
+                    pre_roll_speed=pre_roll_speed,
+                    pre_start_abs_sec=pre_abs_start,
+                    resume_start_abs_sec=res_abs_start,
+                    resume_slowmo_sec=resume_slowmo_sec,
+                    resume_slowmo_speed=resume_slowmo_speed,
+                    resume_normal_speed=resume_normal_speed,
+                )
+            actor_obj: Dict[str, Any] = {
                 "trackId": int(tid),
                 "xPct": xp,
                 "yPct": yp,
@@ -1218,6 +1308,9 @@ def build_director_v2_remotion_payload(
                 "role": role,
                 "trajectory": traj,
             }
+            if vis_list is not None:
+                actor_obj["visibility"] = vis_list
+            return actor_obj
 
         # Build typed overlay specs strictly from enriched math + dossier
         spotlight_actors: List[Dict[str, Any]] = []
@@ -1291,8 +1384,8 @@ def build_director_v2_remotion_payload(
                 # Setup / transition beat: narration-bound highlights ONLY (zero silent decorative pills!)
                 cand_ball = kf.get("ball_xy")
                 cands = [
-                    p for p in kf.get("players", [])
-                    if str(p.get("team", "")).upper() not in ("REF", "REFEREE", "")
+                    p for p in (snapped_players if snapped_players else kf.get("players", []))
+                    if not is_referee_role(p.get("team"), p.get("role"))
                     and p.get("name")
                     and is_player_mentioned_in_narration(p.get("name"), narr)
                 ]
@@ -1319,38 +1412,61 @@ def build_director_v2_remotion_payload(
                 if pn.get("top_options") and float(pn["top_options"][0].get("forward_gain", 0.0)) <= 0.0:
                     backward_pass_lanes += 1
                 ctid = int(pn["carrier_track_id"])
-                cp = p_by_tid.get(ctid)
+                opt0 = (pn.get("top_options") or [{}])[0]
+                c_sc_fb = opt0.get("from_screen_xy")
+                cp = _resolve_snapped_player(
+                    ctid,
+                    fallback_name=pn.get("carrier_label"),
+                    fallback_team=pn.get("carrier_team"),
+                    fallback_xy_px=(float(c_sc_fb[0]), float(c_sc_fb[1])) if c_sc_fb else None,
+                    max_px_radius=320.0,
+                )
+                if cp is None and snapped_players:
+                    # Guarantee exact frame-F boot anchor (never empty grass!)
+                    c_team_u = str(pn.get("carrier_team") or "").upper()
+                    c_pool = [p for p in snapped_players if not c_team_u or str(p.get("team", "")).upper() == c_team_u] or snapped_players
+                    fx_ref = float(c_sc_fb[0]) if c_sc_fb else src_w * 0.5
+                    fy_ref = float(c_sc_fb[1]) if c_sc_fb else src_h * 0.5
+                    cp = min(c_pool, key=lambda p: math.hypot(_foot_xy_from_player(p, src_w, src_h)[0] - fx_ref, _foot_xy_from_player(p, src_w, src_h)[1] - fy_ref))
                 if cp:
                     cx, cy = _foot_xy_from_player(cp, src_w, src_h)
                 else:
-                    opt0 = (pn.get("top_options") or [{}])[0]
-                    sc = opt0.get("from_screen_xy") or [src_w * 0.5, src_h * 0.5]
+                    sc = c_sc_fb or [src_w * 0.5, src_h * 0.5]
                     cx, cy = float(sc[0]), float(sc[1])
                 cxp, cyp = _cover_pct(cx, cy, src_w, src_h)
                 opts_out = []
                 for opt in pn.get("top_options", [])[:3]:
                     rtid = int(opt["receiver_track_id"])
-                    rp = p_by_tid.get(rtid)
+                    sc_to = opt.get("to_screen_xy")
+                    rp = _resolve_snapped_player(
+                        rtid,
+                        fallback_name=opt.get("receiver_label"),
+                        fallback_team=pn.get("carrier_team"),
+                        fallback_xy_px=(float(sc_to[0]), float(sc_to[1])) if sc_to else None,
+                        max_px_radius=260.0,
+                    )
+                    if snapped_players and rp is None:
+                        continue  # Never draw an empty-grass receiver ring when player left frame F!
                     if rp:
                         rx, ry = _foot_xy_from_player(rp, src_w, src_h)
                     else:
-                        sc_to = opt.get("to_screen_xy") or [src_w * 0.6, src_h * 0.5]
-                        rx, ry = float(sc_to[0]), float(sc_to[1])
+                        sc_to_fb = sc_to or [src_w * 0.6, src_h * 0.5]
+                        rx, ry = float(sc_to_fb[0]), float(sc_to_fb[1])
                     rxp, ryp = _cover_pct(rx, ry, src_w, src_h)
                     opts_out.append({
                         "xPct": rxp,
                         "yPct": ryp,
-                        "label": _compact_last_name_str(opt.get("receiver_label")),
+                        "label": _compact_last_name_str((rp or {}).get("name") or opt.get("receiver_label")),
                         "opennessPct": int(opt.get("openness_pct", 50)),
                         "distanceM": float(opt.get("pass_distance_m", 0.0)),
-                        "shirtNo": _safe_shirt_no(opt.get("receiver_shirt_no")),
+                        "shirtNo": _safe_shirt_no((rp or {}).get("shirt_no") if rp else opt.get("receiver_shirt_no")),
                         "tier": str(opt.get("receiver_tier", "")),
                     })
                 pass_network = {
                     "carrier": {
                         "xPct": cxp,
                         "yPct": cyp,
-                        "label": _compact_last_name_str(pn.get("carrier_label")),
+                        "label": _compact_last_name_str((cp or {}).get("name") or pn.get("carrier_label")),
                         "shirtNo": _safe_shirt_no(cp.get("shirt_no") if cp else None),
                     },
                     "options": opts_out,
@@ -1367,14 +1483,34 @@ def build_director_v2_remotion_payload(
             if gh:
                 if float(gh.get("forward_gain", 0.0)) <= 0.0:
                     backward_pass_lanes += 1
-                dp = p_by_tid.get(int(gh["defender_track_id"]))
-                cp = p_by_tid.get(int(gh["carrier_track_id"]))
-                tp = p_by_tid.get(int(gh["target_track_id"]))
-
                 s_raw = gh.get("start_screen_xy") or [src_w * 0.47, src_h * 0.48]
                 g_raw = gh.get("ghost_screen_xy") or [src_w * 0.52, src_h * 0.51]
                 dx_shift = float(g_raw[0]) - float(s_raw[0])
                 dy_shift = float(g_raw[1]) - float(s_raw[1])
+
+                dp = _resolve_snapped_player(
+                    int(gh["defender_track_id"]),
+                    fallback_name=gh.get("defender_label"),
+                    fallback_team=gh.get("defending_team"),
+                    fallback_xy_px=(float(s_raw[0]), float(s_raw[1])),
+                    max_px_radius=320.0,
+                )
+                if dp is None and snapped_players:
+                    d_team_u = str(gh.get("defending_team") or "").upper()
+                    d_pool = [p for p in snapped_players if not d_team_u or str(p.get("team", "")).upper() == d_team_u] or snapped_players
+                    dp = min(d_pool, key=lambda p: math.hypot(_foot_xy_from_player(p, src_w, src_h)[0] - float(s_raw[0]), _foot_xy_from_player(p, src_w, src_h)[1] - float(s_raw[1])))
+                cp = _resolve_snapped_player(
+                    int(gh["carrier_track_id"]),
+                    fallback_name=gh.get("carrier_label"),
+                    fallback_team=gh.get("carrier_team"),
+                    max_px_radius=320.0,
+                )
+                tp = _resolve_snapped_player(
+                    int(gh["target_track_id"]),
+                    fallback_name=gh.get("target_label"),
+                    fallback_team=gh.get("carrier_team"),
+                    max_px_radius=320.0,
+                )
 
                 if dp:
                     dsx, dsy = _foot_xy_from_player(dp, src_w, src_h)
@@ -1384,10 +1520,14 @@ def build_director_v2_remotion_payload(
 
                 if cp:
                     lx1, ly1 = _foot_xy_from_player(cp, src_w, src_h)
+                elif pass_network:
+                    lx1, ly1 = (pass_network["carrier"]["xPct"] * 0.01 * src_w, pass_network["carrier"]["yPct"] * 0.01 * src_h)
                 else:
                     lx1, ly1 = float(src_w * 0.51), float(src_h * 0.54)
                 if tp:
                     lx2, ly2 = _foot_xy_from_player(tp, src_w, src_h)
+                elif pass_network and pass_network.get("options"):
+                    lx2, ly2 = (pass_network["options"][0]["xPct"] * 0.01 * src_w, pass_network["options"][0]["yPct"] * 0.01 * src_h)
                 else:
                     lx2, ly2 = float(src_w * 0.59), float(src_h * 0.61)
 
@@ -1398,8 +1538,8 @@ def build_director_v2_remotion_payload(
 
                 ghost_sim = {
                     "defender": {
-                        "label": _compact_last_name_str(gh.get("defender_label")),
-                        "shirtNo": _safe_shirt_no(gh.get("defender_shirt_no")),
+                        "label": _compact_last_name_str((dp or {}).get("name") or gh.get("defender_label")),
+                        "shirtNo": _safe_shirt_no((dp or {}).get("shirt_no") if dp else gh.get("defender_shirt_no")),
                         "startXPct": sxp,
                         "startYPct": syp,
                         "ghostXPct": gxp,
@@ -1411,8 +1551,8 @@ def build_director_v2_remotion_payload(
                         "fromYPct": l1yp,
                         "toXPct": l2xp,
                         "toYPct": l2yp,
-                        "carrierLabel": _compact_last_name_str(gh.get("carrier_label")),
-                        "targetLabel": _compact_last_name_str(gh.get("target_label")),
+                        "carrierLabel": _compact_last_name_str((cp or {}).get("name") or gh.get("carrier_label")),
+                        "targetLabel": _compact_last_name_str((tp or {}).get("name") or gh.get("target_label")),
                         "probBefore": int(gh.get("lane_prob_before", 90)),
                         "probAfter": int(gh.get("lane_prob_after", 10)),
                     },
@@ -1437,6 +1577,8 @@ def build_director_v2_remotion_payload(
             loupe_lbls = list(focus.get("loupe_labels") or [])
             loupe_targets: List[Dict[str, Any]] = []
             for li, ltid in enumerate(loupe_tids[:2]):
+                if dense_idx is not None and dense_idx.track_meta.get(int(ltid), {}).get("is_ref"):
+                    continue
                 lp = p_by_tid.get(ltid)
                 if lp:
                     lx, ly = _foot_xy_from_player(lp, src_w, src_h)
@@ -1445,18 +1587,37 @@ def build_director_v2_remotion_payload(
                 else:
                     lxp, lyp = (46.0 + li * 12.0, 50.0)
                     raw_l = loupe_lbls[li] if li < len(loupe_lbls) else ""
-                traj = _build_per_frame_trajectory(
-                    track_rows=dense_samples.get(ltid),
-                    fallback_xy=(lxp, lyp),
-                    clip_start_abs_sec=res_abs_start,
-                    seg_frames=seg_frames,
-                    fps=float(fps),
-                    playback_speed=video_speed,
-                    freeze_frames=0,
-                    freeze_abs_sec=anchor_abs_sec,
-                    resume_start_abs_sec=res_abs_start,
-                )
-                loupe_targets.append({
+                loupe_vis: Optional[List[float]] = None
+                if dense_idx is not None:
+                    traj, loupe_vis = sample_composition_trajectory(
+                        dense_idx=dense_idx,
+                        tid=int(ltid),
+                        fallback_xy_pct=(lxp, lyp),
+                        seg_frames=seg_frames,
+                        fps=float(fps),
+                        playback_speed=video_speed,
+                        source_start_frame=source_start_frame,
+                        resume_start_frame=resume_start_frame,
+                        freeze_frames=0,
+                        freeze_frame_idx=freeze_frame_idx,
+                    )
+                    # Anchor initial (xPct, yPct) to first visible sample if available
+                    first_vis = next((i for i, v in enumerate(loupe_vis) if v > 0.05), None)
+                    if first_vis is not None and first_vis < len(traj):
+                        lxp, lyp = traj[first_vis][0], traj[first_vis][1]
+                else:
+                    traj = _build_per_frame_trajectory(
+                        track_rows=dense_samples.get(ltid),
+                        fallback_xy=(lxp, lyp),
+                        clip_start_abs_sec=res_abs_start,
+                        seg_frames=seg_frames,
+                        fps=float(fps),
+                        playback_speed=video_speed,
+                        freeze_frames=0,
+                        freeze_abs_sec=anchor_abs_sec,
+                        resume_start_abs_sec=res_abs_start,
+                    )
+                lt_item: Dict[str, Any] = {
                     "trackId": ltid,
                     "xPct": lxp,
                     "yPct": lyp,
@@ -1465,23 +1626,80 @@ def build_director_v2_remotion_payload(
                     "appearAtFrame": min(max(0, seg_frames - 15), li * 12),
                     "borderColor": "#FFFFFF" if li == 0 else "#FACC15",
                     "trajectory": traj,
-                })
+                }
+                if loupe_vis is not None:
+                    lt_item["visibility"] = loupe_vis
+                loupe_targets.append(lt_item)
             if not loupe_targets:
-                # Fallback to nearest visible named player
-                vis_named = [p for p in kf.get("players", []) if not is_generic_role_label(p.get("name"))]
+                # Fallback to nearest visible non-REF named player
+                vis_named = [
+                    p for p in (snapped_players or kf.get("players", []))
+                    if not is_referee_role(p.get("team"), p.get("role")) and not is_generic_role_label(p.get("name"))
+                ]
                 if vis_named:
                     p0 = vis_named[0]
                     lx, ly = _foot_xy_from_player(p0, src_w, src_h)
                     lxp, lyp = _cover_pct(lx, ly, src_w, src_h)
-                    loupe_targets.append({"trackId": int(p0["track_id"]), "xPct": lxp, "yPct": lyp, "label": _compact_last_name_str(p0.get("name")), "radiusPx": 96, "appearAtFrame": 0})
+                    fb_item: Dict[str, Any] = {
+                        "trackId": int(p0["track_id"]),
+                        "xPct": lxp,
+                        "yPct": lyp,
+                        "label": _compact_last_name_str(p0.get("name")),
+                        "radiusPx": 96,
+                        "appearAtFrame": 0,
+                    }
+                    if dense_idx is not None:
+                        fb_traj, fb_vis = sample_composition_trajectory(
+                            dense_idx=dense_idx,
+                            tid=int(p0["track_id"]),
+                            fallback_xy_pct=(lxp, lyp),
+                            seg_frames=seg_frames,
+                            fps=float(fps),
+                            playback_speed=video_speed,
+                            source_start_frame=source_start_frame,
+                            resume_start_frame=resume_start_frame,
+                            freeze_frames=0,
+                            freeze_frame_idx=freeze_frame_idx,
+                        )
+                        fb_item["trajectory"] = fb_traj
+                        fb_item["visibility"] = fb_vis
+                    loupe_targets.append(fb_item)
             if loupe_targets:
                 spotlight_loupe = {"targets": loupe_targets, "dimBrightness": 0.68}
 
         if "structure_geometry" in layers or beat_role in ("board_state_freeze", "causal_freeze"):
-            snap = (
-                min(spatial_snaps, key=lambda s: abs(float(s.get("abs_sec", 0.0)) - anchor_abs_sec))
-                if spatial_snaps else None
-            )
+            # Milestone R1: On static freezes, compute formation lines & cages DIRECTLY from exact frame-F (±1f) non-REF detections!
+            if snapped_players:
+                c_team_hint = str(focus.get("carrier_team") or "")
+                opp_team_hint = next((t for t in attack_dirs.keys() if c_team_hint and t != c_team_hint), None)
+                fg = compute_formation_and_subunit_geometry(
+                    snapped_players,
+                    attack_dirs,
+                    ball_norm_xy=kf.get("ball_norm_xy"),
+                    pressing_team=opp_team_hint,
+                    w_img=src_w,
+                    h_img=src_h,
+                )
+                zn = detect_exploitable_zones(
+                    snapped_players,
+                    attack_dirs,
+                    ball_norm_xy=kf.get("ball_norm_xy"),
+                    possession_team=c_team_hint or None,
+                    w_img=src_w,
+                    h_img=src_h,
+                )
+                snap = {
+                    "team_lines": fg.get("team_lines") or {},
+                    "sub_units": fg.get("sub_units") or {},
+                    "pressing_cage_polygon": fg.get("pressing_cage_polygon"),
+                    "hatched_pockets": zn.get("hatched_pockets") or [],
+                    "weak_side_isolations": zn.get("weak_side_isolations") or [],
+                }
+            else:
+                snap = (
+                    min(spatial_snaps, key=lambda s: abs(float(s.get("abs_sec", 0.0)) - anchor_abs_sec))
+                    if spatial_snaps else None
+                )
             connectors_out: List[Dict[str, Any]] = []
             cages_out: List[Dict[str, Any]] = []
             pockets_out: List[Dict[str, Any]] = []
@@ -1493,6 +1711,8 @@ def build_director_v2_remotion_payload(
             if snap is not None:
                 team_palette = {str(meta["home_team"]["short"]): "#A855F7", str(meta["away_team"]["short"]): "#F8FAFC"}
                 for tm_k, tlines in (snap.get("team_lines") or {}).items():
+                    if is_referee_role(tm_k):
+                        continue
                     col = team_palette.get(tm_k, "#38BDF8")
                     for lkey in ("back_line", "midfield_line"):
                         pts_s = (tlines.get(lkey) or {}).get("screen_points") or []
@@ -1500,13 +1720,15 @@ def build_director_v2_remotion_payload(
                             pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
                             connectors_out.append({"pointsPct": pts_pct, "color": col, "isSecondarySubUnit": False, "appearAtFrame": 4})
                 for tm_k, sunits in (snap.get("sub_units") or {}).items():
+                    if is_referee_role(tm_k):
+                        continue
                     for su in sunits[:1]:
                         pts_s = su.get("screen_points") or []
                         if len(pts_s) >= 2:
                             pts_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in pts_s]
                             connectors_out.append({"pointsPct": pts_pct, "color": "#F59E0B", "isSecondarySubUnit": True, "appearAtFrame": 10})
                 cage = snap.get("pressing_cage_polygon")
-                if cage and len(cage.get("screen_points") or []) >= 3:
+                if cage and not is_referee_role(cage.get("team")) and len(cage.get("screen_points") or []) >= 3:
                     c_pct = [list(_cover_pct(pt[0], pt[1], src_w, src_h)) for pt in cage["screen_points"]]
                     cages_out.append({"polygonPct": c_pct, "color": "#EF4444", "appearAtFrame": 6})
                 if beat_role == "causal_freeze":
@@ -1556,15 +1778,40 @@ def build_director_v2_remotion_payload(
             beam_tid = focus.get("defender_track_id") if beat.get("is_what_if") else focus.get("carrier_track_id")
             if beam_tid is None:
                 beam_tid = focus.get("carrier_track_id")
-            bp = p_by_tid.get(int(beam_tid)) if beam_tid is not None else None
-            if bp:
+            beam_lbl_hint = focus.get("defender_label") if beat.get("is_what_if") else (focus.get("carrier_label") or focus.get("defender_label"))
+            bp = _resolve_snapped_player(
+                int(beam_tid) if beam_tid is not None else None,
+                fallback_name=beam_lbl_hint,
+            )
+            if bp is None and snapped_players:
+                # Never fall back to (50, 52) empty grass! Snap to active ghost/pass/press actor or nearest visible player on F.
+                if ghost_sim:
+                    bxp, byp = float(ghost_sim["defender"]["startXPct"]), float(ghost_sim["defender"]["startYPct"])
+                    beam_lbl = str(ghost_sim["defender"].get("label") or "")
+                    beam_sno = ghost_sim["defender"].get("shirtNo")
+                    beam_tid = None
+                elif pass_network:
+                    bxp, byp = float(pass_network["carrier"]["xPct"]), float(pass_network["carrier"]["yPct"])
+                    beam_lbl = str(pass_network["carrier"].get("label") or "")
+                    beam_sno = pass_network["carrier"].get("shirtNo")
+                    beam_tid = None
+                else:
+                    # Pick most central non-REF visible player on F
+                    bp = min(snapped_players, key=lambda p: abs(float(p["norm_xy"][0]) - 0.5) + abs(float(p["norm_xy"][1]) - 0.5))
+                    bx, by = _foot_xy_from_player(bp, src_w, src_h)
+                    bxp, byp = _cover_pct(bx, by, src_w, src_h)
+                    beam_lbl = _compact_last_name_str(bp.get("name"))
+                    beam_sno = _safe_shirt_no(bp.get("shirt_no"))
+                    beam_tid = int(bp["track_id"])
+            elif bp:
                 bx, by = _foot_xy_from_player(bp, src_w, src_h)
                 bxp, byp = _cover_pct(bx, by, src_w, src_h)
                 beam_lbl = _compact_last_name_str(bp.get("name"))
                 beam_sno = _safe_shirt_no(bp.get("shirt_no"))
+                beam_tid = int(bp["track_id"])
             else:
                 bxp, byp = (50.0, 52.0)
-                beam_lbl = _compact_last_name_str(focus.get("carrier_label") or focus.get("defender_label"))
+                beam_lbl = _compact_last_name_str(beam_lbl_hint)
                 beam_sno = None
             reveal_sched = list(beat.get("reveal_schedule") or [])
             beam_appear = min(max(0, seg_frames - 20), int(reveal_sched[0]["appear_at_frame"]) if reveal_sched else 9)
@@ -1666,7 +1913,11 @@ def build_director_v2_remotion_payload(
                 # Subtle ring on the featured player inside the clean raw receipt shot (skip over dimmed outro backdrop)
                 if backdrop_dim_opacity <= 0.0:
                     hui_match = next(
-                        (p for p in kf.get("players", []) if prof.get("name", "").lower() in str(p.get("name", "")).lower()),
+                        (
+                            p for p in (snapped_players if snapped_players else kf.get("players", []))
+                            if not is_referee_role(p.get("team"), p.get("role"))
+                            and prof.get("name", "").lower() in str(p.get("name", "")).lower()
+                        ),
                         None,
                     )
                     if hui_match:
@@ -1790,6 +2041,16 @@ def build_director_v2_remotion_payload(
             "statsProofCard": stats_proof_card,
         }
 
+        # Milestone R1: Automated <= 10px freeze-frame foot alignment & 0-REF verification
+        if dense_idx is not None:
+            align_rep = verify_freeze_foot_alignment(director_data, dense_idx, max_error_px=10.0)
+            if align_rep.get("checked"):
+                max_freeze_alignment_err_px = max(max_freeze_alignment_err_px, float(align_rep.get("max_error_px", 0.0)))
+                ref_overlay_violations += int(align_rep.get("ref_hits", 0))
+                if not align_rep.get("passed"):
+                    freeze_alignment_violations += len(align_rep.get("violations") or [])
+                    preflight_issues.extend(f"{bid}: {v}" for v in (align_rep.get("violations") or []))
+
         segments.append({
             "id": bid,
             "type": "clip",
@@ -1833,6 +2094,9 @@ def build_director_v2_remotion_payload(
             "chronological_violations": int(chronological_violations),
             "backward_pass_lanes": int(backward_pass_lanes),
             "max_post_whatif_sec": round(float(max_post_whatif_sec), 3),
+            "freeze_alignment_violations": int(freeze_alignment_violations),
+            "ref_overlay_violations": int(ref_overlay_violations),
+            "max_freeze_alignment_err_px": round(float(max_freeze_alignment_err_px), 2),
             "preflight_issues": preflight_issues,
         },
     }

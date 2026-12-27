@@ -127,6 +127,9 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     chronological_violations = int(meta_info.get("chronological_violations", 0))
     backward_pass_lanes = int(meta_info.get("backward_pass_lanes", 0))
     max_post_whatif_sec = float(meta_info.get("max_post_whatif_sec", 0.0))
+    freeze_alignment_violations = int(meta_info.get("freeze_alignment_violations", 0))
+    ref_overlay_violations = int(meta_info.get("ref_overlay_violations", 0))
+    max_freeze_alignment_err_px = float(meta_info.get("max_freeze_alignment_err_px", 0.0))
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
@@ -150,6 +153,10 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {backward_pass_lanes} backward primary pass/ghost lanes (forward_gain <= 0)")
     if max_post_whatif_sec > 4.0:
         issues.append(f"Post-What-If payoff exceeded 4.0s cap ({max_post_whatif_sec:.2f}s)")
+    if freeze_alignment_violations > 0:
+        issues.append(f"Found {freeze_alignment_violations} freeze-frame foot alignment violations (> 10px, max={max_freeze_alignment_err_px:.1f}px)")
+    if ref_overlay_violations > 0:
+        issues.append(f"Found {ref_overlay_violations} REF coordinates leaked into overlays")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -173,6 +180,9 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "chronological_violations": chronological_violations,
         "backward_pass_lanes": backward_pass_lanes,
         "max_post_whatif_sec": max_post_whatif_sec,
+        "freeze_alignment_violations": freeze_alignment_violations,
+        "ref_overlay_violations": ref_overlay_violations,
+        "max_freeze_alignment_err_px": max_freeze_alignment_err_px,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
