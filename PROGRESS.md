@@ -330,3 +330,15 @@
   - `61/61` unit tests passing; pre-flight `passed=true`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `dead_freezes=0`, `generic_pills=0`, `max_concurrent_pills=2`, `missing_trajectories=0`, `bad_banners=0`, `zero_badges=0`.
   - Visual frames verified: `v3clean_t05.jpg` (zero Media Player chrome, top-center pill clearing `BAR 0 / RMA 0`, repelled `16 KONATÉ` + `11 RAPHINHA`), `v3clean_t45.jpg` (per-frame tracked `KONATÉ` & `RAPHINHA` 500px across pitch, banner cleanly dismissed), `v3_b2_press_clean.jpg` (`8 VALVERDE` + `2 CANCELO` only, ring-only unknown pressers), `v3_b2_resume.jpg` (seamless `F+1` resume), `v3_b3_passnet.jpg` (pixel-locked TacticAI pass network), `v3_b4_rewind.jpg` + `v3_b4_ghost.jpg` (`« WHAT-IF SIMULATION` + sliding `GHOST CANCELO (+3.5m)` `99% -> 0%`), `v3clean_b5.jpg` (`#4 Dean Huijsen` `6/7 (86%)` stat + heatmap/pass map card).
   - Entity alignment: `100%` enforced in V3 `director_documentary_v3.json` (`7` chapters, `27` beats, `~7.3 min`, `0` violations).
+
+## Milestone T1: Tactical Truth Engine — Attacking Direction, Progressive/Actual-Pass Grounding & Narration-Bound Highlights
+- **Dynamic Attacking Direction (`vision_pipeline/tactical_math_engine.py`)**:
+  - Added `infer_attacking_directions(timeline)` inferring `+1` (attacking right) vs `-1` (attacking left) dynamically from goalkeeper X-position + outfield defensive-line geometry (zero hardcoded teams). Verified on El Clasico (`{'BAR': +1, 'REA': -1}`) and arbitrary synthetic team fixtures (`RED`/`BLU`).
+- **Actual-Pass & Progressive-Lane Grounding (`tactical_math_engine.py`, `tactical_director.py`)**:
+  - Added `detect_actual_next_pass()` inspecting `[F+1 .. F+60]` ball trajectory + `possession_chain` to ground real pass receivers (`is_actual_pass`) and `has_long_ball_evidence`.
+  - Updated `compute_passing_network()` to compute `forward_gain = (target.x - carrier.x) * attack_dir` and rank progressive / actual lanes strictly above backwards safety passes (`0` backwards primaries in `tactical_analysis_enriched.json`; `12:07` now grounds on actual progressive diagonal switch **`Aurélien Tchouaméni -> Marc Cucurella`** `95% -> 0%` via `João Cancelo` `+3.71m`, replacing backwards `Yan Diomande`).
+  - Grounded pass phrasing (`_describe_progressive_pass`) and gated `"forcing a long ball"` strictly behind actual WhoScored/receipt evidence.
+- **Narration-Bound Player Highlights (`tactical_director.py`, `director_remotion_builder.py`, `run_director_v2_breakdown.py`)**:
+  - Added `is_player_mentioned_in_narration()` suppressing silent decorative player pills on opening/setup/transition shots (`unmentioned_decorative_pills=0`) unless explicitly named in narration or part of an active ball/press/pass/ghost trigger.
+- **Verification**:
+  - Unit tests (`tests/test_tactical_brain.py`, `tests/test_director_v2_remotion.py` + all 5 prior suites): **`62/62` passing (`5.518s`)**.

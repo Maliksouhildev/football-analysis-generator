@@ -69,15 +69,20 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
         self.assertGreaterEqual(len(payload["segments"]), 5)
         self.assertGreater(len(payload["subtitles"]), 40)
 
-        # Verify moving setup beat carries real per-frame trajectory that moves over time
+        # Verify setup beat carries top-center 2.5s banner and 0 unmentioned decorative pills
         setup_dd = payload["segments"][0]["director_data"]
         self.assertEqual(setup_dd["chapterBannerPosition"], "top-center")
         self.assertEqual(setup_dd["chapterBannerDurationSec"], 2.5)
-        self.assertGreaterEqual(len(setup_dd["spotlightActors"]), 1)
-        traj = setup_dd["spotlightActors"][0]["trajectory"]
-        self.assertEqual(len(traj), setup_dd["durationInFrames"])
+        self.assertEqual(audit["unmentioned_decorative_pills"], 0)
+        self.assertEqual(len([a for a in setup_dd["spotlightActors"] if a.get("showPill")]), 0)
+
+        # Verify tracked beats carry real per-frame trajectories that move over time
+        tracked_dds = [s["director_data"] for s in payload["segments"] if s["director_data"].get("spotlightActors")]
+        self.assertGreaterEqual(len(tracked_dds), 1)
+        traj = tracked_dds[0]["spotlightActors"][0]["trajectory"]
+        self.assertEqual(len(traj), tracked_dds[0]["durationInFrames"])
         dx_total = max(abs(pt[0] - traj[0][0]) + abs(pt[1] - traj[0][1]) for pt in traj)
-        self.assertGreater(dx_total, 0.5, msg="Moving beat trajectory should actually track player motion")
+        self.assertGreater(dx_total, 0.5, msg="Tracked beat trajectory should actually follow player motion")
 
         # Verify press beat hides generic midfielder pills and keeps <= 3 compact pills
         press_dd = next(s["director_data"] for s in payload["segments"] if s["director_data"].get("pressZone"))

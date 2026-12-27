@@ -26,6 +26,7 @@ import math
 from pathlib import Path
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
@@ -76,6 +77,41 @@ def sanitize_football_narration(text: str) -> str:
     if s and s[-1] not in ".!?":
         s += "."
     return s
+
+
+def _normalize_ascii(text: Any) -> str:
+    s = unicodedata.normalize("NFD", str(text or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"[^a-z0-9\s]", " ", s.lower()).strip()
+
+
+def is_player_mentioned_in_narration(player_name: Any, narration_text: Any) -> bool:
+    """
+    Accent-insensitive check verifying whether a real player name (full name or surname)
+    is explicitly spoken in `narration_text`.
+    """
+    p_norm = _normalize_ascii(player_name)
+    n_norm = f" {_normalize_ascii(narration_text)} "
+    if not p_norm or len(p_norm) < 3 or not n_norm.strip():
+        return False
+    if f" {p_norm} " in n_norm:
+        return True
+    parts = [tok for tok in p_norm.split() if len(tok) >= 4]
+    if parts and f" {parts[-1]} " in n_norm:
+        return True
+    return False
+
+
+def _describe_progressive_pass(opt: Dict[str, Any]) -> str:
+    """Honest geometry-grounded pass description (never calls a backwards pass vertical)."""
+    ptype = str(opt.get("pass_type_label") or "")
+    if ptype == "diagonal_switch":
+        return "a wide diagonal switch across the pitch"
+    if ptype == "vertical_half_space":
+        return "a crisp vertical ball into the half-space"
+    if float(opt.get("forward_gain", 0.0)) > 0.0:
+        return "a clean forward pass into open space"
+    return "a recycling pass to keep possession"
 
 
 def find_jargon_violations(text: str) -> List[str]:
@@ -552,8 +588,7 @@ def _build_offline_director_storyboard(
         # 3) Consequence (Seamless F+1 Play Resume)
         if net_ev is not None and net_ev.get("top_options"):
             opt0 = net_ev["top_options"][0]
-            dist_m = float(opt0.get("pass_distance_m", 18.0))
-            pass_phrase = "a sweeping switch across the pitch" if dist_m >= 24.0 else "a crisp pass into the open half-space"
+            pass_phrase = _describe_progressive_pass(opt0)
             c_lbl = net_ev.get("carrier_label") or lead_name
             r_lbl = opt0.get("receiver_label") or "the runner"
             cq_narr = sanitize_football_narration(
@@ -587,9 +622,18 @@ def _build_offline_director_storyboard(
             sh_m = float(ghost_ev.get("shift_distance_m", 3.5))
             p_bef = int(ghost_ev.get("lane_prob_before", 90))
             p_aft = int(ghost_ev.get("lane_prob_after", 10))
+            has_lb_proof = bool(
+                ghost_ev.get("has_long_ball_evidence")
+                or (aligned_receipt and aligned_receipt.get("stat_key") == "long_ball_lost")
+            )
+            outcome_clause = (
+                "forcing a risky direct long ball"
+                if has_lb_proof
+                else "shutting down the forward progression and forcing a reset back to defense"
+            )
             gh_narr = sanitize_football_narration(
                 f"So how do you fix it? Watch the ghost shift: if {d_lbl} tucks just {sh_m:.1f} meters inside, "
-                f"{c_lbl}'s lane to {t_lbl} collapses from {p_bef} percent down to {p_aft} percent, turning a clean attack into a hopeful long ball."
+                f"{c_lbl}'s lane to {t_lbl} collapses from {p_bef} percent down to {p_aft} percent, {outcome_clause}."
             )
             gh_layers = ["ghost_simulation", "pass_arrow", "zoom_target"]
             gh_focus = {

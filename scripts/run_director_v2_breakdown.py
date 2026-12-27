@@ -32,6 +32,7 @@ from vision_pipeline.director_remotion_builder import (
     compute_max_post_freeze_overlap_sec,
     is_generic_role_label,
 )
+from vision_pipeline.tactical_director import is_player_mentioned_in_narration
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -48,6 +49,7 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
     missing_trajectories = 0
     bad_banners = 0
     broken_f_plus_1 = 0
+    unmentioned_decorative_pills = 0
 
     for seg in payload.get("segments", []):
         dd = seg.get("director_data") or {}
@@ -76,6 +78,9 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
             if (int(dd.get("freezeFrames", 0)) > 135) or not dd.get("visualLayers"):
                 dead_freezes += 1
         actors = dd.get("spotlightActors") or []
+        layers_set = set(dd.get("visualLayers") or [])
+        has_trigger = bool(layers_set & {"press_zone", "pass_network", "ghost_simulation", "stat_card", "heatmap_card"})
+        narr_txt = str(dd.get("narrationText") or "")
         shown = 0
         for a in actors:
             if str(a.get("shirtNo")) == "0":
@@ -85,6 +90,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
                 generic_pills += 1
             if a.get("showPill") and lbl:
                 shown += 1
+                if not has_trigger and narr_txt and not is_player_mentioned_in_narration(lbl, narr_txt):
+                    unmentioned_decorative_pills += 1
         max_concurrent_pills = max(max_concurrent_pills, shown)
         if dd.get("playbackMode") in ("speed_1.4x", "normal_1.0x", "slowmo_0.4x") and actors:
             for a in actors:
@@ -114,6 +121,8 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         issues.append(f"Found {bad_banners} non-top-center chapter banners")
     if broken_f_plus_1 > 0:
         issues.append(f"Found {broken_f_plus_1} continuous chapters violating resume_start_frame == freeze_frame + 1")
+    if unmentioned_decorative_pills > 0:
+        issues.append(f"Found {unmentioned_decorative_pills} unmentioned decorative text pills on non-trigger beats")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -131,6 +140,7 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         "missing_trajectories": missing_trajectories,
         "bad_banners": bad_banners,
         "broken_f_plus_1": broken_f_plus_1,
+        "unmentioned_decorative_pills": unmentioned_decorative_pills,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),

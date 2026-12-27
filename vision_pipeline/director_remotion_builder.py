@@ -25,7 +25,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from vision_pipeline.full_clip_tracker_sync import validate_raw_video_input
-from vision_pipeline.tactical_director import find_jargon_violations
+from vision_pipeline.tactical_director import (
+    find_jargon_violations,
+    is_player_mentioned_in_narration,
+)
 from vision_pipeline.timeline_to_remotion_adapter import (
     DEFAULT_ASSET_BASE_URL,
     DEFAULT_DOCKER_RENDERS_DIR,
@@ -971,17 +974,18 @@ def build_director_v2_remotion_payload(
                                 "pressLabel": str(press_ev.get("press_label", "COUNTER-PRESS")),
                             }
             else:
-                # Setup beat: spotlight active carrier + nearest named teammate (per-frame tracked!)
+                # Setup / transition beat: narration-bound highlights ONLY (zero silent decorative pills!)
                 cand_ball = kf.get("ball_xy")
-                cands = [p for p in kf.get("players", []) if str(p.get("team", "")).upper() not in ("REF", "REFEREE", "")]
-                # Prefer named players close to the ball for clean visual labels
+                cands = [
+                    p for p in kf.get("players", [])
+                    if str(p.get("team", "")).upper() not in ("REF", "REFEREE", "")
+                    and p.get("name")
+                    and is_player_mentioned_in_narration(p.get("name"), narr)
+                ]
                 if cand_ball and cands:
                     cands.sort(key=lambda p: (
-                        0 if _compact_last_name_label(p) else 1,
                         (float(p["norm_xy"][0]) * src_w - cand_ball[0]) ** 2 + (float(p["norm_xy"][1]) * src_h - cand_ball[1]) ** 2,
                     ))
-                else:
-                    cands.sort(key=lambda p: 0 if _compact_last_name_label(p) else 1)
                 for p in cands[:2]:
                     px, py = _foot_xy_from_player(p, src_w, src_h)
                     pxp, pyp = _cover_pct(px, py, src_w, src_h)
@@ -1211,6 +1215,7 @@ def build_director_v2_remotion_payload(
             "totalBeats": total_beats,
             "title": str(beat.get("title", "")),
             "clock": clock,
+            "narrationText": narr,
             "playbackMode": mode,
             "statBacking": str(beat.get("stat_backing", "")),
             "preRollVideoUrl": pre_roll_url,

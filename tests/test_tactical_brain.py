@@ -19,6 +19,7 @@ from vision_pipeline.tactical_math_engine import (
     analyze_pressing_events,
     compute_passing_network,
     enrich_tactical_timeline,
+    infer_attacking_directions,
     simulate_counterfactual_ghost,
 )
 from vision_pipeline.tactical_director import (
@@ -318,6 +319,73 @@ class TestTacticalBrain(unittest.TestCase):
             self.assertEqual(len(tactical_short), 2)
             self.assertEqual(validate_entity_stat_alignment(sb_short), [])
             self.assertLess(sb_short["total_estimated_duration_sec"], 260.0)
+
+    def test_t1_attacking_directions_progressive_grounding_and_narration_bound_pills(self):
+        # (a1) Synthetic arbitrary-team direction inference (zero hardcoding)
+        syn_tl = {
+            "keyframes_1hz": [
+                {
+                    "sec": 0,
+                    "abs_sec": 100.0,
+                    "players": [
+                        {"track_id": 1, "team": "RED", "is_gk": True, "norm_xy": [0.88, 0.50]},
+                        {"track_id": 2, "team": "BLU", "is_gk": True, "norm_xy": [0.12, 0.50]},
+                        {"track_id": 3, "team": "RED", "is_gk": False, "norm_xy": [0.65, 0.50]},
+                        {"track_id": 4, "team": "BLU", "is_gk": False, "norm_xy": [0.35, 0.50]},
+                    ],
+                }
+            ]
+        }
+        syn_dirs = infer_attacking_directions(syn_tl)
+        self.assertEqual(syn_dirs["BLU"], 1)   # BLU GK on left -> attacks right (+1)
+        self.assertEqual(syn_dirs["RED"], -1)  # RED GK on right -> attacks left (-1)
+
+        # (b1) Backwards safety pass (99% open) must NEVER beat a progressive forward option
+        players = [
+            {"track_id": 1, "name": "Carrier", "team": "RED", "is_gk": False, "norm_xy": [0.50, 0.50]},
+            {"track_id": 2, "name": "BackSafety", "team": "RED", "is_gk": False, "norm_xy": [0.65, 0.50]},  # backwards for RED (-1)
+            {"track_id": 3, "name": "ForwardOpt", "team": "RED", "is_gk": False, "norm_xy": [0.35, 0.52]},  # progressive for RED (-1)
+            {"track_id": 9, "name": "Opp", "team": "BLU", "is_gk": False, "norm_xy": [0.42, 0.45]},
+        ]
+        net = compute_passing_network(players, carrier_tid=1, attack_dir=-1)
+        self.assertTrue(net["has_progressive_option"])
+        self.assertEqual(net["top_options"][0]["receiver_track_id"], 3)
+        self.assertGreater(net["top_options"][0]["forward_gain"], 0.0)
+        self.assertEqual(net["progressive_options"][0]["receiver_track_id"], 3)
+
+        # (a2) + (b2) Real El Clasico clip: BAR attacks right (+1), REA attacks left (-1), 0 backwards primaries
+        tl_p = Path("output/screen_rec_171709_v13_prod/tactical_timeline.json")
+        if tl_p.is_file():
+            tl = json.loads(tl_p.read_text(encoding="utf-8"))
+            real_dirs = infer_attacking_directions(tl)
+            self.assertEqual(real_dirs.get("BAR"), 1)
+            self.assertEqual(real_dirs.get("REA"), -1)
+            with tempfile.TemporaryDirectory() as td:
+                en = enrich_tactical_timeline(tl_p, out_path=Path(td) / "en.json")
+            self.assertGreater(len(en["passing_networks"]), 0)
+            for pn in en["passing_networks"]:
+                self.assertGreater(pn["top_options"][0]["forward_gain"], 0.0, f"Backward primary pass at {pn['clock']}")
+            for gh in en["counterfactual_ghosts"]:
+                self.assertGreater(gh["forward_gain"], 0.0, f"Backward ghost lane at {gh['clock']}")
+            # 12:07 switch_of_play must ground on actual progressive pass to Marc Cucurella (not backwards Diomande)
+            pn_1207 = next((x for x in en["passing_networks"] if x["clock"] == "12:07"), None)
+            self.assertIsNotNone(pn_1207)
+            self.assertEqual(pn_1207["top_options"][0]["receiver_name"], "Marc Cucurella")
+            self.assertTrue(pn_1207["top_options"][0]["is_actual_pass"])
+
+        # (c) Zero unmentioned decorative text pills on setup beats
+        from vision_pipeline.director_remotion_builder import build_director_v2_remotion_payload
+        from scripts.run_director_v2_breakdown import run_preflight_audit
+
+        run_dir = Path("output/screen_rec_171709_v13_prod")
+        raw_video = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
+        if (run_dir / "director_storyboard.json").is_file():
+            payload = build_director_v2_remotion_payload(run_dir=run_dir, raw_video_path=raw_video, extract_media=False)
+            audit = run_preflight_audit(payload)
+            self.assertEqual(audit["unmentioned_decorative_pills"], 0)
+            setup_dd = payload["segments"][0]["director_data"]
+            shown_setup_pills = [a for a in setup_dd["spotlightActors"] if a.get("showPill")]
+            self.assertEqual(len(shown_setup_pills), 0, "Opening setup beat must have 0 unmentioned decorative pills")
 
 
 if __name__ == "__main__":

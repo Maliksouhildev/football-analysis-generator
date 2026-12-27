@@ -116,6 +116,144 @@ def _player_label(player: Dict[str, Any]) -> str:
     return str(player.get("tts_label") or f"Track {player.get('track_id')}")
 
 
+def infer_attacking_directions(timeline: Dict[str, Any]) -> Dict[str, int]:
+    """
+    Dynamically infers each team's attacking X-direction (`+1` attacking right,
+    `-1` attacking left) from goalkeeper and defensive-line X-positions across
+    `keyframes_1hz` (zero hardcoded teams).
+    """
+    keyframes = list(timeline.get("keyframes_1hz") or [])
+    gk_xs: Dict[str, List[float]] = defaultdict(list)
+    outfield_xs: Dict[str, List[float]] = defaultdict(list)
+
+    for kf in keyframes:
+        for p in kf.get("players", []) or []:
+            if _is_ref(p) or p.get("norm_xy") is None:
+                continue
+            team = str(p.get("team", "")).strip()
+            if not team:
+                continue
+            x = float(p["norm_xy"][0])
+            role_u = str(p.get("role", "")).upper()
+            if p.get("is_gk") or role_u.startswith("GK"):
+                gk_xs[team].append(x)
+            else:
+                outfield_xs[team].append(x)
+
+    teams = sorted(set(gk_xs.keys()) | set(outfield_xs.keys()))
+    if not teams:
+        return {}
+    if len(teams) == 1:
+        t0 = teams[0]
+        if gk_xs.get(t0):
+            return {t0: 1 if float(np.median(gk_xs[t0])) < 0.50 else -1}
+        return {t0: 1 if float(np.median(outfield_xs[t0])) < 0.50 else -1}
+
+    teams.sort(key=lambda t: -(len(outfield_xs.get(t, [])) + len(gk_xs.get(t, [])) * 5))
+    t_a, t_b = teams[0], teams[1]
+
+    # 1) Primary signal: goalkeeper X-position (defends left x<0.48 -> attacks right +1)
+    has_gk_a = len(gk_xs.get(t_a, [])) > 0
+    has_gk_b = len(gk_xs.get(t_b, [])) > 0
+    if has_gk_a and has_gk_b:
+        med_a = float(np.median(gk_xs[t_a]))
+        med_b = float(np.median(gk_xs[t_b]))
+        return {t_a: 1, t_b: -1} if med_a < med_b else {t_a: -1, t_b: 1}
+    if has_gk_a:
+        med_a = float(np.median(gk_xs[t_a]))
+        if med_a < 0.48:
+            return {t_a: 1, t_b: -1}
+        if med_a > 0.52:
+            return {t_a: -1, t_b: 1}
+    if has_gk_b:
+        med_b = float(np.median(gk_xs[t_b]))
+        if med_b < 0.48:
+            return {t_b: 1, t_a: -1}
+        if med_b > 0.52:
+            return {t_b: -1, t_a: 1}
+
+    # 2) Fallback: defensive-line X-position (deepest 15th percentile + median outfield X)
+    def _def_line_x(xs: List[float]) -> float:
+        if not xs:
+            return 0.5
+        arr = np.sort(np.asarray(xs, dtype=np.float64))
+        p15 = float(arr[min(len(arr) - 1, int(0.15 * len(arr)))])
+        med = float(np.median(arr))
+        return 0.6 * p15 + 0.4 * med
+
+    da = _def_line_x(outfield_xs.get(t_a, []))
+    db = _def_line_x(outfield_xs.get(t_b, []))
+    if abs(da - db) > 0.015:
+        return {t_a: 1, t_b: -1} if da < db else {t_a: -1, t_b: 1}
+
+    # 3) Tiebreaker from timeline metadata if present
+    meta = timeline.get("metadata") or {}
+    h_short = str((meta.get("home_team") or {}).get("short", ""))
+    h_sign = int(meta.get("home_attack_sign", 1) or 1)
+    if h_short in (t_a, t_b):
+        other = t_b if h_short == t_a else t_a
+        return {h_short: (1 if h_sign >= 0 else -1), other: (-1 if h_sign >= 0 else 1)}
+    return {t_a: 1, t_b: -1}
+
+
+def detect_actual_next_pass(
+    keyframes: List[Dict[str, Any]],
+    kf_idx: int,
+    carrier_tid: int,
+    carrier_team: str,
+    possession_chain: Optional[List[Dict[str, Any]]] = None,
+    lookahead_sec: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Inspects actual ball motion over `[F+1 .. F+60]` (`lookahead_sec = 2.0s`) and
+    `possession_chain` to ground the real next pass direction, receiver, and whether
+    a long ball actually occurred.
+    """
+    kf = keyframes[kf_idx]
+    t0 = float(kf.get("abs_sec", kf.get("sec", kf_idx)))
+    chain = list(possession_chain or [])
+
+    actual_receiver_tid: Optional[int] = None
+    has_long_ball_evidence = False
+    for ev in chain:
+        es = float(ev.get("start_sec", -999.0))
+        if not (t0 - 0.8 <= es <= t0 + float(lookahead_sec) + 0.6):
+            continue
+        p_tid = (ev.get("passer") or {}).get("track_id")
+        r_tid = (ev.get("receiver") or {}).get("track_id")
+        quals = {str(q).lower() for q in (ev.get("whoscored_qualifiers") or [])}
+        if "longball" in quals:
+            has_long_ball_evidence = True
+        if p_tid is not None and int(p_tid) == int(carrier_tid) and r_tid is not None:
+            actual_receiver_tid = int(r_tid)
+            break
+        if actual_receiver_tid is None and str(ev.get("team", "")) == str(carrier_team) and r_tid is not None and int(r_tid) != int(carrier_tid):
+            actual_receiver_tid = int(r_tid)
+
+    b0 = kf.get("ball_norm_xy")
+    ball_vec: Optional[Tuple[float, float]] = None
+    if b0 is not None:
+        best_disp = 0.0
+        for nxt in keyframes[kf_idx + 1:]:
+            tn = float(nxt.get("abs_sec", nxt.get("sec", 0)))
+            if tn - t0 > float(lookahead_sec) + 0.25:
+                break
+            bn = nxt.get("ball_norm_xy")
+            if bn is None:
+                continue
+            dx = float(bn[0]) - float(b0[0])
+            dy = float(bn[1]) - float(b0[1])
+            d = math.hypot(dx, dy)
+            if d > best_disp:
+                best_disp = d
+                ball_vec = (round(dx, 4), round(dy, 4))
+    return {
+        "actual_receiver_tid": actual_receiver_tid,
+        "actual_ball_vec": ball_vec,
+        "has_long_ball_evidence": has_long_ball_evidence,
+    }
+
+
 def compute_passing_network(
     players: List[Dict[str, Any]],
     carrier_tid: int,
@@ -125,23 +263,31 @@ def compute_passing_network(
     pitch_y_m: float = DEFAULT_PITCH_Y_M,
     w_img: int = 1920,
     h_img: int = 1040,
+    attack_dir: int = 1,
+    actual_receiver_tid: Optional[int] = None,
+    actual_ball_vec: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
     """
-    TacticAI-style `0-99%` Passing-Lane Openness Score for the ball carrier's teammates.
-
-    Factors:
-      - Closest opponent perpendicular interception distance `d_perp_m` to the pass segment
-        (sharp exponential drop when an opponent occupies the corridor).
-      - Pass length `L_m` (medium/short lanes score higher than 45m low-percentage balls).
-      - Tight marking distance around the receiver (`d_rec_marker_m`).
-      - Receiver separation velocity away from nearest defender (`v_rec_sep_mps`).
+    TacticAI-style `0-99%` Passing-Lane Openness Score for the ball carrier's teammates,
+    grounded by attacking direction (`forward_gain = (target.x - carrier.x) * attack_dir`)
+    and actual next-pass trajectory so backwards safety passes are NEVER chosen as the
+    primary highlighted lane.
     """
     valid_players = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None]
     carrier = next((p for p in valid_players if int(p["track_id"]) == int(carrier_tid)), None)
     if carrier is None:
-        return {"carrier_track_id": int(carrier_tid), "carrier_label": None, "top_options": [], "all_options": []}
+        return {
+            "carrier_track_id": int(carrier_tid),
+            "carrier_label": None,
+            "attack_dir": int(attack_dir),
+            "has_progressive_option": False,
+            "top_options": [],
+            "progressive_options": [],
+            "all_options": [],
+        }
 
     c_team = str(carrier["team"])
+    c_nx, c_ny = float(carrier["norm_xy"][0]), float(carrier["norm_xy"][1])
     c_pos = _norm_to_meters(carrier["norm_xy"], pitch_x_m, pitch_y_m)
     teammates = [p for p in valid_players if int(p["track_id"]) != int(carrier_tid) and str(p["team"]) == c_team]
     opponents = [p for p in valid_players if str(p["team"]) != c_team]
@@ -152,15 +298,44 @@ def compute_passing_network(
     )
     opp_tids = [int(o["track_id"]) for o in opponents]
     vels = velocities_by_tid or {}
+    atk = 1 if int(attack_dir) >= 0 else -1
+    b_norm_len = math.hypot(actual_ball_vec[0], actual_ball_vec[1]) if actual_ball_vec else 0.0
 
     options: List[Dict[str, Any]] = []
     for tm in teammates:
         tm_tid = int(tm["track_id"])
+        r_nx, r_ny = float(tm["norm_xy"][0]), float(tm["norm_xy"][1])
         r_pos = _norm_to_meters(tm["norm_xy"], pitch_x_m, pitch_y_m)
         pass_vec = r_pos - c_pos
         pass_len_m = float(np.linalg.norm(pass_vec))
         if pass_len_m < 1.2:
             continue
+
+        forward_gain = round((r_nx - c_nx) * float(atk), 4)
+        forward_gain_m = round(forward_gain * float(pitch_x_m), 2)
+        lateral_span_m = round(abs(r_ny - c_ny) * float(pitch_y_m), 2)
+        is_progressive = forward_gain > 0.0
+
+        ball_align_cos = 0.0
+        if actual_ball_vec is not None and b_norm_len >= 0.04:
+            dx_n, dy_n = r_nx - c_nx, r_ny - c_ny
+            dn = math.hypot(dx_n, dy_n)
+            if dn > 1e-4:
+                ball_align_cos = round((dx_n * actual_ball_vec[0] + dy_n * actual_ball_vec[1]) / (dn * b_norm_len), 3)
+
+        is_actual_pass = bool(
+            (actual_receiver_tid is not None and tm_tid == int(actual_receiver_tid))
+            or (actual_receiver_tid is None and ball_align_cos >= 0.80)
+        )
+
+        if not is_progressive:
+            pass_type_label = "backward_safety"
+        elif lateral_span_m >= 11.0:
+            pass_type_label = "diagonal_switch"
+        elif forward_gain_m >= 5.0:
+            pass_type_label = "vertical_half_space"
+        else:
+            pass_type_label = "forward_progression"
 
         # Vectorized opponent perpendicular distances to interior pass segment [c_pos, r_pos]
         min_perp_m = 25.0
@@ -213,6 +388,15 @@ def compute_passing_network(
         openness_pct = int(round(raw_prob * 100.0))
         openness_pct = max(0, min(99, openness_pct))
 
+        # Tactical threat ranking: progressive & actual passes strictly outrank backwards safety passes
+        threat_score = (
+            (1000.0 if is_progressive else 0.0)
+            + (220.0 if (is_actual_pass and is_progressive) else 0.0)
+            + float(openness_pct)
+            + min(25.0, max(0.0, forward_gain_m) * 1.5)
+            + (12.0 if ball_align_cos >= 0.70 and is_progressive else 0.0)
+        )
+
         options.append({
             "receiver_track_id": tm_tid,
             "receiver_name": tm.get("name"),
@@ -220,24 +404,45 @@ def compute_passing_network(
             "receiver_shirt_no": tm.get("shirt_no"),
             "receiver_tier": tm.get("tier", "UNKNOWN"),
             "openness_pct": openness_pct,
+            "forward_gain": forward_gain,
+            "forward_gain_m": forward_gain_m,
+            "lateral_span_m": lateral_span_m,
+            "is_progressive": is_progressive,
+            "is_actual_pass": is_actual_pass,
+            "ball_align_cos": ball_align_cos,
+            "pass_type_label": pass_type_label,
+            "threat_score": round(threat_score, 2),
             "pass_distance_m": round(pass_len_m, 2),
             "min_opp_perp_dist_m": round(min_perp_m, 2),
             "nearest_marker_dist_m": round(min_rec_marker_m, 2),
             "receiver_sep_speed_mps": round(v_rec_sep, 2),
             "blocking_defender_tid": blocker_tid,
-            "from_norm_xy": [round(float(carrier["norm_xy"][0]), 4), round(float(carrier["norm_xy"][1]), 4)],
-            "to_norm_xy": [round(float(tm["norm_xy"][0]), 4), round(float(tm["norm_xy"][1]), 4)],
-            "from_screen_xy": _norm_to_screen(tuple(carrier["norm_xy"]), w_img, h_img),
-            "to_screen_xy": _norm_to_screen(tuple(tm["norm_xy"]), w_img, h_img),
+            "from_norm_xy": [round(c_nx, 4), round(c_ny, 4)],
+            "to_norm_xy": [round(r_nx, 4), round(r_ny, 4)],
+            "from_screen_xy": _norm_to_screen((c_nx, c_ny), w_img, h_img),
+            "to_screen_xy": _norm_to_screen((r_nx, r_ny), w_img, h_img),
         })
 
-    options.sort(key=lambda o: (-o["openness_pct"], o["pass_distance_m"]))
+    options.sort(key=lambda o: (-o["threat_score"], -o["openness_pct"], o["pass_distance_m"]))
+    progressive_options = [o for o in options if o["is_progressive"]]
+    top_out = progressive_options[: max(1, int(top_k))]
+    if len(top_out) < max(1, int(top_k)):
+        seen_ids = {o["receiver_track_id"] for o in top_out}
+        for o in options:
+            if o["receiver_track_id"] not in seen_ids:
+                top_out.append(o)
+                if len(top_out) >= max(1, int(top_k)):
+                    break
+
     return {
         "carrier_track_id": int(carrier_tid),
         "carrier_name": carrier.get("name"),
         "carrier_label": _player_label(carrier),
         "carrier_team": c_team,
-        "top_options": options[: max(1, int(top_k))],
+        "attack_dir": atk,
+        "has_progressive_option": len(progressive_options) > 0,
+        "top_options": top_out,
+        "progressive_options": progressive_options[: max(1, int(top_k))],
         "all_options": options,
     }
 
@@ -253,6 +458,8 @@ def simulate_counterfactual_ghost(
     pitch_y_m: float = DEFAULT_PITCH_Y_M,
     w_img: int = 1920,
     h_img: int = 1040,
+    attack_dir: int = 1,
+    has_long_ball_evidence: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Counterfactual Ghost Defender Simulator:
@@ -355,9 +562,12 @@ def simulate_counterfactual_ghost(
                 "ghost_screen_xy": _norm_to_screen(ghost_norm, w_img, h_img),
                 "start_pct_xy": [round(start_norm[0] * 100.0, 2), round(start_norm[1] * 100.0, 2)],
                 "ghost_pct_xy": [round(ghost_norm[0] * 100.0, 2), round(ghost_norm[1] * 100.0, 2)],
+                "forward_gain": round((float(target["norm_xy"][0]) - float(carrier["norm_xy"][0])) * float(1 if int(attack_dir) >= 0 else -1), 4),
+                "has_long_ball_evidence": bool(has_long_ball_evidence),
                 "tactical_takeaway": (
                     f"If {_player_label(opp)} shifts {shift_m:.1f}m inside, {_player_label(carrier)}'s lane to "
-                    f"{_player_label(target)} drops from {prob_before}% to {prob_after}%, forcing a long ball."
+                    f"{_player_label(target)} drops from {prob_before}% to {prob_after}%, "
+                    + ("forcing a direct long ball." if has_long_ball_evidence else "shutting down the forward progression.")
                 ),
             }
 
@@ -603,11 +813,15 @@ def enrich_tactical_timeline(
     h_img = int(meta.get("resolution", {}).get("height", 1040))
     keyframes = list(timeline.get("keyframes_1hz") or [])
     cues = list(timeline.get("telestration_cues") or [])
+    chain = list(timeline.get("possession_chain") or [])
+
+    # 0. Dynamic attacking directions (+1 right, -1 left) from GK & defensive-line geometry
+    attack_dirs = infer_attacking_directions(timeline)
 
     # 1. Pressing classifier + laggards + cover shadows
     pressing_analysis = analyze_pressing_events(timeline, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m)
 
-    # 2. Passing networks + Counterfactual Ghost simulation on key cues & high-openness moments
+    # 2. Passing networks + Counterfactual Ghost simulation grounded on progressive/actual passes
     passing_networks: List[Dict[str, Any]] = []
     counterfactual_ghosts: List[Dict[str, Any]] = []
 
@@ -618,7 +832,6 @@ def enrich_tactical_timeline(
             k_i = min(range(len(keyframes)), key=lambda i: abs(float(keyframes[i].get("abs_sec", keyframes[i].get("sec", i))) - t_c))
             sample_moments.append((k_i, cue.get("carrier_track_id", cue.get("primary_track_id")), str(cue.get("cue_type")), str(cue.get("clock", ""))))
 
-    # Also sample every ~10s across the clip so passing network & ghost opportunities are rich
     for k_i in range(0, len(keyframes), 10):
         if not any(abs(k_i - m[0]) <= 2 for m in sample_moments):
             sample_moments.append((k_i, None, "periodic_snapshot", str(keyframes[k_i].get("clock", ""))))
@@ -637,22 +850,45 @@ def enrich_tactical_timeline(
             near_p = min(players, key=lambda p: float(np.linalg.norm(_norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) - bm)))
             cid = int(near_p["track_id"])
 
+        carrier_obj = next((p for p in players if int(p["track_id"]) == int(cid)), None)
+        if carrier_obj is None:
+            continue
+        c_team = str(carrier_obj.get("team", ""))
+        atk_dir = int(attack_dirs.get(c_team, 1))
+        actual_info = detect_actual_next_pass(keyframes, k_i, int(cid), c_team, possession_chain=chain, lookahead_sec=2.0)
+
         vels = _estimate_velocities_at_index(keyframes, k_i, pitch_x_m, pitch_y_m)
-        net = compute_passing_network(players, int(cid), velocities_by_tid=vels, top_k=3, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img)
-        if not net["top_options"]:
+        net = compute_passing_network(
+            players,
+            int(cid),
+            velocities_by_tid=vels,
+            top_k=3,
+            pitch_x_m=pitch_x_m,
+            pitch_y_m=pitch_y_m,
+            w_img=w_img,
+            h_img=h_img,
+            attack_dir=atk_dir,
+            actual_receiver_tid=actual_info["actual_receiver_tid"],
+            actual_ball_vec=actual_info["actual_ball_vec"],
+        )
+        # Never pick a snapshot whose primary option is a backwards safety pass (forward_gain <= 0)
+        if not net["progressive_options"]:
             continue
         net_entry = {
             "keyframe_sec": int(kf.get("sec", k_i)),
             "abs_sec": float(kf.get("abs_sec", k_i)),
             "clock": m_clk or kf.get("clock", ""),
             "moment_type": m_type,
-            **{k: v for k, v in net.items() if k != "all_options"},
+            "actual_receiver_tid": actual_info["actual_receiver_tid"],
+            "actual_ball_vec": list(actual_info["actual_ball_vec"]) if actual_info["actual_ball_vec"] else None,
+            "has_long_ball_evidence": bool(actual_info["has_long_ball_evidence"]),
+            **{k: v for k, v in net.items() if k not in ("all_options", "progressive_options")},
         }
         passing_networks.append(net_entry)
 
-        # Simulate counterfactual ghost on the best open lane (openness >= 50%)
-        top_opt = net["top_options"][0]
-        if top_opt["openness_pct"] >= 50:
+        # Ground GhostCounterfactualOverlay strictly on a real progressive/dangerous lane (forward_gain > 0)
+        top_opt = net["progressive_options"][0]
+        if top_opt["openness_pct"] >= 50 and float(top_opt["forward_gain"]) > 0.0:
             ghost = simulate_counterfactual_ghost(
                 players=players,
                 carrier_tid=int(cid),
@@ -664,21 +900,26 @@ def enrich_tactical_timeline(
                 pitch_y_m=pitch_y_m,
                 w_img=w_img,
                 h_img=h_img,
+                attack_dir=atk_dir,
+                has_long_ball_evidence=bool(actual_info["has_long_ball_evidence"]),
             )
-            if ghost is not None and ghost["prob_drop_pct"] >= 20:
+            if ghost is not None and ghost["prob_drop_pct"] >= 20 and float(ghost.get("forward_gain", 0.0)) > 0.0:
                 counterfactual_ghosts.append({
                     "keyframe_sec": int(kf.get("sec", k_i)),
                     "abs_sec": float(kf.get("abs_sec", k_i)),
                     "clock": m_clk or kf.get("clock", ""),
                     "moment_type": m_type,
+                    "is_actual_pass": bool(top_opt.get("is_actual_pass")),
+                    "pass_type_label": str(top_opt.get("pass_type_label", "forward_progression")),
                     **ghost,
                 })
 
-    counterfactual_ghosts.sort(key=lambda g: -g["prob_drop_pct"])
+    counterfactual_ghosts.sort(key=lambda g: (0 if g.get("is_actual_pass") else 1, -g["prob_drop_pct"]))
     elapsed_ms = round((time.time() - t0) * 1000.0, 1)
 
     enriched = {
         "metadata": meta,
+        "attacking_directions": attack_dirs,
         "math_summary": {
             "elapsed_ms": elapsed_ms,
             "api_tokens_used": 0,
