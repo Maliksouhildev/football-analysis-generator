@@ -688,6 +688,36 @@ def select_verified_stories(
     return stories[0]
 
 
+def compute_team_comparison_summary(profiles_bundle: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """
+    Aggregates match-wide pressing, progression, direct-play, and turnover totals
+    per side (`home` / `away`) so the Documentary Outro compares both teams accurately.
+    """
+    summary: Dict[str, Dict[str, Any]] = {}
+    for side in ("home", "away"):
+        t_meta = profiles_bundle[f"{side}_team"]
+        t_players = [p for p in profiles_bundle["players"].values() if p.get("side") == side]
+        p_att = sum(int(p.get("passes_attempted", 0)) for p in t_players)
+        p_cmp = sum(int(p.get("passes_completed", 0)) for p in t_players)
+        lb_att = sum(int(p.get("long_balls_attempted", 0)) for p in t_players)
+        lb_lost = sum(int(p.get("long_balls_lost", 0)) for p in t_players)
+        summary[side] = {
+            "team_name": t_meta["name"],
+            "team_short": t_meta["short"],
+            "passes_attempted": p_att,
+            "passes_completed": p_cmp,
+            "pass_accuracy_pct": round(100.0 * p_cmp / float(p_att), 1) if p_att > 0 else 0.0,
+            "progressive_passes": sum(int(p.get("progressive_passes", 0)) for p in t_players),
+            "long_balls_attempted": lb_att,
+            "long_balls_lost": lb_lost,
+            "long_ball_loss_pct": round(100.0 * lb_lost / float(lb_att), 1) if lb_att > 0 else 0.0,
+            "pressing_recoveries": sum(int(p.get("pressing_recoveries", 0)) for p in t_players),
+            "turnovers": sum(int(p.get("turnovers", 0)) for p in t_players),
+            "shots": sum(int(p.get("shots", 0)) for p in t_players),
+        }
+    return summary
+
+
 def export_match_dossier(
     ws_json_path: Path,
     out_path: Path,
@@ -697,9 +727,10 @@ def export_match_dossier(
     max_stories: int = 8,
     min_turf_ratio: float = 0.35,
 ) -> Dict[str, Any]:
-    """Exports full `match_dossier.json` (90-min profiles, heatmaps, pass maps, stories, receipts)."""
+    """Exports full `match_dossier.json` (90-min profiles, heatmaps, pass maps, team summary, stories, receipts)."""
     ws_json_path = Path(ws_json_path)
     profiles = compute_match_player_profiles(ws_json_path)
+    team_summary = compute_team_comparison_summary(profiles)
     focus_win = (float(clip_start_sec), float(clip_end_sec)) if (clip_start_sec is not None and clip_end_sec is not None) else None
     stories = find_tactical_stories(
         ws_json_path=ws_json_path,
@@ -732,6 +763,7 @@ def export_match_dossier(
             "players_count": profiles["players_count"],
         },
         "verified_story_id": verified["story_id"] if verified else None,
+        "team_summary": team_summary,
         "top_stories": stories,
         "receipt_clips_index": receipt_index,
         "player_profiles": profiles["players"],

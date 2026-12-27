@@ -1,16 +1,20 @@
 """
-Broadcast-Quality AI Tactical Director & Cached Storyboard Generator (Milestone B4).
+Dynamic Long-Form AI Tactical Documentary Director (Milestones B4 & V3).
 
-Upgrades commentary & visual choreography into a sharp, Tifo / The Athletic style
-storyboard (`director_storyboard.json`) grounded strictly in `match_dossier.json` and
-`tactical_analysis_enriched.json`:
-  - Hard ban list removes raw data jargon (`"52 units"`, `"37 pitch units"`, `"Minute 11:15"`,
-    `"TRACK"`, `"ST142"`, `"seg=0"`), converting measurements into natural football language.
-  - Live `gemini-2.5-flash` Director (1 call per video via `.env` `PASS3_GEMINI_API_KEY`,
-    never machine-level `GEMINI_API_KEY`), cached to `director_storyboard.json`.
-  - Clean offline fallback producing equally natural football English with zero jargon.
-  - Optional local CPU Kokoro TTS synthesis locking every beat's `segment_duration_sec`
-    strictly to `audio_wav_sec + 0.45s` (`assert segment_duration_sec >= audio_wav_sec + 0.30`).
+Produces a Tifo / FourFourTwo style multi-chapter storyboard (`director_storyboard.json`)
+grounded strictly in `match_dossier.json` and `tactical_analysis_enriched.json`:
+  - Dynamic scaling (`--min-minutes`, `--max-minutes`, default `auto`): removes any
+    hardcoded 5-beat / 60s ceiling. Full multi-story matches generate Intro + 4–6 full
+    Tactical Chapters + Outro (`6–8+` min); shorter 83s clips produce 2–3 deep chapters.
+  - Hard Entity-to-Footage Alignment invariant: every `stat_card`, `heatmap_card`, and
+    `receipt_clip` attached to a chapter MUST belong to a player inside that chapter's
+    `featured_players` (`player_id in chapter_featured_pids`). Never show Player X's
+    stat card over Player Y's close-up.
+  - Natural, conversational broadcast commentary (`cause -> mistake -> consequence ->
+    tactical fix`) with a hard jargon ban list (`"units"`, `"pitch units"`, `"Minute MM:SS"`,
+    `"TRACK"`, `"ST<id>"`, `"seg="`).
+  - Live `gemini-2.5-flash` Director via `.env` `PASS3_GEMINI_API_KEY` (never machine
+    `GEMINI_API_KEY`), cached to disk so re-runs cost `0` API calls, plus clean offline fallback.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -58,12 +62,11 @@ def sanitize_football_narration(text: str) -> str:
     s = str(text or "").strip()
     if not s:
         return ""
-    # Replace pitch units / units with natural football spatial language
     s = re.sub(r"\bacross\s+(\d+(?:\.\d+)?)\s+(?:pitch\s+)?units?\b", "across the width of the pitch", s, flags=re.I)
     s = re.sub(r"\bfor\s+(\d+(?:\.\d+)?)\s+(?:pitch\s+)?units?\b", "straight into the open half-space", s, flags=re.I)
     s = re.sub(r"\b(\d+(?:\.\d+)?)\s+pitch\s+units?\b", "a huge stretch of open grass", s, flags=re.I)
     s = re.sub(r"\b(\d+(?:\.\d+)?)\s+units?\b", "yards of space", s, flags=re.I)
-    s = re.sub(r"\b[Mm]inute\s+(\d{1,2}:\d{2})\b", r"At \1", s)
+    s = re.sub(r"\b[Mm]inute\s+(\d{1,2}:\d{2})\b", r"around \1", s)
     s = re.sub(r"\bTRACK:?\s*", "", s)
     s = re.sub(r"\bST\d+\b", "", s)
     s = re.sub(r"\bseg=\d+\b", "", s, flags=re.I)
@@ -84,25 +87,179 @@ def find_jargon_violations(text: str) -> List[str]:
     return hits
 
 
+def _estimate_beat_duration_sec(narration_text: str, min_sec: float = 11.0, wps: float = 2.45) -> float:
+    words = len(str(narration_text or "").split())
+    return round(max(float(min_sec), (words / float(wps)) + 1.2), 2)
+
+
+def _derive_team_summary(dossier: Dict[str, Any], enriched: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    if isinstance(dossier.get("team_summary"), dict) and {"home", "away"}.issubset(dossier["team_summary"].keys()):
+        return dossier["team_summary"]
+    meta = enriched.get("metadata", {}) or dossier.get("metadata", {})
+    profiles = dossier.get("player_profiles", {}) or {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for side in ("home", "away"):
+        t_meta = meta.get(f"{side}_team") or {}
+        t_name = str(t_meta.get("name", side.title()))
+        t_short = str(t_meta.get("short", side[:3].upper()))
+        ps = [v for v in profiles.values() if v.get("side") == side or v.get("team_short") == t_short]
+        p_att = sum(int(p.get("passes_attempted", 0)) for p in ps)
+        p_cmp = sum(int(p.get("passes_completed", 0)) for p in ps)
+        lb_att = sum(int(p.get("long_balls_attempted", 0)) for p in ps)
+        lb_lost = sum(int(p.get("long_balls_lost", 0)) for p in ps)
+        out[side] = {
+            "team_name": t_name,
+            "team_short": t_short,
+            "passes_attempted": p_att,
+            "passes_completed": p_cmp,
+            "pass_accuracy_pct": round(100.0 * p_cmp / float(p_att), 1) if p_att > 0 else 0.0,
+            "progressive_passes": sum(int(p.get("progressive_passes", 0)) for p in ps),
+            "long_balls_attempted": lb_att,
+            "long_balls_lost": lb_lost,
+            "long_ball_loss_pct": round(100.0 * lb_lost / float(lb_att), 1) if lb_att > 0 else 0.0,
+            "pressing_recoveries": sum(int(p.get("pressing_recoveries", 0)) for p in ps),
+            "turnovers": sum(int(p.get("turnovers", 0)) for p in ps),
+            "shots": sum(int(p.get("shots", 0)) for p in ps),
+        }
+    return out
+
+
+def validate_entity_stat_alignment(storyboard: Dict[str, Any]) -> List[str]:
+    """
+    Hard entity-to-footage alignment check:
+    Every `stat_card`, `heatmap_card`, or `receipt_clip` beat inside a tactical chapter
+    MUST reference a `player_id` present inside that chapter's `featured_players`.
+    """
+    violations: List[str] = []
+    for ch in storyboard.get("chapters", []) or []:
+        if str(ch.get("chapter_type", "")) != "tactical":
+            continue
+        featured_pids: Set[int] = {
+            int(fp["player_id"])
+            for fp in (ch.get("featured_players") or [])
+            if fp.get("player_id") is not None
+        }
+        if not featured_pids:
+            continue
+        for b in ch.get("beats", []) or []:
+            layers = set(b.get("visual_layers") or [])
+            if not (layers & {"stat_card", "heatmap_card"}) and not b.get("receipt_clip"):
+                continue
+            fe = b.get("focus_entities") or {}
+            pid = fe.get("player_id")
+            if pid is None or int(pid) not in featured_pids:
+                violations.append(
+                    f"{ch.get('chapter_id')}/{b.get('beat_id')}: player_id={pid} not in featured_players={sorted(featured_pids)}"
+                )
+            rc = b.get("receipt_clip")
+            if isinstance(rc, dict) and rc.get("player_id") is not None and int(rc["player_id"]) not in featured_pids:
+                violations.append(
+                    f"{ch.get('chapter_id')}/{b.get('beat_id')}: receipt player_id={rc['player_id']} not in featured_players={sorted(featured_pids)}"
+                )
+    return violations
+
+
+def _select_chapters_for_duration(
+    stories: List[Dict[str, Any]],
+    enriched: Dict[str, Any],
+    min_minutes: Optional[float] = None,
+    max_minutes: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Selects the right number of tactical stories dynamically:
+      - `auto` (`min_minutes=None, max_minutes=None`): up to 6 verified stories on a full
+        match (`~6.5-8.0+ min`), or all available stories (`2-3` chapters) on shorter clips.
+      - Explicit `[min_minutes, max_minutes]`: targets ~74s per tactical chapter plus ~48s
+        Intro + Outro framing.
+    """
+    if not stories:
+        return []
+    # Prefer verified uncut stories while keeping ranking order
+    ranked = sorted(
+        stories,
+        key=lambda s: (0 if s.get("cut_free_verified", True) else 1, -float(s.get("story_score", 0.0))),
+    )
+    clip_range = (enriched.get("metadata") or {}).get("match_clock_range") or {}
+    clip_dur_sec = float(clip_range.get("duration_sec", 0.0) or 0.0)
+
+    if min_minutes is None and max_minutes is None:
+        # Auto mode: scale cleanly to actual match story richness
+        if len(ranked) >= 4 and (clip_dur_sec == 0.0 or clip_dur_sec >= 120.0):
+            return ranked[:6]
+        if len(ranked) >= 4:
+            # Rich multi-story dossier attached (e.g. full WhoScored match) -> full 5-chapter doc
+            return ranked[:5]
+        return ranked[:3]
+
+    # Explicit target runtime bounds
+    framing_sec = 48.0  # Intro ~24s + Outro ~24s
+    per_chapter_sec = 74.0
+    max_cap = 8
+    if max_minutes is not None:
+        max_cap = max(1, int(math.floor(max(0.5, float(max_minutes) * 60.0 - framing_sec) / per_chapter_sec)) + 1)
+    min_need = 1
+    if min_minutes is not None:
+        min_need = max(1, int(math.ceil(max(0.0, float(min_minutes) * 60.0 - framing_sec) / per_chapter_sec)))
+    target = max(min_need, min(max_cap, len(ranked)))
+    return ranked[:target]
+
+
+def _pick_aligned_stat_player(
+    featured_players: List[Dict[str, Any]],
+    profiles: Dict[str, Dict[str, Any]],
+    receipts: List[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Strictly picks a stat/receipt proof player from `featured_players` ONLY (hard invariant:
+    zero mismatched Player X card over Player Y footage!).
+    """
+    featured_pids = {int(fp["player_id"]) for fp in featured_players if fp.get("player_id") is not None}
+    if not featured_pids:
+        return None, None
+
+    # 1) Prefer an attached receipt clip whose player_id belongs to this chapter's featured_players
+    for rc in receipts or []:
+        rc_pid = rc.get("player_id")
+        if rc_pid is not None and int(rc_pid) in featured_pids:
+            prof = profiles.get(str(int(rc_pid)))
+            if prof:
+                return prof, rc
+
+    # 2) Otherwise choose the highest-signal featured player from this exact chapter
+    cands = [profiles[str(pid)] for pid in featured_pids if str(pid) in profiles]
+    if not cands:
+        return None, None
+    cands.sort(
+        key=lambda p: (
+            -int(p.get("long_balls_lost", 0)) * 3,
+            -int(p.get("turnovers", 0)),
+            -int(p.get("pressing_recoveries", 0)),
+            -int(p.get("progressive_passes", 0)),
+        )
+    )
+    return cands[0], None
+
+
 def _validate_and_normalize_storyboard(
     parsed: Any,
     fallback_meta: Dict[str, Any],
     source: str,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    """Validates strict storyboard JSON schema and applies hard jargon + freeze guards."""
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("beats"), list) or not parsed["beats"]:
+    """Validates strict storyboard JSON schema, jargon ban list, freeze guards, and entity alignment."""
+    if not isinstance(parsed, dict):
         return False, None
 
-    clean_beats: List[Dict[str, Any]] = []
-    for idx, b in enumerate(parsed["beats"], 1):
-        if not isinstance(b, dict):
-            return False, None
-        narr = sanitize_football_narration(str(b.get("narration_text", "")))
-        if not narr:
-            return False, None
-        if find_jargon_violations(narr):
-            return False, None
+    chapters_in = parsed.get("chapters")
+    beats_in = parsed.get("beats")
+    if not isinstance(beats_in, list) and not isinstance(chapters_in, list):
+        return False, None
 
+    def _clean_beat(b: Dict[str, Any], idx: int) -> Optional[Dict[str, Any]]:
+        if not isinstance(b, dict):
+            return None
+        narr = sanitize_football_narration(str(b.get("narration_text", "")))
+        if not narr or find_jargon_violations(narr):
+            return None
         layers = [
             str(ly).strip() for ly in (b.get("visual_layers") or [])
             if str(ly).strip() in ALLOWED_VISUAL_LAYERS
@@ -110,250 +267,477 @@ def _validate_and_normalize_storyboard(
         mode = str(b.get("playback_mode", "normal_1.0x")).strip()
         if mode not in ALLOWED_PLAYBACK_MODES:
             mode = "normal_1.0x"
-        # Hard guard: never freeze without an active visual layer!
         if mode == "freeze" and not layers:
             mode = "slowmo_0.4x"
-
-        freeze_max = min(4.5, max(0.0, float(b.get("freeze_max_sec", 4.0 if mode == "freeze" else 0.0))))
+        freeze_max = min(4.5, max(0.0, float(b.get("freeze_max_sec", 4.2 if mode == "freeze" else 0.0))))
         if mode != "freeze":
             freeze_max = 0.0
-
-        clean_beats.append({
+        est_sec = float(b.get("estimated_duration_sec") or _estimate_beat_duration_sec(narr))
+        return {
             "beat_id": str(b.get("beat_id") or f"director_beat_{idx:02d}"),
+            "phase": str(b.get("phase") or "analysis"),
             "title": str(b.get("title") or f"Beat {idx}"),
             "clock": str(b.get("clock") or "11:00"),
             "t_sec": round(float(b.get("t_sec", 660.0)), 2),
             "playback_mode": mode,
             "freeze_max_sec": round(freeze_max, 2),
+            "estimated_duration_sec": round(est_sec, 2),
             "narration_text": narr,
             "visual_layers": layers,
             "focus_entities": b.get("focus_entities") if isinstance(b.get("focus_entities"), dict) else {},
+            "receipt_clip": b.get("receipt_clip"),
             "stat_backing": str(b.get("stat_backing") or ""),
             "audio_wav_path": None,
             "audio_duration_sec": None,
             "segment_duration_sec": None,
-        })
+        }
 
-    return True, {
-        "schema_version": "1.0",
+    clean_chapters: List[Dict[str, Any]] = []
+    flat_beats: List[Dict[str, Any]] = []
+    b_counter = 1
+    if isinstance(chapters_in, list) and chapters_in:
+        for c_idx, ch in enumerate(chapters_in):
+            if not isinstance(ch, dict) or not isinstance(ch.get("beats"), list):
+                return False, None
+            c_beats = []
+            for b in ch["beats"]:
+                cb = _clean_beat(b, b_counter)
+                if cb is None:
+                    return False, None
+                c_beats.append(cb)
+                flat_beats.append(cb)
+                b_counter += 1
+            clean_chapters.append({
+                "chapter_id": str(ch.get("chapter_id") or f"chapter_{c_idx:02d}"),
+                "chapter_type": str(ch.get("chapter_type") or "tactical"),
+                "title": str(ch.get("title") or f"Chapter {c_idx}"),
+                "story_id": ch.get("story_id"),
+                "start_clock": str(ch.get("start_clock") or c_beats[0]["clock"]),
+                "end_clock": str(ch.get("end_clock") or c_beats[-1]["clock"]),
+                "featured_players": ch.get("featured_players") if isinstance(ch.get("featured_players"), list) else [],
+                "estimated_duration_sec": round(sum(x["estimated_duration_sec"] for x in c_beats), 2),
+                "beats": c_beats,
+            })
+    else:
+        for b in beats_in or []:
+            cb = _clean_beat(b, b_counter)
+            if cb is None:
+                return False, None
+            flat_beats.append(cb)
+            b_counter += 1
+
+    if not flat_beats:
+        return False, None
+
+    result = {
+        "schema_version": "2.0",
         "source": source,
+        "duration_mode": str(fallback_meta.get("duration_mode", "auto")),
         "headline": sanitize_football_narration(str(parsed.get("headline") or fallback_meta.get("headline", "Tactical Breakdown"))),
         "story_arc": str(parsed.get("story_arc") or fallback_meta.get("story_arc", "")),
         "match": fallback_meta.get("match", ""),
-        "beats": clean_beats,
+        "chapters": clean_chapters,
+        "beats": flat_beats,
+        "total_estimated_duration_sec": round(sum(b["estimated_duration_sec"] for b in flat_beats), 2),
     }
+    if clean_chapters and validate_entity_stat_alignment(result):
+        return False, None
+    return True, result
 
 
 def _build_offline_director_storyboard(
     dossier: Dict[str, Any],
     enriched: Dict[str, Any],
+    min_minutes: Optional[float] = None,
+    max_minutes: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Sharp, natural Tifo / The Athletic style offline director grounded strictly in real
-    WhoScored stats, pressing classifications, passing-lane %, and counterfactual ghost math.
+    True Tifo / FourFourTwo multi-chapter offline documentary director:
+      - Intro Chapter (~24s): match tactical theme + 2D pitch overview
+      - Tactical Chapters 1..N (~70–75s each): Build-Up -> Freeze -> F+1 Consequence ->
+        What-If Ghost -> Entity-Aligned Stat/Receipt Proof
+      - Outro Chapter (~24s): head-to-head team pressing & progression verdict
     """
-    meta = enriched.get("metadata", {})
+    meta = enriched.get("metadata", {}) or dossier.get("metadata", {})
     home_name = str((meta.get("home_team") or {}).get("name", "Home"))
     away_name = str((meta.get("away_team") or {}).get("name", "Away"))
     team_names = {
         str((meta.get("home_team") or {}).get("short", "HOM")): home_name,
         str((meta.get("away_team") or {}).get("short", "AWY")): away_name,
     }
-
-    top_story = (dossier.get("top_stories") or [{}])[0]
+    team_summary = _derive_team_summary(dossier, enriched)
+    profiles = dossier.get("player_profiles") or {}
+    stories = list(dossier.get("top_stories") or [])
     pressing_list = list(enriched.get("pressing_analysis") or [])
     pass_nets = list(enriched.get("passing_networks") or [])
     ghosts = list(enriched.get("counterfactual_ghosts") or [])
-    profiles = dossier.get("player_profiles") or {}
 
-    # Pick strongest pressing trigger (prefer COUNTER_PRESS / HIGH_TRAP with named carrier)
-    best_press = next(
-        (p for p in pressing_list if p.get("press_class") == "COUNTER_PRESS"),
-        pressing_list[0] if pressing_list else None,
-    )
-    # Pick best counterfactual ghost (>= 25% drop, prefer named defender & passer)
-    best_ghost = next(
-        (g for g in ghosts if g.get("defender_name") and g.get("target_label") and g.get("prob_drop_pct", 0) >= 25),
-        ghosts[0] if ghosts else None,
-    )
-    # Pick matching passing network (preferably at the ghost's clock)
-    best_net = None
-    if best_ghost is not None:
-        best_net = next((n for n in pass_nets if n.get("clock") == best_ghost.get("clock")), None)
-    if best_net is None and pass_nets:
-        best_net = max(pass_nets, key=lambda n: n["top_options"][0]["openness_pct"])
+    selected_stories = _select_chapters_for_duration(stories, enriched, min_minutes=min_minutes, max_minutes=max_minutes)
+    if not selected_stories:
+        selected_stories = [{
+            "story_id": "story_01_fallback",
+            "arc_title": "Build-up -> Press -> Counterfactual Fix",
+            "start_clock": str((meta.get("match_clock_range") or {}).get("start_clock", "11:00")),
+            "end_clock": str((meta.get("match_clock_range") or {}).get("end_clock", "12:20")),
+            "start_sec": float((meta.get("match_clock_range") or {}).get("start_sec", 660.0)),
+            "end_sec": float((meta.get("match_clock_range") or {}).get("end_sec", 740.0)),
+            "featured_players": [],
+            "receipt_clips": [],
+        }]
 
-    # Pick a standout 90-minute stat receipt (long balls lost or high turnovers)
-    lb_standouts = sorted(
-        (v for v in profiles.values() if int(v.get("long_balls_attempted", 0)) >= 5 and int(v.get("long_balls_lost", 0)) >= 3),
-        key=lambda x: (-float(x.get("long_ball_loss_pct", 0.0)), -int(x.get("long_balls_attempted", 0))),
-    )
-    stat_player = lb_standouts[0] if lb_standouts else (
-        max(profiles.values(), key=lambda x: int(x.get("turnovers", 0))) if profiles else None
-    )
+    chapters: List[Dict[str, Any]] = []
+    flat_beats: List[Dict[str, Any]] = []
 
-    beats: List[Dict[str, Any]] = []
-
-    # Beat 1: Hook / Build-up Setup (1.4x speed)
-    s_clk = str(top_story.get("start_clock", meta.get("match_clock_range", {}).get("start_clock", "11:00")))
-    s_sec = float(top_story.get("start_sec", meta.get("match_clock_range", {}).get("start_sec", 660.0)))
-    beats.append({
-        "beat_id": "director_beat_01_setup",
-        "title": "The Tactical Picture",
-        "clock": s_clk,
-        "t_sec": round(s_sec, 2),
+    # --- INTRO CHAPTER (~24s) ---
+    home_s = team_summary["home"]
+    away_s = team_summary["away"]
+    intro_narr = sanitize_football_narration(
+        f"{home_name} against {away_name} came down to one simple question: who stayed calmer when space closed around the ball? "
+        f"Across ninety minutes, {home_name} recorded {home_s['pressing_recoveries']} ball recoveries while {away_name} fired "
+        f"{away_s['progressive_passes']} progressive passes looking to break the first line. "
+        f"Over the next {len(selected_stories)} chapters, we trace the exact triggers, mistakes, consequences, and simple tactical fixes."
+    )
+    intro_beat = {
+        "beat_id": "chapter_00_intro",
+        "phase": "intro",
+        "title": f"{home_name} vs {away_name}: The Tactical Battle",
+        "clock": str(selected_stories[0].get("start_clock", "11:00")),
+        "t_sec": round(float(selected_stories[0].get("start_sec", 660.0)), 2),
         "playback_mode": "speed_1.4x",
         "freeze_max_sec": 0.0,
-        "narration_text": sanitize_football_narration(
-            f"Watch how {home_name} and {away_name} turn one loose sequence into a battle over the middle of the pitch. "
-            f"The moment possession flips, space opens fast."
-        ),
+        "estimated_duration_sec": max(22.0, _estimate_beat_duration_sec(intro_narr, min_sec=22.0)),
+        "narration_text": intro_narr,
         "visual_layers": ["spotlight"],
         "focus_entities": {"home": home_name, "away": away_name},
-        "stat_backing": str(top_story.get("arc_title", "Possession transition")),
+        "receipt_clip": None,
+        "stat_backing": f"{home_s['pressing_recoveries']} vs {away_s['pressing_recoveries']} recoveries",
+    }
+    chapters.append({
+        "chapter_id": "chapter_00_intro",
+        "chapter_type": "intro",
+        "title": "Match Overview & Tactical Theme",
+        "story_id": None,
+        "start_clock": intro_beat["clock"],
+        "end_clock": intro_beat["clock"],
+        "featured_players": [],
+        "estimated_duration_sec": intro_beat["estimated_duration_sec"],
+        "beats": [intro_beat],
     })
+    flat_beats.append(intro_beat)
 
-    # Beat 2: Pressing Trigger & Laggard (freeze <= 4.5s)
-    if best_press is not None:
-        pt_name = team_names.get(best_press["pressing_team"], best_press["pressing_team"])
-        ct_name = team_names.get(best_press["carrier_team"], best_press["carrier_team"])
-        carrier_lbl = best_press.get("carrier_label") or f"the {ct_name} ball carrier"
-        closers = int(best_press.get("counter_press_closers", 0))
-        laggards = best_press.get("laggards") or []
-        lag_line = (
-            f" behind them, {laggards[0]['label']} is a fraction late stepping up."
-            if laggards else " leaving almost no easy outlet on the near side."
+    # --- TACTICAL CHAPTERS 1..N (~70-75s each) ---
+    for c_idx, story in enumerate(selected_stories, 1):
+        s_clk = str(story.get("start_clock", "11:00"))
+        e_clk = str(story.get("end_clock", s_clk))
+        s_sec = float(story.get("start_sec", 660.0))
+        e_sec = float(story.get("end_sec", s_sec + 30.0))
+        arc_title = str(story.get("arc_title", "Build-up -> Press -> Counterfactual Fix"))
+        featured = list(story.get("featured_players") or [])
+        receipts = list(story.get("receipt_clips") or [])
+
+        # Pair chapter with nearest pressing event, passing network, and ghost simulation
+        press_ev = pressing_list[(c_idx - 1) % len(pressing_list)] if pressing_list else None
+        net_ev = pass_nets[(c_idx - 1) % len(pass_nets)] if pass_nets else None
+        ghost_ev = (
+            next((g for g in ghosts if g.get("defender_name") and g.get("prob_drop_pct", 0) >= 25), ghosts[(c_idx - 1) % len(ghosts)])
+            if ghosts else None
         )
-        press_phrase = (
-            "immediate counter-press" if best_press["press_class"] == "COUNTER_PRESS"
-            else ("high pressing trap" if best_press["press_class"] == "HIGH_TRAP" else "mid-block drop-off")
+        # Rotate distinct ghosts across chapters when multiple exist
+        if len(ghosts) >= c_idx:
+            cand_g = ghosts[c_idx - 1]
+            if cand_g.get("prob_drop_pct", 0) >= 20:
+                ghost_ev = cand_g
+        if ghost_ev is not None and pass_nets:
+            matched_net = next((n for n in pass_nets if n.get("clock") == ghost_ev.get("clock")), None)
+            if matched_net is not None:
+                net_ev = matched_net
+
+        lead_player = featured[0] if featured else None
+        lead_name = str(lead_player["name"]) if lead_player else "the ball carrier"
+        lead_team = team_names.get(str(lead_player.get("team_short", "")), home_name) if lead_player else home_name
+
+        # Pick stat/receipt STRICTLY from this chapter's own featured_players (hard invariant!)
+        stat_prof, aligned_receipt = _pick_aligned_stat_player(featured, profiles, receipts)
+
+        ch_beats: List[Dict[str, Any]] = []
+
+        # 1) Build-Up (Cause)
+        bu_narr = sanitize_football_narration(
+            f"Let's rewind to the build-up around {lead_name}. {lead_team} wants to play forward through the center rather than clear it long, "
+            f"so the first pass has to drag the opponent's midfield line out of shape."
         )
-        beats.append({
-            "beat_id": "director_beat_02_press",
-            "title": f"{pt_name} {press_phrase.title()}",
-            "clock": str(best_press.get("clock", "11:37")),
-            "t_sec": round(float(best_press.get("t_sec", 697.0)), 2),
-            "playback_mode": "freeze",
-            "freeze_max_sec": 4.2,
-            "narration_text": sanitize_football_narration(
-                f"Here is the trigger at {best_press.get('clock', '')}: as {carrier_lbl} receives, {pt_name} snaps into an {press_phrase} "
-                f"with {max(2, closers)} defenders closing hard—{lag_line.lstrip()}"
-            ),
-            "visual_layers": ["spotlight", "press_zone", "zoom_target"],
+        ch_beats.append({
+            "beat_id": f"chapter_{c_idx:02d}_01_buildup",
+            "phase": "build_up",
+            "title": f"Chapter {c_idx}: Setting The Trap",
+            "clock": s_clk,
+            "t_sec": round(s_sec, 2),
+            "playback_mode": "normal_1.0x",
+            "freeze_max_sec": 0.0,
+            "estimated_duration_sec": max(13.0, _estimate_beat_duration_sec(bu_narr, min_sec=13.0)),
+            "narration_text": bu_narr,
+            "visual_layers": ["spotlight"],
             "focus_entities": {
-                "carrier_track_id": best_press.get("carrier_track_id"),
-                "carrier_label": carrier_lbl,
-                "pressing_team": best_press.get("pressing_team"),
-                "laggards": [lg.get("label") for lg in laggards[:2]],
+                "player_id": lead_player.get("player_id") if lead_player else None,
+                "player_name": lead_name,
             },
-            "stat_backing": f"{best_press['press_class']}: {best_press['defenders_within_12m']} defenders within 12m",
+            "receipt_clip": None,
+            "stat_backing": arc_title,
         })
 
-    # Beat 3: Open Passing Lane / Switch (slow-mo 0.4x)
-    if best_net is not None and best_net.get("top_options"):
-        opt0 = best_net["top_options"][0]
-        c_lbl = best_net.get("carrier_label") or "the ball carrier"
-        r_lbl = opt0.get("receiver_label") or "a teammate in space"
-        open_pct = int(opt0.get("openness_pct", 80))
-        dist_m = float(opt0.get("pass_distance_m", 20.0))
-        pass_desc = "a sweeping diagonal switch across the pitch" if dist_m >= 24.0 else "a crisp vertical ball into the half-space"
-        beats.append({
-            "beat_id": "director_beat_03_lane",
-            "title": "The Wide-Open Lane",
-            "clock": str(best_net.get("clock", "12:07")),
-            "t_sec": round(float(best_net.get("abs_sec", 727.0)), 2),
-            "playback_mode": "slowmo_0.4x",
-            "freeze_max_sec": 0.0,
-            "narration_text": sanitize_football_narration(
-                f"Slow it down and look at the passing window for {c_lbl}. With defenders drawn narrow, "
-                f"{pass_desc} to {r_lbl} sits {open_pct} percent open."
-            ),
-            "visual_layers": ["spotlight", "pass_network", "pass_arrow"],
-            "focus_entities": {
-                "carrier_track_id": best_net.get("carrier_track_id"),
+        # 2) Freeze Analysis (Mistake / Trigger)
+        if press_ev is not None and (c_idx % 2 == 1 or net_ev is None):
+            pt_name = team_names.get(press_ev["pressing_team"], press_ev["pressing_team"])
+            carrier_lbl = press_ev.get("carrier_label") or lead_name
+            closers = max(2, int(press_ev.get("counter_press_closers", 2)))
+            laggards = press_ev.get("laggards") or []
+            lag_txt = (
+                f" Behind the first wave, {laggards[0]['label']} hesitates a half-second and leaves the inside channel exposed."
+                if laggards else " The pressing trap snaps shut around the touchline with nowhere safe to turn."
+            )
+            fz_narr = sanitize_football_narration(
+                f"Freeze it right here. The moment {carrier_lbl} takes a heavy touch, {pt_name} triggers a press with {closers} defenders closing fast.{lag_txt}"
+            )
+            fz_layers = ["spotlight", "press_zone", "zoom_target"]
+            fz_clock = str(press_ev.get("clock", s_clk))
+            fz_sec = float(press_ev.get("t_sec", s_sec + 4.0))
+            fz_focus = {
+                "carrier_track_id": press_ev.get("carrier_track_id"),
+                "carrier_label": carrier_lbl,
+                "pressing_team": press_ev.get("pressing_team"),
+            }
+            fz_back = f"{press_ev['press_class']}: {press_ev['defenders_within_12m']} defenders within 12m"
+        elif net_ev is not None and net_ev.get("top_options"):
+            opt0 = net_ev["top_options"][0]
+            c_lbl = net_ev.get("carrier_label") or lead_name
+            r_lbl = opt0.get("receiver_label") or "a teammate in space"
+            o_pct = int(opt0.get("openness_pct", 80))
+            fz_narr = sanitize_football_narration(
+                f"Pause the play here. Because defenders pinch too narrow on the ball, {c_lbl} spots {r_lbl} completely free—a passing window sitting {o_pct} percent open right through the block."
+            )
+            fz_layers = ["spotlight", "pass_network", "zoom_target"]
+            fz_clock = str(net_ev.get("clock", s_clk))
+            fz_sec = float(net_ev.get("abs_sec", s_sec + 4.0))
+            fz_focus = {
+                "carrier_track_id": net_ev.get("carrier_track_id"),
                 "carrier_label": c_lbl,
                 "receiver_track_id": opt0.get("receiver_track_id"),
                 "receiver_label": r_lbl,
-                "openness_pct": open_pct,
-            },
-            "stat_backing": f"Passing-lane openness: {open_pct}% ({dist_m:.1f}m)",
+                "openness_pct": o_pct,
+            }
+            fz_back = f"Open lane: {o_pct}%"
+        else:
+            fz_narr = sanitize_football_narration(
+                f"Pause right at the decision point. {lead_name} faces immediate pressure and has less than a second to pick between safety and progression."
+            )
+            fz_layers = ["spotlight", "zoom_target"]
+            fz_clock, fz_sec, fz_focus, fz_back = s_clk, s_sec + 4.0, {}, arc_title
+
+        ch_beats.append({
+            "beat_id": f"chapter_{c_idx:02d}_02_freeze",
+            "phase": "freeze_analysis",
+            "title": f"Chapter {c_idx}: The Decision Point",
+            "clock": fz_clock,
+            "t_sec": round(fz_sec, 2),
+            "playback_mode": "freeze",
+            "freeze_max_sec": 4.2,
+            "estimated_duration_sec": max(15.5, _estimate_beat_duration_sec(fz_narr, min_sec=15.5)),
+            "narration_text": fz_narr,
+            "visual_layers": fz_layers,
+            "focus_entities": fz_focus,
+            "receipt_clip": None,
+            "stat_backing": fz_back,
         })
 
-    # Beat 4: Counterfactual Ghost What-If Fix (freeze <= 4.5s)
-    if best_ghost is not None:
-        d_lbl = best_ghost.get("defender_label") or "the nearest defender"
-        c_lbl = best_ghost.get("carrier_label") or "the passer"
-        t_lbl = best_ghost.get("target_label") or "the target"
-        sh_m = float(best_ghost.get("shift_distance_m", 3.5))
-        p_bef = int(best_ghost.get("lane_prob_before", 90))
-        p_aft = int(best_ghost.get("lane_prob_after", 10))
-        beats.append({
-            "beat_id": "director_beat_04_ghost",
-            "title": "The What-If Fix",
-            "clock": str(best_ghost.get("clock", "12:07")),
-            "t_sec": round(float(best_ghost.get("abs_sec", 727.0)), 2),
-            "playback_mode": "freeze",
-            "freeze_max_sec": 4.4,
-            "narration_text": sanitize_football_narration(
-                f"So how do you kill that ball? Watch the ghost shift: if {d_lbl} tucks just {sh_m:.1f} meters inside, "
-                f"{c_lbl}'s lane to {t_lbl} collapses from {p_bef} percent down to {p_aft} percent, forcing a hopeful long ball."
-            ),
-            "visual_layers": ["ghost_simulation", "pass_arrow", "zoom_target"],
-            "focus_entities": {
-                "defender_track_id": best_ghost.get("defender_track_id"),
+        # 3) Consequence (Seamless F+1 Play Resume)
+        if net_ev is not None and net_ev.get("top_options"):
+            opt0 = net_ev["top_options"][0]
+            dist_m = float(opt0.get("pass_distance_m", 18.0))
+            pass_phrase = "a sweeping switch across the pitch" if dist_m >= 24.0 else "a crisp pass into the open half-space"
+            c_lbl = net_ev.get("carrier_label") or lead_name
+            r_lbl = opt0.get("receiver_label") or "the runner"
+            cq_narr = sanitize_football_narration(
+                f"Now let the footage roll and watch the consequence. {c_lbl} takes the advantage, slipping {pass_phrase} to {r_lbl} while the defense scrambles backward to recover."
+            )
+        else:
+            cq_narr = sanitize_football_narration(
+                f"Let the play roll forward and see how costly that hesitation becomes. Once the first line gets bypassed, the entire back line is forced to retreat toward goal."
+            )
+        ch_beats.append({
+            "beat_id": f"chapter_{c_idx:02d}_03_consequence",
+            "phase": "consequence",
+            "title": f"Chapter {c_idx}: The Consequence",
+            "clock": fz_clock,
+            "t_sec": round(fz_sec + 1.0, 2),
+            "playback_mode": "slowmo_0.4x",
+            "freeze_max_sec": 0.0,
+            "estimated_duration_sec": max(13.5, _estimate_beat_duration_sec(cq_narr, min_sec=13.5)),
+            "narration_text": cq_narr,
+            "visual_layers": ["spotlight", "pass_arrow"],
+            "focus_entities": {},
+            "receipt_clip": None,
+            "stat_backing": "Seamless F+1 consequence",
+        })
+
+        # 4) What-If Ghost Fix
+        if ghost_ev is not None:
+            d_lbl = ghost_ev.get("defender_label") or "the late defender"
+            c_lbl = ghost_ev.get("carrier_label") or "the passer"
+            t_lbl = ghost_ev.get("target_label") or "the target"
+            sh_m = float(ghost_ev.get("shift_distance_m", 3.5))
+            p_bef = int(ghost_ev.get("lane_prob_before", 90))
+            p_aft = int(ghost_ev.get("lane_prob_after", 10))
+            gh_narr = sanitize_football_narration(
+                f"So how do you fix it? Watch the ghost shift: if {d_lbl} tucks just {sh_m:.1f} meters inside, "
+                f"{c_lbl}'s lane to {t_lbl} collapses from {p_bef} percent down to {p_aft} percent, turning a clean attack into a hopeful long ball."
+            )
+            gh_layers = ["ghost_simulation", "pass_arrow", "zoom_target"]
+            gh_focus = {
+                "defender_track_id": ghost_ev.get("defender_track_id"),
                 "defender_label": d_lbl,
-                "start_screen_xy": best_ghost.get("start_screen_xy"),
-                "ghost_screen_xy": best_ghost.get("ghost_screen_xy"),
+                "start_screen_xy": ghost_ev.get("start_screen_xy"),
+                "ghost_screen_xy": ghost_ev.get("ghost_screen_xy"),
                 "lane_prob_before": p_bef,
                 "lane_prob_after": p_aft,
-            },
-            "stat_backing": f"Ghost shift {sh_m:.1f}m: {p_bef}% -> {p_aft}%",
-        })
-
-    # Beat 5: Full-Match Stat Receipt (normal 1.0x)
-    if stat_player is not None:
-        p_name = str(stat_player.get("name", "The defender"))
-        p_team = str(stat_player.get("team_name", ""))
-        lb_lost = int(stat_player.get("long_balls_lost", 0))
-        lb_att = int(stat_player.get("long_balls_attempted", 0))
-        lb_pct = int(round(float(stat_player.get("long_ball_loss_pct", 0.0))))
-        if lb_att >= 5 and lb_lost >= 3:
-            stat_line = (
-                f"Zooming out to the full ninety minutes, that forced direct play matches the numbers: "
-                f"{p_name} lost {lb_lost} of {lb_att} long balls for {p_team}, giving possession straight back {lb_pct} percent of the time."
-            )
-            backing = stat_player.get("long_ball_summary", "")
+            }
+            gh_clk = str(ghost_ev.get("clock", fz_clock))
+            gh_sec = float(ghost_ev.get("abs_sec", fz_sec))
+            gh_back = f"Ghost shift {sh_m:.1f}m: {p_bef}% -> {p_aft}%"
         else:
-            tov = int(stat_player.get("turnovers", 0))
-            stat_line = (
-                f"Over the full match, that pressure told the story: {p_name} was turned over {tov} times under pressure, "
-                f"repeatedly handing momentum straight back."
+            gh_narr = sanitize_football_narration(
+                f"The tactical fix is subtle: shifting the nearest midfielder just three meters inside shuts off the central lane and forces the ball wide toward the touchline."
             )
-            backing = f"{tov} turnovers"
-        beats.append({
-            "beat_id": "director_beat_05_receipt",
-            "title": "The Match Evidence",
-            "clock": str((dossier.get("receipt_clips_index") or [{}])[0].get("clock", "12:20")),
-            "t_sec": round(float((dossier.get("receipt_clips_index") or [{}])[0].get("start_sec", 735.0)), 2),
-            "playback_mode": "normal_1.0x",
-            "freeze_max_sec": 0.0,
-            "narration_text": sanitize_football_narration(stat_line),
-            "visual_layers": ["stat_card", "heatmap_card"],
-            "focus_entities": {
-                "player_name": p_name,
-                "team_short": stat_player.get("team_short"),
-                "shirt_no": stat_player.get("shirt_no"),
-            },
-            "stat_backing": backing,
+            gh_layers = ["spotlight", "pass_arrow"]
+            gh_focus, gh_clk, gh_sec, gh_back = {}, fz_clock, fz_sec, "Lane-closing adjustment"
+
+        ch_beats.append({
+            "beat_id": f"chapter_{c_idx:02d}_04_whatif",
+            "phase": "what_if_ghost",
+            "title": f"Chapter {c_idx}: The What-If Fix",
+            "clock": gh_clk,
+            "t_sec": round(gh_sec, 2),
+            "playback_mode": "freeze",
+            "freeze_max_sec": 4.4,
+            "estimated_duration_sec": max(15.5, _estimate_beat_duration_sec(gh_narr, min_sec=15.5)),
+            "narration_text": gh_narr,
+            "visual_layers": gh_layers,
+            "focus_entities": gh_focus,
+            "receipt_clip": None,
+            "stat_backing": gh_back,
         })
 
+        # 5) Entity-Aligned Stat / Receipt Proof (STRICTLY from this chapter's featured_players!)
+        if stat_prof is not None:
+            sp_id = int(stat_prof["player_id"])
+            sp_name = str(stat_prof["name"])
+            sp_team = str(stat_prof.get("team_name", ""))
+            lb_lost = int(stat_prof.get("long_balls_lost", 0))
+            lb_att = int(stat_prof.get("long_balls_attempted", 0))
+            lb_pct = int(round(float(stat_prof.get("long_ball_loss_pct", 0.0))))
+            tov = int(stat_prof.get("turnovers", 0))
+            recov = int(stat_prof.get("pressing_recoveries", 0))
+            prog = int(stat_prof.get("progressive_passes", 0))
+            if lb_att >= 3 and lb_lost >= 2:
+                st_narr = sanitize_football_narration(
+                    f"And the match data backs up what we just watched on screen: {sp_name} lost {lb_lost} of {lb_att} long balls for {sp_team}, "
+                    f"handing possession back {lb_pct} percent of the time whenever forced to go direct."
+                )
+                st_back = str(stat_prof.get("long_ball_summary", ""))
+            elif tov >= 3:
+                st_narr = sanitize_football_narration(
+                    f"Look at {sp_name}'s full-match numbers from the same pattern: {tov} turnovers under pressure, showing why denying that easy interior outlet mattered so much."
+                )
+                st_back = f"{tov} turnovers · {stat_prof.get('pass_accuracy_pct', 0)}% pass acc"
+            else:
+                st_narr = sanitize_football_narration(
+                    f"Zooming out on {sp_name}'s match involvement confirms the trend: {prog} progressive passes and {recov} ball recoveries directly shaped how {sp_team} controlled tempo."
+                )
+                st_back = f"{prog} prog passes · {recov} recoveries"
+
+            rc_clk = str(aligned_receipt["clock"]) if aligned_receipt else e_clk
+            rc_sec = float(aligned_receipt["start_sec"]) if aligned_receipt else e_sec
+            ch_beats.append({
+                "beat_id": f"chapter_{c_idx:02d}_05_receipt",
+                "phase": "stat_receipt",
+                "title": f"Chapter {c_idx}: {sp_name}'s Match Proof",
+                "clock": rc_clk,
+                "t_sec": round(rc_sec, 2),
+                "playback_mode": "normal_1.0x",
+                "freeze_max_sec": 0.0,
+                "estimated_duration_sec": max(14.0, _estimate_beat_duration_sec(st_narr, min_sec=14.0)),
+                "narration_text": st_narr,
+                "visual_layers": ["stat_card", "heatmap_card"],
+                "focus_entities": {
+                    "player_id": sp_id,
+                    "player_name": sp_name,
+                    "team_short": stat_prof.get("team_short"),
+                    "shirt_no": stat_prof.get("shirt_no"),
+                },
+                "receipt_clip": aligned_receipt,
+                "stat_backing": st_back,
+            })
+
+        chapters.append({
+            "chapter_id": f"chapter_{c_idx:02d}_{story.get('story_id', 'seq')}",
+            "chapter_type": "tactical",
+            "title": f"Chapter {c_idx}: {arc_title}",
+            "story_id": story.get("story_id"),
+            "start_clock": s_clk,
+            "end_clock": e_clk,
+            "featured_players": featured,
+            "estimated_duration_sec": round(sum(b["estimated_duration_sec"] for b in ch_beats), 2),
+            "beats": ch_beats,
+        })
+        flat_beats.extend(ch_beats)
+
+    # --- OUTRO / TACTICAL VERDICT (~24s) ---
+    outro_narr = sanitize_football_narration(
+        f"Put it all together and the verdict is clear. {home_name} finished at {home_s['pass_accuracy_pct']:.0f} percent pass accuracy with "
+        f"{home_s['progressive_passes']} progressive passes and {home_s['pressing_recoveries']} recoveries, while {away_name} posted "
+        f"{away_s['pass_accuracy_pct']:.0f} percent accuracy, {away_s['progressive_passes']} progressive balls, and {away_s['long_balls_lost']} lost long balls. "
+        f"In games decided by tiny spaces, one three-meter shift changes everything."
+    )
+    outro_beat = {
+        "beat_id": "chapter_99_outro",
+        "phase": "outro",
+        "title": "The Tactical Verdict",
+        "clock": str(selected_stories[-1].get("end_clock", "12:23")),
+        "t_sec": round(float(selected_stories[-1].get("end_sec", 738.0)), 2),
+        "playback_mode": "normal_1.0x",
+        "freeze_max_sec": 0.0,
+        "estimated_duration_sec": max(22.0, _estimate_beat_duration_sec(outro_narr, min_sec=22.0)),
+        "narration_text": outro_narr,
+        "visual_layers": ["spotlight"],
+        "focus_entities": {"home_summary": home_s, "away_summary": away_s},
+        "receipt_clip": None,
+        "stat_backing": f"{home_s['pass_accuracy_pct']:.0f}% vs {away_s['pass_accuracy_pct']:.0f}% pass accuracy",
+    }
+    chapters.append({
+        "chapter_id": "chapter_99_outro",
+        "chapter_type": "outro",
+        "title": "Final Tactical Verdict",
+        "story_id": None,
+        "start_clock": outro_beat["clock"],
+        "end_clock": outro_beat["clock"],
+        "featured_players": [],
+        "estimated_duration_sec": outro_beat["estimated_duration_sec"],
+        "beats": [outro_beat],
+    })
+    flat_beats.append(outro_beat)
+
+    dur_mode = "auto" if (min_minutes is None and max_minutes is None) else f"{min_minutes or 'auto'}-{max_minutes or 'auto'}m"
+    total_est = round(sum(b["estimated_duration_sec"] for b in flat_beats), 2)
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "source": "offline_tifo_director",
-        "headline": f"How Space, Pressing & One Missing Shift Decided This {home_name} vs {away_name} Sequence",
-        "story_arc": str(top_story.get("arc_title", "Build-up -> Press -> Counterfactual Fix")),
+        "duration_mode": dur_mode,
+        "headline": f"Inside {home_name} vs {away_name}: The Pressing Traps, Open Lanes & Shifts That Decided It",
+        "story_arc": f"{len(selected_stories)}-chapter tactical documentary",
         "match": f"{home_name} vs {away_name}",
-        "beats": beats,
+        "team_summary": team_summary,
+        "chapters": chapters,
+        "beats": flat_beats,
+        "total_estimated_duration_sec": total_est,
     }
 
 
@@ -364,13 +748,15 @@ def generate_director_storyboard(
     force_regenerate: bool = False,
     dotenv_path: Optional[Path] = None,
     api_key: Optional[str] = None,
+    min_minutes: Optional[float] = None,
+    max_minutes: Optional[float] = None,
     max_retries: int = 3,
     base_backoff_sec: float = 1.0,
 ) -> Dict[str, Any]:
     """
-    Produces a broadcast-grade `director_storyboard.json` (1 live `gemini-2.5-flash` call
-    via `.env` `PASS3_GEMINI_API_KEY`, cached to disk so re-runs cost `0` API calls).
-    Falls back cleanly to the natural-English offline director when no key is set.
+    Produces a dynamic multi-chapter `director_storyboard.json` (1 live `gemini-2.5-flash`
+    call via `.env` `PASS3_GEMINI_API_KEY`, cached to disk so re-runs cost `0` API calls).
+    Falls back cleanly to the natural-English offline multi-chapter director when unset.
     """
     dossier_p = Path(dossier_path)
     enriched_p = Path(enriched_path)
@@ -387,51 +773,56 @@ def generate_director_storyboard(
 
     dossier = json.loads(dossier_p.read_text(encoding="utf-8"))
     enriched = json.loads(enriched_p.read_text(encoding="utf-8"))
-    meta = enriched.get("metadata", {})
+    meta = enriched.get("metadata", {}) or dossier.get("metadata", {})
     home_name = str((meta.get("home_team") or {}).get("name", "Home"))
     away_name = str((meta.get("away_team") or {}).get("name", "Away"))
+    dur_mode = "auto" if (min_minutes is None and max_minutes is None) else f"{min_minutes or 'auto'}-{max_minutes or 'auto'}m"
+    selected = _select_chapters_for_duration(list(dossier.get("top_stories") or []), enriched, min_minutes, max_minutes)
     fallback_meta = {
         "match": f"{home_name} vs {away_name}",
-        "headline": f"{home_name} vs {away_name}: Tactical Story",
-        "story_arc": str((dossier.get("top_stories") or [{}])[0].get("arc_title", "")),
+        "headline": f"{home_name} vs {away_name}: Tactical Documentary",
+        "story_arc": f"{len(selected)}-chapter tactical documentary",
+        "duration_mode": dur_mode,
     }
 
     eff_key = api_key if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
     if eff_key:
-        # Compact structured facts only (keeps token footprint tiny!)
         compact_facts = {
             "match": fallback_meta["match"],
-            "top_story": (dossier.get("top_stories") or [{}])[0],
-            "pressing_events": (enriched.get("pressing_analysis") or [])[:3],
-            "passing_networks": (enriched.get("passing_networks") or [])[:3],
-            "counterfactual_ghosts": (enriched.get("counterfactual_ghosts") or [])[:2],
-            "standout_stats": [
+            "team_summary": _derive_team_summary(dossier, enriched),
+            "stories": [
                 {
-                    "name": v["name"],
-                    "team": v["team_name"],
-                    "long_ball_summary": v["long_ball_summary"],
-                    "turnovers": v["turnovers"],
-                    "pressing_recoveries": v["pressing_recoveries"],
-                    "pass_accuracy_pct": v["pass_accuracy_pct"],
+                    "story_id": st.get("story_id"),
+                    "arc_title": st.get("arc_title"),
+                    "start_clock": st.get("start_clock"),
+                    "end_clock": st.get("end_clock"),
+                    "featured_players": st.get("featured_players", []),
+                    "receipt_clips": st.get("receipt_clips", []),
                 }
-                for v in sorted(dossier.get("player_profiles", {}).values(), key=lambda x: -x.get("long_balls_lost", 0))[:5]
+                for st in selected
             ],
+            "pressing_events": (enriched.get("pressing_analysis") or [])[:5],
+            "passing_networks": (enriched.get("passing_networks") or [])[:5],
+            "counterfactual_ghosts": (enriched.get("counterfactual_ghosts") or [])[:4],
         }
         prompt = (
-            "You are a sharp football tactical analyst writing narration in The Athletic / Tifo style.\n"
-            "Write a 4-to-5 beat video storyboard JSON grounded ONLY in these verified match facts:\n"
+            "You are a lead tactical documentary writer (Tifo Football / FourFourTwo / The Athletic style).\n"
+            f"Write a rich multi-chapter JSON storyboard ({len(selected)} tactical chapters + Intro + Outro) "
+            "explaining cause -> mistake -> consequence -> tactical fix, grounded ONLY in these verified facts:\n"
             f"{json.dumps(compact_facts, ensure_ascii=False)}\n\n"
             "STRICT RULES:\n"
             "1. HARD BAN LIST: NEVER write 'units', 'pitch units', 'Minute MM:SS', 'TRACK', 'ST<id>', or 'seg='. "
-            "Use natural football phrasing ('a sweeping diagonal switch across the pitch', 'into the half-space').\n"
-            "2. Keep each beat's narration_text to 1-2 crisp, engaging sentences explaining WHY it happened "
-            "(trigger -> mistake/laggard -> open lane -> ghost what-if fix -> real match stat).\n"
-            "3. playback_mode MUST be one of: speed_1.4x, normal_1.0x, slowmo_0.4x, freeze (freeze max 4.5s and ONLY with visual_layers).\n"
-            "4. visual_layers entries MUST come from: spotlight, pass_network, pass_arrow, press_zone, ghost_simulation, stat_card, heatmap_card, zoom_target.\n\n"
-            "Return ONLY valid JSON:\n"
-            '{"headline":"...","story_arc":"...","beats":[{"beat_id":"...","title":"...","clock":"MM:SS","t_sec":697.0,'
-            '"playback_mode":"freeze","freeze_max_sec":4.2,"narration_text":"...","visual_layers":["spotlight","press_zone"],'
-            '"focus_entities":{},"stat_backing":"..."}]}'
+            "Use vivid, conversational football English.\n"
+            "2. ENTITY ALIGNMENT (CRITICAL): Inside every tactical chapter, any `stat_card`, `heatmap_card`, or `receipt_clip` "
+            "beat MUST set `focus_entities.player_id` to a player inside THAT chapter's `featured_players`.\n"
+            "3. Each tactical chapter follows: build_up -> freeze_analysis (<=4.2s) -> consequence (slowmo_0.4x) -> "
+            "what_if_ghost (<=4.4s) -> stat_receipt (normal_1.0x).\n"
+            "4. playback_mode MUST be one of: speed_1.4x, normal_1.0x, slowmo_0.4x, freeze (freeze max 4.5s and ONLY with visual_layers).\n"
+            "5. visual_layers entries MUST come from: spotlight, pass_network, pass_arrow, press_zone, ghost_simulation, stat_card, heatmap_card, zoom_target.\n\n"
+            'Return ONLY valid JSON: {"headline":"...","story_arc":"...","chapters":[{"chapter_id":"...","chapter_type":"intro|tactical|outro",'
+            '"title":"...","story_id":"...","featured_players":[{"player_id":123,"name":"..."}],"beats":[{"beat_id":"...","phase":"...",'
+            '"title":"...","clock":"MM:SS","t_sec":697.0,"playback_mode":"freeze","freeze_max_sec":4.2,"narration_text":"...",'
+            '"visual_layers":["spotlight","press_zone"],"focus_entities":{},"stat_backing":"..."}]}]}'
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={eff_key}"
         payload = {
@@ -440,7 +831,7 @@ def generate_director_storyboard(
         }
         for attempt in range(max(1, int(max_retries))):
             try:
-                resp = requests.post(url, json=payload, timeout=45)
+                resp = requests.post(url, json=payload, timeout=60)
                 if resp.status_code in (429, 500, 502, 503, 504):
                     if attempt + 1 < max_retries:
                         time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
@@ -454,19 +845,33 @@ def generate_director_storyboard(
                 if ok and clean_sb is not None:
                     target_out.parent.mkdir(parents=True, exist_ok=True)
                     target_out.write_text(json.dumps(clean_sb, indent=2, ensure_ascii=False), encoding="utf-8")
-                    logger.info("[Director] Saved live Gemini storyboard (%d beats) -> %s", len(clean_sb["beats"]), target_out)
+                    logger.info(
+                        "[Director] Saved live Gemini documentary (%d chapters, %d beats, ~%.1f min) -> %s",
+                        len(clean_sb["chapters"]),
+                        len(clean_sb["beats"]),
+                        clean_sb["total_estimated_duration_sec"] / 60.0,
+                        target_out,
+                    )
                     return clean_sb
             except Exception as exc:
                 logger.warning("[Director] Live call error (attempt %d/%d): %s", attempt + 1, max_retries, exc)
                 if attempt + 1 < max_retries:
                     time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
     else:
-        logger.warning("[Director] PASS3_GEMINI_API_KEY not configured; using natural-English offline director.")
+        logger.warning("[Director] PASS3_GEMINI_API_KEY not configured; using natural-English offline documentary director.")
 
-    sb = _build_offline_director_storyboard(dossier, enriched)
+    sb = _build_offline_director_storyboard(dossier, enriched, min_minutes=min_minutes, max_minutes=max_minutes)
+    align_errs = validate_entity_stat_alignment(sb)
+    assert not align_errs, f"Offline director entity-alignment bug: {align_errs}"
     target_out.parent.mkdir(parents=True, exist_ok=True)
     target_out.write_text(json.dumps(sb, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("[Director] Saved offline storyboard (%d beats) -> %s", len(sb["beats"]), target_out)
+    logger.info(
+        "[Director] Saved offline documentary (%d chapters, %d beats, ~%.1f min) -> %s",
+        len(sb["chapters"]),
+        len(sb["beats"]),
+        sb["total_estimated_duration_sec"] / 60.0,
+        target_out,
+    )
     return sb
 
 
@@ -505,10 +910,12 @@ def synthesize_storyboard_audio(
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Broadcast-Quality AI Tactical Director (Milestone B4)")
+    ap = argparse.ArgumentParser(description="Dynamic Long-Form AI Tactical Documentary Director (Milestones B4 & V3)")
     ap.add_argument("--dossier", default="output/screen_rec_171709_v13_prod/match_dossier.json")
     ap.add_argument("--enriched", default="output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--min-minutes", type=float, default=None)
+    ap.add_argument("--max-minutes", type=float, default=None)
     ap.add_argument("--synth-tts", action="store_true")
     ap.add_argument("--audio-dir", default=None)
     ap.add_argument("--voice", default="bm_george")
@@ -516,7 +923,14 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     out_p = Path(args.out) if args.out else (Path(args.enriched).parent / "director_storyboard.json")
-    generate_director_storyboard(args.dossier, args.enriched, out_path=out_p, force_regenerate=args.force)
+    generate_director_storyboard(
+        args.dossier,
+        args.enriched,
+        out_path=out_p,
+        force_regenerate=args.force,
+        min_minutes=args.min_minutes,
+        max_minutes=args.max_minutes,
+    )
     if args.synth_tts:
-        aud_dir = Path(args.audio_dir) if args.audio_dir else (out_p.parent / "director_audio")
-        synthesize_storyboard_audio(out_p, aud_dir, voice=args.voice)
+        audio_dir = Path(args.audio_dir) if args.audio_dir else (out_p.parent / "director_audio")
+        synthesize_storyboard_audio(out_p, audio_dir, voice=args.voice)

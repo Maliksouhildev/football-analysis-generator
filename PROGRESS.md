@@ -307,3 +307,15 @@
   - Unit tests (`tests/test_director_v2_remotion.py` + all 6 prior suites): **`60/60` passing (`3.015s`)**.
   - Pre-flight audit: `passed=true`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `dead_freezes=0`, `generic_pills=0`, `max_concurrent_pills=2`.
   - Synced `DirectorBeatView.tsx` to `remotion-server` & container, `tsc --noEmit` `0` errors, `/app/build` rebuilt (`exit 0`).
+
+## Milestone V3: Dynamic Long-Form Tactical Documentary Director (6+ Min Capable & Entity-Aligned)
+- **Dynamic Multi-Chapter Documentary (`vision_pipeline/tactical_director.py`, `match_story_finder.py`)**:
+  - Removed hardcoded 5-beat / ~60s ceiling and added `--min-minutes` / `--max-minutes` (default `auto`).
+  - Produces Tifo / FourFourTwo chapter structure: **Intro (`~24s`)** -> **Tactical Chapters `1..N` (`~70-75s` each: `build_up -> freeze_analysis -> consequence -> what_if_ghost -> stat_receipt`)** -> **Outro / Tactical Verdict (`~24s`)** backed by new `compute_team_comparison_summary()` in `match_story_finder.py` (passing accuracy, progressive passes, pressing recoveries, long balls lost).
+  - Real `v13_prod` multi-story dossier scales dynamically to **`7 chapters` (Intro + 5 tactical + Outro), `27 beats`, `~7.3 min`** (`output/screen_rec_171709_v13_prod/director_documentary_v3.json`); shorter 2-story clip fixture scales dynamically to **`4 chapters`, `12 beats`, `~3.4 min`**.
+- **Hard Entity-to-Footage Alignment (`validate_entity_stat_alignment`, `_pick_aligned_stat_player`)**:
+  - Every `stat_card`, `heatmap_card`, and `receipt_clip` inside a tactical chapter MUST carry a `player_id` present in that chapter's `featured_players` (zero mismatched Player X cards over Player Y footage).
+- **Conversational Commentary & Zero Jargon**:
+  - Upgraded both live `gemini-2.5-flash` prompt (`PASS3_GEMINI_API_KEY`) and offline documentary director to follow `cause -> mistake -> consequence -> tactical fix` with `0` jargon violations (`"units"`, `"pitch units"`, `"Minute MM:SS"`, `"TRACK"`, `"ST<id>"`).
+- **Verification**:
+  - Unit tests (`tests/test_tactical_brain.py` + all 6 prior suites): **`61/61` passing (`3.062s`)**.

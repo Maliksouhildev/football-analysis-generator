@@ -1,5 +1,6 @@
 """Unit tests for Milestone B2: Data-First Match Intelligence, Story Finder, Heatmaps & Receipt Clips."""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ from vision_pipeline.tactical_director import (
     find_jargon_violations,
     generate_director_storyboard,
     sanitize_football_narration,
+    validate_entity_stat_alignment,
 )
 
 REAL_WS_JSON = Path("output/el_clasico_1993934/whoscored_raw_1993934.json")
@@ -270,6 +272,52 @@ class TestTacticalBrain(unittest.TestCase):
                 sb2 = generate_director_storyboard(dos_p, enr_p, out_path=sb_p, api_key="never-called-key")
             mock_post.assert_not_called()
             self.assertEqual(sb2["beats"][0]["beat_id"], sb["beats"][0]["beat_id"])
+
+    def test_v3_dynamic_6min_documentary_entity_alignment_and_zero_jargon(self):
+        from unittest import mock
+
+        dos_p = Path("output/screen_rec_171709_v13_prod/match_dossier.json")
+        enr_p = Path("output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
+        if not (dos_p.is_file() and enr_p.is_file()):
+            self.skipTest("v13_prod dossier/enriched outputs not present")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Multi-story full match dossier (auto mode) -> >= 6 min, >= 4 tactical chapters + Intro + Outro
+            sb_long_p = Path(td) / "doc_long.json"
+            with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
+                sb_long = generate_director_storyboard(dos_p, enr_p, out_path=sb_long_p, api_key="")
+            tactical_chs = [c for c in sb_long["chapters"] if c["chapter_type"] == "tactical"]
+            self.assertEqual(sb_long["chapters"][0]["chapter_type"], "intro")
+            self.assertEqual(sb_long["chapters"][-1]["chapter_type"], "outro")
+            self.assertGreaterEqual(len(tactical_chs), 4)
+            self.assertGreaterEqual(sb_long["total_estimated_duration_sec"], 360.0)
+            self.assertEqual(validate_entity_stat_alignment(sb_long), [])
+            for b in sb_long["beats"]:
+                self.assertEqual(find_jargon_violations(b["narration_text"]), [], f"Jargon in: {b['narration_text']}")
+
+            # 2) Explicit mismatched stat_card MUST be caught by entity alignment guard
+            tampered = json.loads(json.dumps(sb_long))
+            for ch in tampered["chapters"]:
+                if ch["chapter_type"] == "tactical":
+                    for b in ch["beats"]:
+                        if "stat_card" in (b.get("visual_layers") or []):
+                            b["focus_entities"]["player_id"] = 999999999
+                            break
+                    break
+            self.assertGreaterEqual(len(validate_entity_stat_alignment(tampered)), 1)
+
+            # 3) Shorter 2-story clip fixture scales dynamically down to 2 tactical chapters (~2.5-3.5 min)
+            dos_short = json.loads(dos_p.read_text(encoding="utf-8"))
+            dos_short["top_stories"] = dos_short["top_stories"][:2]
+            dos_short_p = Path(td) / "dossier_short.json"
+            dos_short_p.write_text(json.dumps(dos_short), encoding="utf-8")
+            sb_short_p = Path(td) / "doc_short.json"
+            with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
+                sb_short = generate_director_storyboard(dos_short_p, enr_p, out_path=sb_short_p, api_key="")
+            tactical_short = [c for c in sb_short["chapters"] if c["chapter_type"] == "tactical"]
+            self.assertEqual(len(tactical_short), 2)
+            self.assertEqual(validate_entity_stat_alignment(sb_short), [])
+            self.assertLess(sb_short["total_estimated_duration_sec"], 260.0)
 
 
 if __name__ == "__main__":
