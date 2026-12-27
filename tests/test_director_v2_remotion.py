@@ -10,9 +10,12 @@ import unittest
 from scripts.run_director_v2_breakdown import run_preflight_audit
 from vision_pipeline.director_remotion_builder import (
     _compact_last_name_label,
+    _tokenize_caption_text,
     apply_pill_cap_and_repulsion,
     build_director_v2_remotion_payload,
+    clamp_zoom_centroid,
     compute_max_post_freeze_overlap_sec,
+    detect_lower_third_collision,
     is_generic_role_label,
 )
 
@@ -158,6 +161,47 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
         self.assertGreaterEqual(len(what_if_chapters), 1)
         # (b) 0 duplicate post-freeze source spans > 2.0s
         self.assertLessEqual(compute_max_post_freeze_overlap_sec(payload["segments"], fps=30.0), 2.0)
+
+    def test_t2_zoom_clamp_caption_spacing_and_lower_third_lift(self) -> None:
+        # 1) Zoom centroid clamping strictly within [18%, 82%]
+        self.assertEqual(clamp_zoom_centroid(2.0, 99.0), (18.0, 82.0))
+        self.assertEqual(clamp_zoom_centroid(-10.0, 120.0), (18.0, 82.0))
+        self.assertEqual(clamp_zoom_centroid(51.2, 48.7), (51.2, 48.7))
+
+        # 2) Zero concatenated caption tokens (em-dash split, hyphen preserved)
+        toks = _tokenize_caption_text("immediate counter-press with 3 defenders hard—behind them, Valverde runs.")
+        self.assertIn("counter-press", toks)
+        self.assertIn("hard", toks)
+        self.assertIn("behind", toks)
+        self.assertTrue(all("—" not in t and "–" not in t for t in toks))
+        self.assertFalse(any("hardbehind" in t.lower() or "immediatecounter" in t.lower() for t in toks))
+
+        # 3) Empirical lower-third lift detection on real 11:51-12:04 clip (51.0..64.0s)
+        raw_video = Path(r"F:\screenshots\Screen Recording 2026-12-01 171709.mp4")
+        if raw_video.is_file():
+            hit_lt, lift_px = detect_lower_third_collision(raw_video, start_sec=51.0, duration_sec=13.0)
+            self.assertTrue(hit_lt, "Expected DAZN lower-third banner detection on 11:51-12:04")
+            self.assertGreaterEqual(lift_px, 100)
+            clean_lt, clean_lift = detect_lower_third_collision(raw_video, start_sec=12.0, duration_sec=8.0)
+            self.assertFalse(clean_lt)
+            self.assertEqual(clean_lift, 0)
+
+        # 4) Verify payload zoomTarget clamping + non-concatenated subtitle tokens
+        run_dir = Path("output/screen_rec_171709_v13_prod")
+        if (run_dir / "director_storyboard.json").is_file():
+            payload = build_director_v2_remotion_payload(run_dir=run_dir, raw_video_path=raw_video, extract_media=False)
+            for seg in payload["segments"]:
+                zt = seg["director_data"].get("zoomTarget")
+                if zt:
+                    self.assertTrue(18.0 <= zt["xPct"] <= 82.0)
+                    self.assertTrue(18.0 <= zt["yPct"] <= 82.0)
+                    self.assertAlmostEqual(zt["maxScale"], 1.40, places=2)
+            for sub in payload["subtitles"]:
+                w = sub["word"]
+                self.assertNotIn("—", w)
+                self.assertNotIn("–", w)
+                self.assertNotIn("IMMEDIATECOUNTER", w)
+                self.assertNotIn("COUNTER-PRESSWITH", w)
 
 
 if __name__ == "__main__":

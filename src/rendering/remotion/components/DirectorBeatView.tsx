@@ -7,6 +7,7 @@ import {
   interpolate,
   OffthreadVideo,
   Sequence,
+  spring,
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
@@ -75,6 +76,7 @@ export interface DirectorBeatSegmentData {
   visualLayers: string[];
   chapterBannerPosition?: 'top-center';
   chapterBannerDurationSec?: number;
+  captionBottomOffsetPx?: number;
   chapterTimeline?: ChapterTimelineSpec;
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
@@ -211,30 +213,33 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
       )
     : 0;
 
-  // Subtle Ken Burns zoom strictly during Phase B freeze (clamped so no black edges reveal)
+  // Smooth spring-zoom 1.0 -> 1.40x during Phase B freeze (clamped [18%, 82%]), easing back to 1.0 on Phase C resume
   let zoomScale = 1.0;
   let tx = 0;
   let ty = 0;
-  if (layers.has('zoom_target') && data.zoomTarget && hasFreezePhase) {
-    const targetScale = Math.min(1.09, Math.max(1.02, data.zoomTarget.maxScale ?? 1.07));
-    const zpIn = interpolate(frame, [freezeStartF, freezeStartF + Math.min(28, Math.max(12, maxFreezeF))], [0, 1], {
+  if (hasFreezePhase && data.zoomTarget) {
+    const targetScale = Math.min(1.42, Math.max(1.05, data.zoomTarget.maxScale ?? 1.40));
+    const clampedFx = Math.max(18, Math.min(82, data.zoomTarget.xPct));
+    const clampedFy = Math.max(18, Math.min(82, data.zoomTarget.yPct));
+    const zoomInSpring = spring({
+      frame: Math.max(0, frame - freezeStartF),
+      fps,
+      config: { damping: 16, stiffness: 90, mass: 0.9 },
+    });
+    const zoomIn = frame >= freezeStartF ? Math.min(1, zoomInSpring) : 0;
+    const zoomOut = interpolate(frame, [freezeEndF - 6, freezeEndF + 22], [1, 0], {
       extrapolateLeft: 'clamp',
       extrapolateRight: 'clamp',
       easing: Easing.inOut(Easing.cubic),
     });
-    const zpOut = interpolate(frame, [freezeEndF - 6, freezeEndF + 18], [1, 0], {
-      extrapolateLeft: 'clamp',
-      extrapolateRight: 'clamp',
-      easing: Easing.inOut(Easing.cubic),
-    });
-    zoomScale = 1.0 + (targetScale - 1.0) * zpIn * zpOut;
-    const txMax = (width * (zoomScale - 1.0)) * 0.5;
-    const tyMax = (height * (zoomScale - 1.0)) * 0.5;
-    const dx = ((data.zoomTarget.xPct - 50) / 100) * width;
-    const dy = ((data.zoomTarget.yPct - 50) / 100) * height;
-    const wPan = Math.min(1, (zoomScale - 1) / 0.14);
-    tx = Math.max(-txMax, Math.min(txMax, -dx * wPan));
-    ty = Math.max(-tyMax, Math.min(tyMax, -dy * wPan));
+    zoomScale = 1.0 + (targetScale - 1.0) * zoomIn * zoomOut;
+    const txMax = width * (zoomScale - 1.0) * 0.5;
+    const tyMax = height * (zoomScale - 1.0) * 0.5;
+    const dx = ((clampedFx - 50) / 100) * width;
+    const dy = ((clampedFy - 50) / 100) * height;
+    const panProgress = Math.min(1, (zoomScale - 1.0) / Math.max(0.05, targetScale - 1.0));
+    tx = Math.max(-txMax, Math.min(txMax, -dx * panProgress));
+    ty = Math.max(-tyMax, Math.min(tyMax, -dy * panProgress));
   }
 
   // Spotlight vignette when focal players exist (minimal rings in Phase A build-up, focused in Phase B)
@@ -386,30 +391,30 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                     transform: 'translate(-50%, 0)',
                     display: 'inline-flex',
                     alignItems: 'center',
-                    gap: 6,
-                    padding: '4px 10px',
+                    gap: 7,
+                    padding: '5px 13px',
                     borderRadius: 999,
-                    background: 'rgba(11,18,32,0.88)',
-                    border: `1.5px solid ${col}`,
+                    background: 'rgba(8,13,24,0.94)',
+                    border: `2px solid ${col}`,
                     color: '#F8FAFC',
                     fontFamily: 'Inter, system-ui, sans-serif',
                     fontWeight: 800,
-                    fontSize: 12,
+                    fontSize: 15,
                     letterSpacing: '0.06em',
                     whiteSpace: 'nowrap',
-                    boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+                    boxShadow: '0 8px 22px rgba(0,0,0,0.58)',
                   }}
                 >
                   {sNo ? (
                     <span
                       style={{
-                        minWidth: 19,
-                        height: 19,
-                        padding: '0 4px',
+                        minWidth: 23,
+                        height: 23,
+                        padding: '0 5px',
                         borderRadius: '50%',
                         background: col,
                         color: '#0B1220',
-                        fontSize: 11,
+                        fontSize: 13,
                         fontWeight: 900,
                         display: 'inline-flex',
                         alignItems: 'center',
@@ -419,7 +424,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                       {sNo}
                     </span>
                   ) : (
-                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: col }} />
+                    <span style={{ width: 9, height: 9, borderRadius: '50%', background: col }} />
                   )}
                   <span>{pill.label}</span>
                 </div>

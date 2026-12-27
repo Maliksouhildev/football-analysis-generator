@@ -342,3 +342,16 @@
   - Added `is_player_mentioned_in_narration()` suppressing silent decorative player pills on opening/setup/transition shots (`unmentioned_decorative_pills=0`) unless explicitly named in narration or part of an active ball/press/pass/ghost trigger.
 - **Verification**:
   - Unit tests (`tests/test_tactical_brain.py`, `tests/test_director_v2_remotion.py` + all 5 prior suites): **`62/62` passing (`5.518s`)**.
+
+## Milestone T2: Broadcast Tactical Zoom, Mobile-Legible Overlays & Lower-Third Safe Captions
+- **Dynamic Freeze-Frame Tactical Zoom (`1.40x`, `DirectorBeatView.tsx`, `director_remotion_builder.py`)**:
+  - Added `clamp_zoom_centroid()` clamping focus centroids strictly within `[18%, 82%]` across `press_zone`, `pass_network`, and `ghost_simulation` freeze beats.
+  - Upgraded shared viewport container in `DirectorBeatView.tsx` to smoothly spring-zoom `1.0 -> 1.40x` during Phase B Tactical/What-If freezes and ease back to `1.0x` on Phase C `F+1` resume (zero black borders).
+- **Mobile-Legible Overlays (+20%) & Caption Spacing Fix (`DirectorBeatView.tsx`, `PassNetworkOverlay.tsx`, `GhostCounterfactualOverlay.tsx`, `DynamicSubtitles.tsx`)**:
+  - Scaled player pill, pass `%`, carrier badge, and ghost label typography up ~20% with crisp high-contrast dark glass backdrops (`rgba(8, 13, 24, 0.94)`).
+  - Fixed caption concatenation (`"IMMEDIATECOUNTER-PRESS"`) via `_tokenize_caption_text()` (splits em/en dashes, preserves hyphenated football terms), `columnGap: 16px` / `rowGap: 8px`, and `popScale` capped at `1.12`.
+- **Broadcast Lower-Third Graphic Avoidance (`detect_lower_third_collision()`, `DynamicSubtitles.tsx`, `TacticalMasterclass.tsx`)**:
+  - Empirically measured the DAZN scoreboard banner on `11:55-12:04` (`green < 0.88`, `std >= 32.0`, `bright >= 0.055` or `edges >= 0.020`) and wired per-segment `captionBottomOffsetPx` (`132px` lift) into `DynamicSubtitles.liftWindows` so captions glide smoothly above TV graphics.
+- **Verification**:
+  - Unit tests (`tests/test_director_v2_remotion.py` + all 6 prior suites): **`63/63` passing**.
+  - Synced `DirectorBeatView.tsx`, `PassNetworkOverlay.tsx`, `GhostCounterfactualOverlay.tsx`, `DynamicSubtitles.tsx`, and `TacticalMasterclass.tsx` to `remotion-server` & `cursor-mikow-remotion`; `tsc --noEmit` **`0` errors across all 6 files**; `/app/build` rebuilt (`exit 0`).

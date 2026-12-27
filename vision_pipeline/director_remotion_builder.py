@@ -45,6 +45,62 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(v)))
 
 
+def clamp_zoom_centroid(x_pct: float, y_pct: float, lo: float = 18.0, hi: float = 82.0) -> Tuple[float, float]:
+    """Clamps tactical freeze zoom focus centroid strictly inside [18%, 82%] so edges never show black bars."""
+    return round(_clamp(x_pct, lo, hi), 2), round(_clamp(y_pct, lo, hi), 2)
+
+
+def detect_lower_third_collision(
+    raw_video_path: Path,
+    start_sec: float,
+    duration_sec: float,
+    sample_step_sec: float = 1.0,
+    lift_px: int = 132,
+) -> Tuple[bool, int]:
+    """
+    Scans the center bottom 18% strip (`y: 82%..99%, x: 28%..72%`) across a beat clip
+    for high-contrast broadcast scoreboard / lower-third banners (e.g., DAZN graphic
+    on `11:55-12:04`). Returns `(has_collision, caption_bottom_offset_px)`.
+    """
+    if not raw_video_path.is_file() or duration_sec <= 0.1:
+        return False, 0
+    try:
+        import cv2
+    except Exception:
+        return False, 0
+
+    cap = cv2.VideoCapture(str(raw_video_path))
+    if not cap.isOpened():
+        return False, 0
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    max_t = max(0.0, (total_f / max(1.0, fps)) - 0.2)
+
+    hit_count = 0
+    t = max(0.0, float(start_sec))
+    end_t = min(max_t, float(start_sec) + float(duration_sec))
+    while t <= end_t + 1e-6:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        h, w = frame.shape[:2]
+        roi = frame[int(h * 0.82):int(h * 0.99), int(w * 0.28):int(w * 0.72)]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        green = float(np.mean((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] >= 40)))
+        bright = float(np.mean(gray >= 200))
+        std_v = float(np.std(gray))
+        edges = float(np.mean(cv2.Canny(gray, 90, 200) > 0))
+        if green < 0.88 and std_v >= 32.0 and (bright >= 0.055 or edges >= 0.020):
+            hit_count += 1
+        t += max(0.25, float(sample_step_sec))
+    cap.release()
+    if hit_count >= 1:
+        return True, int(lift_px)
+    return False, 0
+
+
 def _cover_pct(x: float, y: float, src_w: int, src_h: int) -> Tuple[float, float]:
     cx, cy = map_point_to_remotion_cover(x, y, src_w, src_h, REMOTION_W, REMOTION_H)
     return (
@@ -585,11 +641,22 @@ def _extract_sharp_freeze_jpg(
     return best_f, lap_var
 
 
+def _tokenize_caption_text(text: str) -> List[str]:
+    """
+    Cleanly tokenizes narration into spaced caption words: splits em/en dashes (`—`, `–`)
+    and double spaces so adjacent words NEVER concatenate (`"hard—behind"` -> `["hard", "behind"]`),
+    while keeping legitimate hyphenated football terms intact (`"COUNTER-PRESS"`).
+    """
+    cleaned = re.sub(r"\[[^\]]+\]", " ", str(text or ""))
+    cleaned = re.sub(r"[—–]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return [tok for tok in cleaned.split(" ") if tok]
+
+
 def _build_subtitles_from_beats(segments_meta: List[Dict[str, Any]], highlight_vocab: set[str]) -> List[Dict[str, Any]]:
     words_out: List[Dict[str, Any]] = []
     for item in segments_meta:
-        text = re.sub(r"\[[^\]]+\]", "", str(item["narration_text"])).strip()
-        words = text.split()
+        words = _tokenize_caption_text(str(item["narration_text"]))
         if not words:
             continue
         start_sec = float(item["timeline_start_sec"])
@@ -934,7 +1001,8 @@ def build_director_v2_remotion_payload(
                         c_lbl = _player_display_label(c_p)
                         c_sno = _safe_shirt_no(c_p.get("shirt_no"))
                         spotlight_actors.append(_attach_actor(c_tid, cxp, cyp, c_lbl, c_sno, "#38BDF8", "carrier"))
-                        zoom_target = {"xPct": cxp, "yPct": cyp, "maxScale": 1.07}
+                        zx, zy = clamp_zoom_centroid(cxp, cyp)
+                        zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.40}
 
                         # Strictly enforce pressing_team != carrier_team & ZERO REF
                         press_defs = []
@@ -1040,6 +1108,11 @@ def build_director_v2_remotion_payload(
                     "options": opts_out,
                     "title": f"PASSING-LANE OPENNESS · {clock}",
                 }
+                if opts_out:
+                    avg_x = (cxp + sum(o["xPct"] for o in opts_out)) / float(1 + len(opts_out))
+                    avg_y = (cyp + sum(o["yPct"] for o in opts_out)) / float(1 + len(opts_out))
+                    zx, zy = clamp_zoom_centroid(avg_x, avg_y)
+                    zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.40}
 
         if "ghost_simulation" in layers:
             gh = next((g for g in ghosts if g.get("clock") == clock), ghosts[0] if ghosts else None)
@@ -1094,7 +1167,8 @@ def build_director_v2_remotion_payload(
                         "probAfter": int(gh.get("lane_prob_after", 10)),
                     },
                 }
-                zoom_target = {"xPct": round((l1xp + l2xp) * 0.5, 2), "yPct": round((l1yp + l2yp) * 0.5, 2), "maxScale": 1.08}
+                zx, zy = clamp_zoom_centroid((l1xp + l2xp) * 0.5, (l1yp + l2yp) * 0.5)
+                zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.40}
 
         if "stat_card" in layers or "heatmap_card" in layers:
             p_name = str(focus.get("player_name", ""))
@@ -1209,6 +1283,19 @@ def build_director_v2_remotion_payload(
             "resumeNormalSpeed": float(resume_normal_speed),
         }
 
+        # Detect high-contrast broadcast lower-third banners so captions smoothly lift above TV graphics
+        has_lt, caption_lift_px = (
+            detect_lower_third_collision(
+                raw_video_path=raw_video_path,
+                start_sec=source_start_frame / float(fps),
+                duration_sec=max(1.0, (source_end_frame - source_start_frame) / float(fps)),
+                sample_step_sec=1.0,
+                lift_px=132,
+            )
+            if raw_video_path.is_file()
+            else (False, 0)
+        )
+
         director_data: Dict[str, Any] = {
             "beatId": bid,
             "beatIndex": idx,
@@ -1230,6 +1317,7 @@ def build_director_v2_remotion_payload(
             "visualLayers": layers,
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.5,
+            "captionBottomOffsetPx": int(caption_lift_px if has_lt else 0),
             "chapterTimeline": chapter_timeline,
             "zoomTarget": zoom_target,
             "spotlightActors": spotlight_actors,

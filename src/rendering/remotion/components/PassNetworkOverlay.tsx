@@ -213,25 +213,25 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
           display: 'flex',
           alignItems: 'center',
           gap: 7,
-          padding: '5px 12px',
+          padding: '6px 14px',
           borderRadius: 999,
-          background: 'rgba(11, 18, 32, 0.86)',
-          border: '1.5px solid rgba(56, 189, 248, 0.8)',
-          boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
-          backdropFilter: 'blur(10px)',
+          background: 'rgba(8, 13, 24, 0.94)',
+          border: '2px solid rgba(56, 189, 248, 0.90)',
+          boxShadow: '0 10px 28px rgba(0,0,0,0.58)',
+          backdropFilter: 'blur(12px)',
         }}
       >
         {carrierShirt ? (
           <span
             style={{
-              width: 22,
-              height: 22,
+              width: 26,
+              height: 26,
               borderRadius: '50%',
               background: '#38BDF8',
               color: '#0B1220',
               fontFamily: 'Inter, system-ui, sans-serif',
               fontWeight: 900,
-              fontSize: 12,
+              fontSize: 14,
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -240,14 +240,14 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
             {carrierShirt}
           </span>
         ) : (
-          <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#38BDF8' }} />
+          <span style={{ width: 10, height: 10, borderRadius: '50%', background: '#38BDF8' }} />
         )}
         <span
           style={{
             color: '#F8FAFC',
             fontFamily: 'Inter, system-ui, sans-serif',
             fontWeight: 800,
-            fontSize: 14,
+            fontSize: 17,
             letterSpacing: '0.05em',
             whiteSpace: 'nowrap',
           }}
@@ -299,20 +299,20 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
                 opacity: Math.min(1, pop),
                 display: 'flex',
                 alignItems: 'center',
-                gap: 8,
-                padding: '6px 12px',
+                gap: 9,
+                padding: '7px 14px',
                 borderRadius: 999,
-                background: 'rgba(11, 18, 32, 0.88)',
-                border: `1.5px solid ${laneColor}`,
-                boxShadow: `0 6px 20px rgba(0,0,0,0.48), 0 0 14px ${laneColor}38`,
-                backdropFilter: 'blur(12px)',
+                background: 'rgba(8, 13, 24, 0.94)',
+                border: `2px solid ${laneColor}`,
+                boxShadow: `0 8px 24px rgba(0,0,0,0.58), 0 0 16px ${laneColor}44`,
+                backdropFilter: 'blur(14px)',
                 whiteSpace: 'nowrap',
               }}
             >
               <span
                 style={{
-                  width: 8,
-                  height: 8,
+                  width: 9,
+                  height: 9,
                   borderRadius: '50%',
                   background: laneColor,
                   boxShadow: `0 0 8px ${laneColor}`,
@@ -321,10 +321,10 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
               {shortName && (
                 <span
                   style={{
-                    color: '#F1F5F9',
+                    color: '#F8FAFC',
                     fontFamily: 'Inter, system-ui, sans-serif',
-                    fontWeight: 700,
-                    fontSize: 13,
+                    fontWeight: 800,
+                    fontSize: 16,
                     letterSpacing: '0.04em',
                   }}
                 >
@@ -336,7 +336,7 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
                   color: laneColor,
                   fontFamily: 'Inter, system-ui, sans-serif',
                   fontWeight: 900,
-                  fontSize: 16,
+                  fontSize: 20,
                   fontVariantNumeric: 'tabular-nums',
                 }}
               >

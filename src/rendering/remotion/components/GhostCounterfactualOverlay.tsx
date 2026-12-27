@@ -287,45 +287,45 @@ export const GhostCounterfactualOverlay: React.FC<GhostCounterfactualOverlayProp
           flexDirection: 'column',
           alignItems: 'center',
           gap: 3,
-          padding: '8px 18px',
-          borderRadius: 14,
-          background: 'rgba(11, 18, 32, 0.90)',
-          border: `2px solid ${laneColor}`,
-          boxShadow: `0 10px 30px rgba(0,0,0,0.55), 0 0 22px ${laneColor}44`,
+          padding: '10px 20px',
+          borderRadius: 15,
+          background: 'rgba(8, 13, 24, 0.94)',
+          border: `2.2px solid ${laneColor}`,
+          boxShadow: `0 12px 34px rgba(0,0,0,0.62), 0 0 24px ${laneColor}48`,
           backdropFilter: 'blur(14px)',
           whiteSpace: 'nowrap',
         }}
       >
         <div
           style={{
-            color: '#CBD5E1',
+            color: '#E2E8F0',
             fontFamily: 'Inter, system-ui, sans-serif',
-            fontWeight: 700,
-            fontSize: 11,
+            fontWeight: 800,
+            fontSize: 13,
             letterSpacing: '0.1em',
           }}
         >
           {isBlocked ? 'LANE BLOCKED' : 'PASSING LANE'}
         </div>
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 9 }}>
           <span
             style={{
               color: '#94A3B8',
               fontFamily: 'Inter, system-ui, sans-serif',
               fontWeight: 700,
-              fontSize: 14,
+              fontSize: 17,
               textDecoration: slideP > 0.15 ? 'line-through' : 'none',
             }}
           >
             {lane.probBefore}%
           </span>
-          <span style={{ color: '#64748B', fontSize: 13 }}>→</span>
+          <span style={{ color: '#64748B', fontSize: 16 }}>→</span>
           <span
             style={{
               color: laneColor,
               fontFamily: 'Inter, system-ui, sans-serif',
               fontWeight: 900,
-              fontSize: 28,
+              fontSize: 34,
               fontVariantNumeric: 'tabular-nums',
             }}
           >
@@ -341,17 +341,17 @@ export const GhostCounterfactualOverlay: React.FC<GhostCounterfactualOverlayProp
           left: Math.max(120, Math.min(canvasW - 120, curX)),
           top: Math.max(85, curY - 124),
           transform: 'translate(-50%, 0)',
-          padding: '4px 10px',
+          padding: '5px 13px',
           borderRadius: 999,
-          background: 'rgba(12, 74, 110, 0.90)',
-          border: '1.5px solid #7DD3FC',
+          background: 'rgba(8, 28, 48, 0.94)',
+          border: '2px solid #7DD3FC',
           color: '#F0F9FF',
           fontFamily: 'Inter, system-ui, sans-serif',
           fontWeight: 800,
-          fontSize: 12,
+          fontSize: 15,
           letterSpacing: '0.06em',
           whiteSpace: 'nowrap',
-          boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+          boxShadow: '0 8px 22px rgba(0,0,0,0.55)',
         }}
       >
         GHOST {shortName(defender.label)} (+{shiftTxt})
