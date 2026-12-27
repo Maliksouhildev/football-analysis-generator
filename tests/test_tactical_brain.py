@@ -10,14 +10,21 @@ import numpy as np
 
 from vision_pipeline.match_story_finder import (
     compute_match_player_profiles,
+    compute_team_comparison_summary,
+    detect_paradoxes_and_turning_points,
     export_match_dossier,
+    export_rich_match_dossier,
+    extract_substitutions_with_impact,
     find_tactical_stories,
     scan_uncut_wide_shot,
     select_verified_stories,
 )
 from vision_pipeline.tactical_math_engine import (
     analyze_pressing_events,
+    compute_formation_and_subunit_geometry,
     compute_passing_network,
+    detect_exploitable_zones,
+    enforce_non_overlapping_clip_windows,
     enrich_tactical_timeline,
     infer_attacking_directions,
     simulate_counterfactual_ghost,
@@ -386,6 +393,121 @@ class TestTacticalBrain(unittest.TestCase):
             setup_dd = payload["segments"][0]["director_data"]
             shown_setup_pills = [a for a in setup_dd["spotlightActors"] if a.get("showPill")]
             self.assertEqual(len(shown_setup_pills), 0, "Opening setup beat must have 0 unmentioned decorative pills")
+
+    def test_l1_rich_dossier_paradox_hooks_and_substitutions(self):
+        if not REAL_WS_JSON.is_file():
+            self.skipTest("whoscored_raw_1993934.json not present")
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "rich_match_dossier.json"
+            rich = export_rich_match_dossier(REAL_WS_JSON, out_p, clip_start_sec=660.0, clip_end_sec=743.4, max_stories=6)
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(rich["schema_version"], "3.0_rich")
+            ts = rich["team_summary"]
+            for side in ("home", "away"):
+                for k in (
+                    "goals", "shots", "shots_on_target", "gk_saves", "possession_pct",
+                    "passes_attempted", "pass_accuracy_pct", "progressive_passes",
+                    "long_ball_accuracy_pct", "turnovers", "pressing_recoveries",
+                    "aerials_won", "aerials_lost", "fouls_committed", "yellow_cards",
+                ):
+                    self.assertIn(k, ts[side], f"Missing {k} in team_summary[{side}]")
+            # Real match: BAR 1-2 REA with >= 16 shots, GK saves, substitutions, and paradox hooks
+            self.assertEqual(ts["home"]["goals"], 1)
+            self.assertEqual(ts["away"]["goals"], 2)
+            self.assertAlmostEqual(ts["home"]["possession_pct"] + ts["away"]["possession_pct"], 100.0, delta=0.2)
+            self.assertGreater(ts["away"]["gk_saves"] + ts["home"]["gk_saves"], 0)
+            self.assertGreaterEqual(len(rich["paradox_hooks"]), 2)
+            self.assertTrue(any(h["category"] == "result_vs_dominance" for h in rich["paradox_hooks"]))
+            self.assertGreaterEqual(len(rich["substitutions"]), 4)
+            sub0 = rich["substitutions"][0]
+            self.assertIn("pre_sub_team_stats", sub0)
+            self.assertIn("post_sub_team_stats", sub0)
+            self.assertIn("delta_shots_per_15m", sub0)
+
+    def test_l1_8lens_press_outcome_geometry_zones_and_non_overlapping_windows(self):
+        # 1) Pressing outcome: SUCCEEDED (turnover won) vs BROKEN (carrier escaped + passive escorting defender)
+        kfs_broken = []
+        for s in range(5):
+            kfs_broken.append({
+                "sec": s,
+                "abs_sec": 700.0 + s,
+                "clock": f"11:{40 + s:02d}",
+                "ball_norm_xy": [0.40 + 0.045 * s, 0.50],  # BAR attacks right (+1) and progresses >10m!
+                "players": [
+                    {"track_id": 1, "name": "GK Home", "team": "BAR", "is_gk": True, "norm_xy": [0.08, 0.50]},
+                    {"track_id": 2, "name": "GK Away", "team": "REA", "is_gk": True, "norm_xy": [0.92, 0.50]},
+                    {"track_id": 10, "name": "Pedri", "team": "BAR", "is_gk": False, "norm_xy": [0.40 + 0.045 * s, 0.50]},
+                    {"track_id": 11, "name": "Runner", "team": "BAR", "is_gk": False, "norm_xy": [0.48 + 0.06 * s, 0.36]},
+                    {"track_id": 20, "name": "Active Presser", "team": "REA", "is_gk": False, "norm_xy": [0.54 - 0.03 * s, 0.52]},
+                    # Passive escorting defender sitting >4.5m off runner and failing to close
+                    {"track_id": 21, "name": "Passive Escort", "team": "REA", "is_gk": False, "norm_xy": [0.50, 0.24]},
+                ],
+            })
+        tl_broken = {
+            "keyframes_1hz": kfs_broken,
+            "possession_chain": [
+                {"team": "BAR", "start_sec": 702.0, "clock": "11:42", "passer": {"track_id": 10}, "receiver": {"track_id": 11}},
+            ],
+            "telestration_cues": [{"cue_type": "high_press", "time_range_sec": [700.0, 703.0], "clock": "11:40", "carrier_track_id": 10, "carrier_team": "BAR", "pressing_team": "REA"}],
+        }
+        res_b = analyze_pressing_events(tl_broken)
+        self.assertEqual(res_b[0]["press_outcome"], "BROKEN")
+        self.assertIsNotNone(res_b[0]["passive_defender"])
+        self.assertEqual(res_b[0]["passive_defender"]["track_id"], 21)
+        self.assertGreater(res_b[0]["passive_defender"]["gap_m"], 3.2)
+
+        # Pressing SUCCEEDED when pressing team wins turnover in [F+1..F+120]
+        tl_ok = json.loads(json.dumps(tl_broken))
+        tl_ok["possession_chain"] = [{"team": "REA", "start_sec": 702.0, "clock": "11:42", "passer": {"track_id": 20}}]
+        res_ok = analyze_pressing_events(tl_ok)
+        self.assertEqual(res_ok[0]["press_outcome"], "SUCCEEDED")
+
+        # 2) Formation/sub-unit geometry + Hatched pocket (>12m wide) + Weak-side 1v1 isolation + Curved switch
+        players = [
+            # Defending REA (attacks left -1): back line at x=0.78, midfield line at x=0.52 (15m depth, wide open middle!)
+            {"track_id": 30, "name": "Def1", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.16]},
+            {"track_id": 31, "name": "Def2", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.42]},
+            {"track_id": 32, "name": "Def3", "team": "REA", "is_gk": False, "norm_xy": [0.78, 0.72]},
+            {"track_id": 33, "name": "Mid1", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.18]},
+            {"track_id": 34, "name": "Mid2", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.34]},
+            {"track_id": 35, "name": "Mid3", "team": "REA", "is_gk": False, "norm_xy": [0.52, 0.46]},
+            # Attacking BAR (attacks right +1): 3+ ball-side overload on top (y<0.45) + isolated wide winger on bottom (y=0.84)
+            {"track_id": 40, "name": "Carrier", "team": "BAR", "is_gk": False, "norm_xy": [0.40, 0.24]},
+            {"track_id": 41, "name": "TopMid", "team": "BAR", "is_gk": False, "norm_xy": [0.46, 0.34]},
+            {"track_id": 42, "name": "TopWing", "team": "BAR", "is_gk": False, "norm_xy": [0.58, 0.22]},
+            {"track_id": 43, "name": "WeakSideWing", "team": "BAR", "is_gk": False, "norm_xy": [0.64, 0.84]},
+        ]
+        atk_dirs = {"BAR": 1, "REA": -1}
+        geom = compute_formation_and_subunit_geometry(players, atk_dirs, ball_norm_xy=[0.40, 0.24], pressing_team="REA")
+        self.assertGreaterEqual(len(geom["team_lines"]["REA"]["back_line"]["track_ids"]), 3)
+        self.assertIsNotNone(geom["pressing_cage_polygon"])
+        self.assertGreaterEqual(geom["pressing_cage_polygon"]["player_count"], 4)
+        self.assertGreaterEqual(len(geom["sub_units"]["REA"]), 1)
+
+        zones = detect_exploitable_zones(players, atk_dirs, ball_norm_xy=[0.40, 0.24], possession_team="BAR")
+        self.assertGreaterEqual(len(zones["hatched_pockets"]), 1)
+        self.assertGreater(zones["hatched_pockets"][0]["width_m"], 12.0)
+        self.assertGreaterEqual(len(zones["weak_side_isolations"]), 1)
+        self.assertEqual(zones["weak_side_isolations"][0]["receiver_track_id"], 43)
+
+        # Ground short pass (`straight`) vs lofted cross-pitch switch (`curved`)
+        net = compute_passing_network(players, carrier_tid=40, attack_dir=1, top_k=5)
+        opt_short = next(o for o in net["all_options"] if o["receiver_track_id"] == 41)
+        opt_switch = next(o for o in net["all_options"] if o["receiver_track_id"] == 43)
+        self.assertEqual(opt_short["pass_trajectory_style"], "straight")
+        self.assertEqual(opt_switch["pass_trajectory_style"], "curved")
+
+        # 3) Strict non-overlapping chronological clip windows: clip[i+1].start_frame > clip[i].end_frame
+        overlapping = [
+            {"id": "b1", "start_frame": 100, "end_frame": 320},
+            {"id": "b2", "start_frame": 280, "end_frame": 500},
+            {"id": "b3", "start_frame": 450, "end_frame": 650},
+            {"id": "b4", "start_frame": 600, "end_frame": 760},
+        ]
+        fixed = enforce_non_overlapping_clip_windows(overlapping, min_frame=0, max_frame=2500)
+        self.assertEqual(len(fixed), 4)
+        for i in range(len(fixed) - 1):
+            self.assertGreater(fixed[i + 1]["start_frame"], fixed[i]["end_frame"])
 
 
 if __name__ == "__main__":

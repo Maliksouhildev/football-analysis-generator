@@ -95,7 +95,15 @@ def compute_match_player_profiles(ws_json_path: Path | Dict[str, Any]) -> Dict[s
         tid = int(t["teamId"])
         tname = str(t.get("name", side.title()))
         tshort = tname[:3].upper()
-        team_meta[tid] = {"team_id": tid, "name": tname, "short": tshort, "side": side}
+        scores_obj = t.get("scores") or {}
+        team_meta[tid] = {
+            "team_id": tid,
+            "name": tname,
+            "short": tshort,
+            "side": side,
+            "goals_fulltime": int(scores_obj.get("fulltime", scores_obj.get("running", 0)) or 0),
+            "goals_halftime": int(scores_obj.get("halftime", 0) or 0),
+        }
         for p in t.get("players", []):
             pid = p.get("playerId")
             if pid is None:
@@ -146,6 +154,14 @@ def compute_match_player_profiles(ws_json_path: Path | Dict[str, Any]) -> Dict[s
                 "tackles_won": 0,
                 "interceptions": 0,
                 "shots": 0,
+                "shots_on_target": 0,
+                "goals": 0,
+                "gk_saves": 0,
+                "aerials_won": 0,
+                "aerials_lost": 0,
+                "fouls_committed": 0,
+                "yellow_cards": 0,
+                "red_cards": 0,
             }
             heat_grids[pid_i] = np.zeros((_GRID_ROWS, _GRID_COLS), dtype=np.float32)
         return stats_by_pid[pid_i]
@@ -154,6 +170,24 @@ def compute_match_player_profiles(ws_json_path: Path | Dict[str, Any]) -> Dict[s
     # Exclude penalty shootouts (period 16)
     events = [ev for ev in events if int((ev.get("period") or {}).get("value") or 1) != 16]
     events.sort(key=lambda e: (_ev_sec(e), int(e.get("eventId") or 0)))
+
+    # Pre-index GK Save OppositeRelatedEvent IDs so SavedShot distinguishes true shots-on-target from outfield blocks
+    gk_saved_shot_ref_ids: set[int] = set()
+    for ev in events:
+        if str((ev.get("type") or {}).get("displayName", "")) == "Save":
+            qmap = {str((q.get("type") or {}).get("displayName", "")): q.get("value") for q in (ev.get("qualifiers") or []) if isinstance(q, dict)}
+            pid_s = int(ev["playerId"]) if ev.get("playerId") is not None else -1
+            is_gk_s = (
+                str(player_meta.get(pid_s, {}).get("position", "")).upper() == "GK"
+                or "KeeperSaveInTheBox" in qmap
+                or "KeeperSaveObox" in qmap
+                or "Hands" in qmap
+            )
+            if is_gk_s and qmap.get("OppositeRelatedEvent") is not None:
+                try:
+                    gk_saved_shot_ref_ids.add(int(qmap["OppositeRelatedEvent"]))
+                except Exception:
+                    pass
 
     for ev in events:
         pid_raw = ev.get("playerId")
@@ -252,7 +286,48 @@ def compute_match_player_profiles(ws_json_path: Path | Dict[str, Any]) -> Dict[s
 
         elif ev_type in _SHOT_TYPES:
             st["shots"] += 1
+            if ev_type == "Goal" and "OwnGoal" not in quals:
+                st["goals"] += 1
+                st["shots_on_target"] += 1
+            elif ev_type == "SavedShot":
+                ev_id_i = int(ev.get("eventId") or -1)
+                bx_val = None
+                for q in (ev.get("qualifiers") or []):
+                    if isinstance(q, dict) and str((q.get("type") or {}).get("displayName", "")) == "BlockedX":
+                        try:
+                            bx_val = float(q.get("value"))
+                        except Exception:
+                            bx_val = None
+                if ev_id_i in gk_saved_shot_ref_ids or (not gk_saved_shot_ref_ids and (bx_val is None or bx_val >= 94.0)):
+                    st["shots_on_target"] += 1
             receipt_events[pid]["shot"].append(ev_stamp)
+
+        elif ev_type == "Save":
+            is_gk_save = (
+                str(st.get("position", "")).upper() == "GK"
+                or "KeeperSaveInTheBox" in quals
+                or "KeeperSaveObox" in quals
+                or "Hands" in quals
+            )
+            if is_gk_save:
+                st["gk_saves"] += 1
+
+        elif ev_type == "Aerial":
+            if outcome == "Successful":
+                st["aerials_won"] += 1
+            else:
+                st["aerials_lost"] += 1
+
+        elif ev_type == "Foul":
+            # In WhoScored, outcomeType == "Unsuccessful" marks the fouling player/team
+            if outcome == "Unsuccessful":
+                st["fouls_committed"] += 1
+
+        elif ev_type == "Card":
+            if "Red" in quals or "SecondYellow" in quals:
+                st["red_cards"] += 1
+            elif "Yellow" in quals:
+                st["yellow_cards"] += 1
 
     profiles: Dict[str, Dict[str, Any]] = {}
     for pid, st in sorted(stats_by_pid.items(), key=lambda kv: (kv[1]["team_short"], -kv[1]["touches"])):
@@ -690,35 +765,355 @@ def select_verified_stories(
 
 def compute_team_comparison_summary(profiles_bundle: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """
-    Aggregates match-wide pressing, progression, direct-play, and turnover totals
-    per side (`home` / `away`) so the Documentary Outro compares both teams accurately.
+    Aggregates comprehensive match-wide team stats per side (`home` / `away`):
+    goals, shots, shots on target, GK saves, possession/pass count, pass accuracy,
+    progressive passes, long-ball accuracy, turnovers, pressing recoveries, aerial
+    duels, and fouls/cards.
     """
     summary: Dict[str, Dict[str, Any]] = {}
+    pass_totals = {
+        side: sum(int(p.get("passes_attempted", 0)) for p in profiles_bundle["players"].values() if p.get("side") == side)
+        for side in ("home", "away")
+    }
+    total_match_passes = max(1, pass_totals["home"] + pass_totals["away"])
+
     for side in ("home", "away"):
         t_meta = profiles_bundle[f"{side}_team"]
         t_players = [p for p in profiles_bundle["players"].values() if p.get("side") == side]
-        p_att = sum(int(p.get("passes_attempted", 0)) for p in t_players)
+        p_att = pass_totals[side]
         p_cmp = sum(int(p.get("passes_completed", 0)) for p in t_players)
         lb_att = sum(int(p.get("long_balls_attempted", 0)) for p in t_players)
+        lb_cmp = sum(int(p.get("long_balls_completed", 0)) for p in t_players)
         lb_lost = sum(int(p.get("long_balls_lost", 0)) for p in t_players)
+        aer_won = sum(int(p.get("aerials_won", 0)) for p in t_players)
+        aer_lost = sum(int(p.get("aerials_lost", 0)) for p in t_players)
+        aer_tot = aer_won + aer_lost
+        player_goals = sum(int(p.get("goals", 0)) for p in t_players)
+        ft_goals = int(t_meta.get("goals_fulltime", player_goals) or 0)
+        if ft_goals == 0 and player_goals > 0:
+            ft_goals = player_goals
+
         summary[side] = {
+            "team_id": t_meta.get("team_id"),
             "team_name": t_meta["name"],
             "team_short": t_meta["short"],
+            "goals": ft_goals,
+            "halftime_goals": int(t_meta.get("goals_halftime", 0) or 0),
+            "shots": sum(int(p.get("shots", 0)) for p in t_players),
+            "shots_on_target": sum(int(p.get("shots_on_target", 0)) for p in t_players),
+            "gk_saves": sum(int(p.get("gk_saves", 0)) for p in t_players),
+            "possession_pct": round(100.0 * p_att / float(total_match_passes), 1),
             "passes_attempted": p_att,
             "passes_completed": p_cmp,
             "pass_accuracy_pct": round(100.0 * p_cmp / float(p_att), 1) if p_att > 0 else 0.0,
             "progressive_passes": sum(int(p.get("progressive_passes", 0)) for p in t_players),
+            "key_passes": sum(int(p.get("key_passes", 0)) for p in t_players),
             "long_balls_attempted": lb_att,
+            "long_balls_completed": lb_cmp,
             "long_balls_lost": lb_lost,
+            "long_ball_accuracy_pct": round(100.0 * lb_cmp / float(lb_att), 1) if lb_att > 0 else 0.0,
             "long_ball_loss_pct": round(100.0 * lb_lost / float(lb_att), 1) if lb_att > 0 else 0.0,
             "pressing_recoveries": sum(int(p.get("pressing_recoveries", 0)) for p in t_players),
+            "tackles_won": sum(int(p.get("tackles_won", 0)) for p in t_players),
+            "interceptions": sum(int(p.get("interceptions", 0)) for p in t_players),
             "turnovers": sum(int(p.get("turnovers", 0)) for p in t_players),
-            "shots": sum(int(p.get("shots", 0)) for p in t_players),
+            "aerials_won": aer_won,
+            "aerials_lost": aer_lost,
+            "aerial_win_pct": round(100.0 * aer_won / float(aer_tot), 1) if aer_tot > 0 else 0.0,
+            "fouls_committed": sum(int(p.get("fouls_committed", 0)) for p in t_players),
+            "yellow_cards": sum(int(p.get("yellow_cards", 0)) for p in t_players),
+            "red_cards": sum(int(p.get("red_cards", 0)) for p in t_players),
         }
     return summary
 
 
-def export_match_dossier(
+def _compute_window_team_stats(
+    events: List[Dict[str, Any]],
+    team_id: int,
+    start_sec: float,
+    end_sec: float,
+) -> Dict[str, Any]:
+    """Computes compact team metrics over `[start_sec, end_sec)` for pre-sub vs. post-sub impact."""
+    span_min = max(1.0, (float(end_sec) - float(start_sec)) / 60.0)
+    p_att = p_cmp = prog = shots = sot = recov = tov = goals = 0
+    for ev in events:
+        if int(ev.get("teamId") or -1) != int(team_id):
+            continue
+        t = _ev_sec(ev)
+        if not (float(start_sec) <= t < float(end_sec)):
+            continue
+        ev_type = str((ev.get("type") or {}).get("displayName", ""))
+        outcome = str((ev.get("outcomeType") or {}).get("displayName", ""))
+        quals = _ev_quals(ev)
+        if ev_type == "Pass":
+            p_att += 1
+            if outcome == "Successful":
+                p_cmp += 1
+            else:
+                tov += 1
+            if _is_progressive_pass(ev, quals, outcome):
+                prog += 1
+        elif ev_type == "Dispossessed" or (ev_type in ("TakeOn", "BallTouch") and outcome == "Unsuccessful"):
+            tov += 1
+        elif ev_type in ("BallRecovery", "Interception") or (ev_type == "Tackle" and outcome == "Successful"):
+            recov += 1
+        elif ev_type in _SHOT_TYPES:
+            shots += 1
+            if ev_type == "Goal" and "OwnGoal" not in quals:
+                goals += 1
+                sot += 1
+            elif ev_type == "SavedShot" and "BlockedX" not in quals:
+                sot += 1
+    return {
+        "minutes_span": round(span_min, 1),
+        "goals": goals,
+        "shots": shots,
+        "shots_per_15m": round(15.0 * shots / span_min, 2),
+        "shots_on_target": sot,
+        "passes_attempted": p_att,
+        "pass_accuracy_pct": round(100.0 * p_cmp / float(p_att), 1) if p_att > 0 else 0.0,
+        "progressive_passes": prog,
+        "progressive_per_15m": round(15.0 * prog / span_min, 2),
+        "pressing_recoveries": recov,
+        "recoveries_per_15m": round(15.0 * recov / span_min, 2),
+        "turnovers": tov,
+    }
+
+
+def extract_substitutions_with_impact(
+    raw: Dict[str, Any],
+    profiles_bundle: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """
+    Extracts every halftime and in-game substitution from WhoScored JSON paired with
+    exact pre-sub vs. post-sub team performance metrics.
+    """
+    pmap = {int(k): str(v) for k, v in (raw.get("playerIdNameDictionary") or {}).items()}
+    team_by_id = {
+        int(profiles_bundle["home_team"]["team_id"]): profiles_bundle["home_team"],
+        int(profiles_bundle["away_team"]["team_id"]): profiles_bundle["away_team"],
+    }
+    events = [
+        ev for ev in (raw.get("events") or [])
+        if isinstance(ev, dict) and int((ev.get("period") or {}).get("value") or 1) != 16
+    ]
+    events.sort(key=lambda e: (_ev_sec(e), int(e.get("eventId") or 0)))
+    max_t = max((_ev_sec(e) for e in events), default=5400.0) + 1.0
+
+    offs = [e for e in events if str((e.get("type") or {}).get("displayName", "")) == "SubstitutionOff"]
+    ons = [e for e in events if str((e.get("type") or {}).get("displayName", "")) == "SubstitutionOn"]
+    used_ons: set[int] = set()
+    subs: List[Dict[str, Any]] = []
+
+    for off_ev in offs:
+        tid = int(off_ev.get("teamId") or -1)
+        if tid not in team_by_id:
+            continue
+        t_off = _ev_sec(off_ev)
+        off_pid = int(off_ev["playerId"]) if off_ev.get("playerId") is not None else None
+        rel_id = None
+        for q in off_ev.get("qualifiers") or []:
+            if str((q.get("type") or {}).get("displayName", "")) == "RelatedEventId":
+                try:
+                    rel_id = int(q.get("value"))
+                except Exception:
+                    rel_id = None
+
+        matched_idx = None
+        for idx, on_ev in enumerate(ons):
+            if idx in used_ons or int(on_ev.get("teamId") or -1) != tid:
+                continue
+            if rel_id is not None and int(on_ev.get("eventId") or -99) == rel_id:
+                matched_idx = idx
+                break
+            if abs(_ev_sec(on_ev) - t_off) <= 2.0:
+                matched_idx = idx
+                break
+
+        on_pid = None
+        on_pos = ""
+        if matched_idx is not None:
+            used_ons.add(matched_idx)
+            on_ev = ons[matched_idx]
+            on_pid = int(on_ev["playerId"]) if on_ev.get("playerId") is not None else None
+            for q in on_ev.get("qualifiers") or []:
+                if str((q.get("type") or {}).get("displayName", "")) == "PlayerPosition":
+                    on_pos = str(q.get("value") or "")
+
+        minute = int(off_ev.get("minute") or 0)
+        period_val = int((off_ev.get("period") or {}).get("value") or 1)
+        is_ht = bool(minute == 45 and period_val == 2)
+        pre_stats = _compute_window_team_stats(events, tid, 0.0, max(60.0, t_off))
+        post_stats = _compute_window_team_stats(events, tid, t_off, max(t_off + 60.0, max_t))
+        subs.append({
+            "minute": minute,
+            "clock": _fmt_clock(t_off),
+            "t_sec": round(t_off, 1),
+            "is_halftime": is_ht,
+            "team_id": tid,
+            "team_name": team_by_id[tid]["name"],
+            "team_short": team_by_id[tid]["short"],
+            "player_off_id": off_pid,
+            "player_off_name": pmap.get(off_pid, f"Player {off_pid}") if off_pid else "Unknown",
+            "player_on_id": on_pid,
+            "player_on_name": pmap.get(on_pid, f"Player {on_pid}") if on_pid else "Unknown",
+            "player_on_position": on_pos,
+            "pre_sub_team_stats": pre_stats,
+            "post_sub_team_stats": post_stats,
+            "delta_shots_per_15m": round(post_stats["shots_per_15m"] - pre_stats["shots_per_15m"], 2),
+            "delta_progressive_per_15m": round(post_stats["progressive_per_15m"] - pre_stats["progressive_per_15m"], 2),
+            "delta_pass_accuracy_pct": round(post_stats["pass_accuracy_pct"] - pre_stats["pass_accuracy_pct"], 1),
+        })
+
+    subs.sort(key=lambda s: (s["t_sec"], s["team_short"]))
+    return subs
+
+
+def detect_paradoxes_and_turning_points(
+    raw: Dict[str, Any],
+    team_summary: Dict[str, Dict[str, Any]],
+    profiles_bundle: Dict[str, Any],
+    substitutions: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Paradox & Turning-Point Detector: dynamically flags high-retention broadcast narrative
+    hooks grounded strictly in real match stats (zero hardcoded teams or players).
+    """
+    h = team_summary["home"]
+    a = team_summary["away"]
+    players = list(profiles_bundle["players"].values())
+    hooks: List[Dict[str, Any]] = []
+
+    # 1) Scoreline vs. Territory / Possession / Shot Volume Paradox
+    if h["goals"] != a["goals"]:
+        winner, loser = (h, a) if h["goals"] > a["goals"] else (a, h)
+        if loser["possession_pct"] >= winner["possession_pct"] + 4.0 or loser["shots"] >= winner["shots"] + 2:
+            hooks.append({
+                "hook_id": "paradox_result_vs_territory",
+                "category": "result_vs_dominance",
+                "headline": (
+                    f"{winner['team_name']} won {winner['goals']}-{loser['goals']} despite "
+                    f"{loser['team_name']} controlling {loser['possession_pct']:.0f}% of the ball and {loser['shots']} shots"
+                ),
+                "narrative_angle": "efficiency_and_transition_punishment",
+                "stats_evidence": {
+                    "winner": winner["team_name"],
+                    "score": f"{winner['goals']}-{loser['goals']}",
+                    "winner_possession_pct": winner["possession_pct"],
+                    "loser_possession_pct": loser["possession_pct"],
+                    "winner_shots": winner["shots"],
+                    "loser_shots": loser["shots"],
+                    "winner_gk_saves": winner["gk_saves"],
+                },
+            })
+
+    # 2) Goalkeeper Wall / Shot-Suppression Paradox
+    for side_key, opp_key in (("home", "away"), ("away", "home")):
+        ts, os_ = team_summary[side_key], team_summary[opp_key]
+        if ts["gk_saves"] >= 4:
+            gk_p = max(
+                [p for p in players if p.get("side") == side_key],
+                key=lambda p: int(p.get("gk_saves", 0)),
+                default=None,
+            )
+            gk_name = gk_p["name"] if gk_p else f"{ts['team_name']} GK"
+            hooks.append({
+                "hook_id": f"paradox_gk_wall_{side_key}",
+                "category": "goalkeeper_survival",
+                "headline": (
+                    f"{gk_name} made {ts['gk_saves']} saves against {os_['shots_on_target']} shots on target "
+                    f"to keep {ts['team_name']} alive under {os_['team_name']}'s siege"
+                ),
+                "narrative_angle": "defensive_concession_masked_by_keeper",
+                "stats_evidence": {
+                    "team": ts["team_name"],
+                    "goalkeeper": gk_name,
+                    "gk_saves": ts["gk_saves"],
+                    "shots_faced": os_["shots"],
+                    "shots_on_target_faced": os_["shots_on_target"],
+                },
+            })
+
+    # 3) Long-Ball Retention Vulnerability Paradox
+    for side_key in ("home", "away"):
+        ts = team_summary[side_key]
+        if ts["long_balls_attempted"] >= 10 and ts["long_ball_loss_pct"] >= 40.0:
+            top_lb = max(
+                [p for p in players if p.get("side") == side_key],
+                key=lambda p: int(p.get("long_balls_lost", 0)),
+                default=None,
+            )
+            hooks.append({
+                "hook_id": f"paradox_long_ball_leak_{side_key}",
+                "category": "press_forced_long_balls",
+                "headline": (
+                    f"{ts['team_name']} lost {ts['long_balls_lost']} of {ts['long_balls_attempted']} long balls "
+                    f"({ts['long_ball_loss_pct']:.0f}% loss rate) whenever pressed out of short build-up"
+                ),
+                "narrative_angle": "pressing_trap_forcing_direct_turnovers",
+                "stats_evidence": {
+                    "team": ts["team_name"],
+                    "long_balls_lost": ts["long_balls_lost"],
+                    "long_balls_attempted": ts["long_balls_attempted"],
+                    "long_ball_loss_pct": ts["long_ball_loss_pct"],
+                    "most_affected_player": top_lb["name"] if top_lb else None,
+                    "most_affected_summary": top_lb["long_ball_summary"] if top_lb else None,
+                },
+            })
+
+    # 4) Pressing Recovery vs. Turnover Control Hook
+    press_leader, press_trailer = (h, a) if h["pressing_recoveries"] >= a["pressing_recoveries"] else (a, h)
+    if press_leader["pressing_recoveries"] >= press_trailer["pressing_recoveries"] + 5:
+        hooks.append({
+            "hook_id": "paradox_pressing_battle",
+            "category": "pressing_asymmetry",
+            "headline": (
+                f"{press_leader['team_name']} won {press_leader['pressing_recoveries']} pressing recoveries "
+                f"vs. {press_trailer['pressing_recoveries']}, yet still committed {press_leader['turnovers']} turnovers"
+            ),
+            "narrative_angle": "high_risk_counterpress_tradeoff",
+            "stats_evidence": {
+                "leader": press_leader["team_name"],
+                "leader_recoveries": press_leader["pressing_recoveries"],
+                "trailer_recoveries": press_trailer["pressing_recoveries"],
+                "leader_turnovers": press_leader["turnovers"],
+            },
+        })
+
+    # 5) Highest-Impact Substitution Turning Point (exclude stoppage-time cameos with < 8 min remaining)
+    subs_list = substitutions if substitutions is not None else extract_substitutions_with_impact(raw, profiles_bundle)
+    meaningful_subs = [
+        s for s in subs_list
+        if float(s["pre_sub_team_stats"]["minutes_span"]) >= 8.0 and float(s["post_sub_team_stats"]["minutes_span"]) >= 8.0
+    ] or subs_list
+    if meaningful_subs:
+        best_sub = max(
+            meaningful_subs,
+            key=lambda s: abs(float(s["delta_shots_per_15m"])) * 2.0 + abs(float(s["delta_progressive_per_15m"])),
+        )
+        hooks.append({
+            "hook_id": f"turning_point_sub_{best_sub['minute']}m",
+            "category": "substitution_shift",
+            "headline": (
+                f"{best_sub['team_name']}'s {best_sub['minute']}' switch ({best_sub['player_on_name']} for "
+                f"{best_sub['player_off_name']}) shifted progressive passes by {best_sub['delta_progressive_per_15m']:+.1f}/15m "
+                f"and shots by {best_sub['delta_shots_per_15m']:+.1f}/15m"
+            ),
+            "narrative_angle": "in_game_tactical_adjustment",
+            "stats_evidence": {
+                "minute": best_sub["minute"],
+                "team": best_sub["team_name"],
+                "player_on": best_sub["player_on_name"],
+                "player_off": best_sub["player_off_name"],
+                "pre_sub": best_sub["pre_sub_team_stats"],
+                "post_sub": best_sub["post_sub_team_stats"],
+            },
+        })
+
+    return hooks
+
+
+def export_rich_match_dossier(
     ws_json_path: Path,
     out_path: Path,
     video_path: Optional[Path] = None,
@@ -727,13 +1122,20 @@ def export_match_dossier(
     max_stories: int = 8,
     min_turf_ratio: float = 0.35,
 ) -> Dict[str, Any]:
-    """Exports full `match_dossier.json` (90-min profiles, heatmaps, pass maps, team summary, stories, receipts)."""
+    """
+    Exports `rich_match_dossier.json` with full team-vs-team stats, Paradox & Turning-Point
+    hooks, halftime/in-game substitutions with pre-sub vs. post-sub metrics, per-player
+    90-minute profiles (heatmaps + pass maps), ranked tactical stories, and receipt clips.
+    """
     ws_json_path = Path(ws_json_path)
-    profiles = compute_match_player_profiles(ws_json_path)
+    raw = json.loads(ws_json_path.read_text(encoding="utf-8"))
+    profiles = compute_match_player_profiles(raw)
     team_summary = compute_team_comparison_summary(profiles)
+    substitutions = extract_substitutions_with_impact(raw, profiles)
+    paradox_hooks = detect_paradoxes_and_turning_points(raw, team_summary, profiles, substitutions=substitutions)
     focus_win = (float(clip_start_sec), float(clip_end_sec)) if (clip_start_sec is not None and clip_end_sec is not None) else None
     stories = find_tactical_stories(
-        ws_json_path=ws_json_path,
+        ws_json_path=raw,
         profiles=profiles,
         focus_window_sec=focus_win,
         max_stories=max_stories,
@@ -745,7 +1147,6 @@ def export_match_dossier(
         min_turf_ratio=min_turf_ratio,
     )
 
-    # Compact receipt index across top stories
     receipt_index = [
         {"story_id": st["story_id"], **rc}
         for st in stories
@@ -753,10 +1154,15 @@ def export_match_dossier(
     ]
 
     dossier = {
+        "schema_version": "3.0_rich",
         "metadata": {
             "whoscored_json": str(ws_json_path),
             "video_path": str(video_path) if video_path else None,
             "focus_window_sec": list(focus_win) if focus_win else None,
+            "score": str(raw.get("score") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
+            "ht_score": str(raw.get("htScore") or f"{team_summary['home']['halftime_goals']} : {team_summary['away']['halftime_goals']}"),
+            "ft_score": str(raw.get("ftScore") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
+            "venue": str(raw.get("venueName") or ""),
             "home_team": profiles["home_team"],
             "away_team": profiles["away_team"],
             "total_events_parsed": profiles["total_events_parsed"],
@@ -764,6 +1170,8 @@ def export_match_dossier(
         },
         "verified_story_id": verified["story_id"] if verified else None,
         "team_summary": team_summary,
+        "paradox_hooks": paradox_hooks,
+        "substitutions": substitutions,
         "top_stories": stories,
         "receipt_clips_index": receipt_index,
         "player_profiles": profiles["players"],
@@ -772,14 +1180,36 @@ def export_match_dossier(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(dossier, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
-        "[Match Story Finder] Saved %s | players=%d | stories=%d | receipts=%d | verified=%s",
+        "[Rich Match Dossier] Saved %s | score=%s | players=%d | hooks=%d | subs=%d | stories=%d",
         out_path,
+        dossier["metadata"]["ft_score"],
         profiles["players_count"],
+        len(paradox_hooks),
+        len(substitutions),
         len(stories),
-        len(receipt_index),
-        dossier["verified_story_id"],
     )
     return dossier
+
+
+def export_match_dossier(
+    ws_json_path: Path,
+    out_path: Path,
+    video_path: Optional[Path] = None,
+    clip_start_sec: Optional[float] = None,
+    clip_end_sec: Optional[float] = None,
+    max_stories: int = 8,
+    min_turf_ratio: float = 0.35,
+) -> Dict[str, Any]:
+    """Exports `match_dossier.json` (backward-compatible alias powered by rich telemetry dossier)."""
+    return export_rich_match_dossier(
+        ws_json_path=ws_json_path,
+        out_path=out_path,
+        video_path=video_path,
+        clip_start_sec=clip_start_sec,
+        clip_end_sec=clip_end_sec,
+        max_stories=max_stories,
+        min_turf_ratio=min_turf_ratio,
+    )
 
 
 if __name__ == "__main__":

@@ -397,6 +397,14 @@ def compute_passing_network(
             + (12.0 if ball_align_cos >= 0.70 and is_progressive else 0.0)
         )
 
+        # Classify ground pass (`straight`) vs lofted/diagonal switch (`curved`)
+        is_lofted_switch = bool(
+            pass_type_label == "diagonal_switch"
+            or (pass_len_m >= 18.0 and lateral_span_m >= 11.0)
+            or (pass_len_m >= 22.0)
+        )
+        pass_trajectory_style = "curved" if is_lofted_switch else "straight"
+
         options.append({
             "receiver_track_id": tm_tid,
             "receiver_name": tm.get("name"),
@@ -411,6 +419,7 @@ def compute_passing_network(
             "is_actual_pass": is_actual_pass,
             "ball_align_cos": ball_align_cos,
             "pass_type_label": pass_type_label,
+            "pass_trajectory_style": pass_trajectory_style,
             "threat_score": round(threat_score, 2),
             "pass_distance_m": round(pass_len_m, 2),
             "min_opp_perp_dist_m": round(min_perp_m, 2),
@@ -625,6 +634,7 @@ def analyze_pressing_events(
         return []
     chain = list(timeline.get("possession_chain") or [])
     cues = list(timeline.get("telestration_cues") or [])
+    attack_dirs = infer_attacking_directions(timeline)
 
     # Build trigger list from high_press cues + possession turnovers
     triggers: List[Dict[str, Any]] = []
@@ -774,6 +784,103 @@ def analyze_pressing_events(
             for m in closest_defs
         ]
 
+        # Milestone L1: Pressing Outcome Verdict over [F+1 .. F+120] (next 4.0s)
+        # Verify whether the press SUCCEEDED (turnover/clearance) or was BROKEN (carrier escaped/progressed)
+        c_atk_dir = int(attack_dirs.get(carrier_team, 1))
+        turnover_won = False
+        clearance_forced = False
+        escape_passes = 0
+        for ev in chain:
+            es = float(ev.get("start_sec", -999.0))
+            if not (t_kf0 + 0.2 <= es <= t_kf0 + float(window_sec) + 0.5):
+                continue
+            ev_team = str(ev.get("team", ""))
+            quals_l = {str(q).lower() for q in (ev.get("whoscored_qualifiers") or [])}
+            ev_type_l = str(ev.get("event_type", "")).lower()
+            if ev_team == pressing_team:
+                turnover_won = True
+                break
+            if ev_team == carrier_team:
+                if "clearance" in ev_type_l or "longball" in quals_l:
+                    clearance_forced = True
+                else:
+                    escape_passes += 1
+
+        ball_prog_m = 0.0
+        for kf_k in win_kfs[1:]:
+            bk_n = kf_k.get("ball_norm_xy")
+            if bk_n is not None and ball_norm0 is not None:
+                dx_m = (float(bk_n[0]) - float(ball_norm0[0])) * float(pitch_x_m) * float(c_atk_dir)
+                if abs(dx_m) > abs(ball_prog_m):
+                    ball_prog_m = dx_m
+
+        if turnover_won:
+            press_outcome = "SUCCEEDED"
+            press_outcome_reason = "pressing_team_won_possession"
+        elif clearance_forced and ball_prog_m < 6.0:
+            press_outcome = "SUCCEEDED"
+            press_outcome_reason = "forced_clearance_or_long_dump"
+        elif ball_prog_m >= 4.0 or escape_passes >= 1:
+            press_outcome = "BROKEN"
+            press_outcome_reason = "carrier_progressed_or_escaped_press"
+        elif ball_prog_m <= -4.0:
+            press_outcome = "SUCCEEDED"
+            press_outcome_reason = "forced_backward_retreat"
+        else:
+            press_outcome = "BROKEN" if avg_closing_top3 < 0.8 else "SUCCEEDED"
+            press_outcome_reason = "carrier_retained_control" if press_outcome == "BROKEN" else "contained_carrier"
+
+        # Milestone L1: Identify exact passive / escorting defender (gap > 3.2m or failing to track runner)
+        # Never blame an active ball-presser aggressively closing the carrier (`mean >= 1.5` or `peak >= 2.2 m/s`)!
+        passive_candidates: List[Dict[str, Any]] = []
+        for m in def_metrics:
+            if m["mean_closing_mps"] >= 1.5 or m["peak_closing_mps"] >= 2.2:
+                continue
+            d0_obj = m["player_obj"]
+            d_m0 = _norm_to_meters(d0_obj["norm_xy"], pitch_x_m, pitch_y_m)
+            # Distance to closest open attacking teammate (runner) or ball carrier
+            nearest_tm_m0 = m["dist0_m"]
+            tracked_tm_tid: Optional[int] = None
+            tracked_tm_label: Optional[str] = None
+            for tm in teammates0:
+                tm_d = float(np.linalg.norm(_norm_to_meters(tm["norm_xy"], pitch_x_m, pitch_y_m) - d_m0))
+                if tm_d < nearest_tm_m0:
+                    nearest_tm_m0 = tm_d
+                    tracked_tm_tid = int(tm["track_id"])
+                    tracked_tm_label = _player_label(tm)
+
+            # Check if gap to that runner widens across win_kfs
+            gap_growth_m = 0.0
+            if tracked_tm_tid is not None and len(win_kfs) >= 2:
+                last_kf = win_kfs[-1]
+                dk_last = next((p for p in last_kf.get("players", []) if int(p["track_id"]) == m["track_id"] and p.get("norm_xy")), None)
+                tk_last = next((p for p in last_kf.get("players", []) if int(p["track_id"]) == tracked_tm_tid and p.get("norm_xy")), None)
+                if dk_last is not None and tk_last is not None:
+                    end_gap = float(np.linalg.norm(
+                        _norm_to_meters(tk_last["norm_xy"], pitch_x_m, pitch_y_m)
+                        - _norm_to_meters(dk_last["norm_xy"], pitch_x_m, pitch_y_m)
+                    ))
+                    gap_growth_m = end_gap - nearest_tm_m0
+
+            eff_gap = max(nearest_tm_m0, m["dist0_m"] if tracked_tm_tid is None else nearest_tm_m0)
+            if 3.2 < eff_gap <= 18.0 and (m["mean_closing_mps"] < 0.85 or gap_growth_m >= 1.5):
+                passive_candidates.append({
+                    "track_id": m["track_id"],
+                    "label": m["label"],
+                    "team": pressing_team,
+                    "shirt_no": d0_obj.get("shirt_no"),
+                    "gap_m": round(eff_gap, 2),
+                    "gap_growth_m": round(gap_growth_m, 2),
+                    "mean_closing_mps": m["mean_closing_mps"],
+                    "untracked_runner_label": tracked_tm_label,
+                    "reason": "failed_to_track_runner" if gap_growth_m >= 1.5 else "passive_escorting_gap_over_3_2m",
+                    "_score": (2.0 if gap_growth_m >= 1.5 else 0.0) + max(0.0, 1.2 - m["mean_closing_mps"]) * 2.0 + max(0.0, 10.0 - eff_gap) * 0.15,
+                })
+        passive_candidates.sort(key=lambda c: -c["_score"])
+        passive_defender = None
+        if passive_candidates:
+            passive_defender = {k: v for k, v in passive_candidates[0].items() if k != "_score"}
+
         results.append({
             "trigger_source": tr["trigger_source"],
             "t_sec": round(t_kf0, 2),
@@ -784,6 +891,10 @@ def analyze_pressing_events(
             "pressing_team": pressing_team,
             "press_class": press_class,
             "press_label": press_label,
+            "press_outcome": press_outcome,
+            "press_outcome_reason": press_outcome_reason,
+            "post_trigger_ball_progress_m": round(ball_prog_m, 2),
+            "passive_defender": passive_defender,
             "defenders_within_12m": n_within_12m,
             "counter_press_closers": n_counter_pressers,
             "avg_closing_mps_top3": round(avg_closing_top3, 2),
@@ -793,6 +904,299 @@ def analyze_pressing_events(
         })
 
     return results
+
+
+def compute_formation_and_subunit_geometry(
+    players: List[Dict[str, Any]],
+    attack_dirs: Dict[str, int],
+    ball_norm_xy: Optional[List[float]] = None,
+    pressing_team: Optional[str] = None,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+    w_img: int = 1920,
+    h_img: int = 1040,
+) -> Dict[str, Any]:
+    """
+    Milestone L1 Lens: Computes per-freeze team line connectors (back line, midfield line),
+    pressing cage polygon (4-6 defenders around ball), and secondary sub-unit pairs
+    (flank duo vs. central midfield pivot) for LiveTag Pro geometry rendering.
+    """
+    valid = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None and not p.get("is_gk")]
+    by_team: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for p in valid:
+        by_team[str(p["team"])].append(p)
+
+    def _pack_line(plist: List[Dict[str, Any]]) -> Dict[str, Any]:
+        # Sort top-to-bottom along pitch width (y)
+        ordered = sorted(plist, key=lambda p: float(p["norm_xy"][1]))
+        return {
+            "track_ids": [int(p["track_id"]) for p in ordered],
+            "labels": [_player_label(p) for p in ordered],
+            "norm_points": [[round(float(p["norm_xy"][0]), 4), round(float(p["norm_xy"][1]), 4)] for p in ordered],
+            "screen_points": [_norm_to_screen((float(p["norm_xy"][0]), float(p["norm_xy"][1])), w_img, h_img) for p in ordered],
+            "mean_x_norm": round(float(np.mean([float(p["norm_xy"][0]) for p in ordered])), 4) if ordered else 0.5,
+        }
+
+    team_lines: Dict[str, Any] = {}
+    sub_units: Dict[str, List[Dict[str, Any]]] = {}
+
+    for team, plist in by_team.items():
+        atk = int(attack_dirs.get(team, 1))
+        # Sort deepest (own goal) -> highest (opponent goal)
+        depth_sorted = sorted(plist, key=lambda p: float(p["norm_xy"][0]) * float(atk))
+        n = len(depth_sorted)
+        if n >= 6:
+            n_back = min(4, max(3, n // 3))
+            n_mid = min(4, max(2, n - n_back - 1))
+            back_p = depth_sorted[:n_back]
+            mid_p = depth_sorted[n_back:n_back + n_mid]
+        elif n >= 4:
+            back_p = depth_sorted[:2]
+            mid_p = depth_sorted[2:]
+        else:
+            back_p = depth_sorted
+            mid_p = []
+
+        team_lines[team] = {
+            "attack_dir": atk,
+            "back_line": _pack_line(back_p),
+            "midfield_line": _pack_line(mid_p),
+        }
+
+        # Secondary sub-unit pairs: central midfield pivot vs wide flank duo
+        t_units: List[Dict[str, Any]] = []
+        central = [p for p in plist if 0.30 <= float(p["norm_xy"][1]) <= 0.70]
+        if len(central) >= 2:
+            # Closest central pair = midfield pivot
+            best_pair = None
+            best_d = 1e9
+            for i in range(len(central)):
+                for j in range(i + 1, len(central)):
+                    d = float(np.linalg.norm(
+                        _norm_to_meters(central[i]["norm_xy"], pitch_x_m, pitch_y_m)
+                        - _norm_to_meters(central[j]["norm_xy"], pitch_x_m, pitch_y_m)
+                    ))
+                    if 2.0 <= d < best_d:
+                        best_d = d
+                        best_pair = (central[i], central[j])
+            if best_pair is not None:
+                t_units.append({
+                    "subunit_type": "central_midfield_pivot",
+                    "role_style": "secondary_amber",
+                    "distance_m": round(best_d, 2),
+                    **_pack_line(list(best_pair)),
+                })
+
+        for flank_name, cond in (
+            ("top_flank_duo", lambda y: y < 0.36),
+            ("bottom_flank_duo", lambda y: y > 0.64),
+        ):
+            flank_p = [p for p in plist if cond(float(p["norm_xy"][1]))]
+            if len(flank_p) >= 2:
+                flank_p.sort(key=lambda p: float(p["norm_xy"][0]) * float(atk), reverse=True)
+                pair = flank_p[:2]
+                d = float(np.linalg.norm(
+                    _norm_to_meters(pair[0]["norm_xy"], pitch_x_m, pitch_y_m)
+                    - _norm_to_meters(pair[1]["norm_xy"], pitch_x_m, pitch_y_m)
+                ))
+                t_units.append({
+                    "subunit_type": flank_name,
+                    "role_style": "secondary_amber",
+                    "distance_m": round(d, 2),
+                    **_pack_line(pair),
+                })
+        sub_units[team] = t_units
+
+    # Pressing cage polygon: 4-6 closest defending players around ball_norm_xy sorted angularly
+    cage_polygon: Optional[Dict[str, Any]] = None
+    cage_team = pressing_team if pressing_team in by_team else (next(iter(by_team.keys()), None))
+    if cage_team and len(by_team[cage_team]) >= 4:
+        b_m = _norm_to_meters(ball_norm_xy, pitch_x_m, pitch_y_m) if ball_norm_xy is not None else np.array([pitch_x_m * 0.5, pitch_y_m * 0.5])
+        cand = sorted(
+            by_team[cage_team],
+            key=lambda p: float(np.linalg.norm(_norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) - b_m)),
+        )[: min(6, len(by_team[cage_team]))]
+        pts_m = np.stack([_norm_to_meters(p["norm_xy"], pitch_x_m, pitch_y_m) for p in cand], axis=0)
+        cx, cy = float(np.mean(pts_m[:, 0])), float(np.mean(pts_m[:, 1]))
+        angles = [math.atan2(float(pt[1]) - cy, float(pt[0]) - cx) for pt in pts_m]
+        order = sorted(range(len(cand)), key=lambda i: angles[i])
+        ordered = [cand[i] for i in order]
+        cage_polygon = {
+            "team": cage_team,
+            "player_count": len(ordered),
+            "track_ids": [int(p["track_id"]) for p in ordered],
+            "labels": [_player_label(p) for p in ordered],
+            "norm_points": [[round(float(p["norm_xy"][0]), 4), round(float(p["norm_xy"][1]), 4)] for p in ordered],
+            "screen_points": [_norm_to_screen((float(p["norm_xy"][0]), float(p["norm_xy"][1])), w_img, h_img) for p in ordered],
+        }
+
+    return {
+        "team_lines": team_lines,
+        "sub_units": sub_units,
+        "pressing_cage_polygon": cage_polygon,
+    }
+
+
+def detect_exploitable_zones(
+    players: List[Dict[str, Any]],
+    attack_dirs: Dict[str, int],
+    ball_norm_xy: Optional[List[float]] = None,
+    possession_team: Optional[str] = None,
+    pitch_x_m: float = DEFAULT_PITCH_X_M,
+    pitch_y_m: float = DEFAULT_PITCH_Y_M,
+    w_img: int = 1920,
+    h_img: int = 1040,
+) -> Dict[str, Any]:
+    """
+    Milestone L1 Lens: Detects exploitable spatial zones on any freeze frame:
+      (a) `hatched_pockets`: open quadrilateral voids between a team's defensive & midfield
+          lines (`width_m > 12.0m`, `depth_m >= 4.0m`, zero interior defenders).
+      (b) `weak_side_isolations`: ball-side overload (`>= 3v2`) leaving a wide attacking
+          receiver isolated `1v1` / `1v0` on the far flank.
+    """
+    valid = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None and not p.get("is_gk")]
+    geom = compute_formation_and_subunit_geometry(
+        valid, attack_dirs, ball_norm_xy=ball_norm_xy, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m, w_img=w_img, h_img=h_img
+    )
+
+    hatched_pockets: List[Dict[str, Any]] = []
+    for def_team, lines in geom["team_lines"].items():
+        back_pts = lines["back_line"]["norm_points"]
+        mid_pts = lines["midfield_line"]["norm_points"]
+        if len(back_pts) < 2 or len(mid_pts) < 2:
+            continue
+        x_back = float(lines["back_line"]["mean_x_norm"])
+        x_mid = float(lines["midfield_line"]["mean_x_norm"])
+        x_lo, x_hi = min(x_back, x_mid), max(x_back, x_mid)
+        depth_m = (x_hi - x_lo) * float(pitch_x_m)
+        if depth_m < 4.0:
+            continue
+
+        # Find widest open vertical (y) gap between defending players inside the between-lines band
+        def_ys = sorted([
+            float(p["norm_xy"][1])
+            for p in valid
+            if str(p["team"]) == def_team and (x_lo + 0.015) < float(p["norm_xy"][0]) < (x_hi - 0.015)
+        ])
+        y_bounds = [0.14] + def_ys + [0.86]
+        best_y0, best_y1 = 0.14, 0.86
+        best_span_m = 0.0
+        for i in range(len(y_bounds) - 1):
+            span_m = (y_bounds[i + 1] - y_bounds[i]) * float(pitch_y_m)
+            if span_m > best_span_m:
+                best_span_m = span_m
+                best_y0, best_y1 = y_bounds[i], y_bounds[i + 1]
+
+        if best_span_m > 12.0:
+            # Shrink margins gently so the quadrilateral sits cleanly inside the open grass pocket
+            pad_x = min(0.015, (x_hi - x_lo) * 0.12)
+            pad_y = min(0.03, (best_y1 - best_y0) * 0.08)
+            qx0, qx1 = round(x_lo + pad_x, 4), round(x_hi - pad_x, 4)
+            qy0, qy1 = round(best_y0 + pad_y, 4), round(best_y1 - pad_y, 4)
+            quad_norm = [[qx0, qy0], [qx1, qy0], [qx1, qy1], [qx0, qy1]]
+            hatched_pockets.append({
+                "defending_team": def_team,
+                "width_m": round(best_span_m, 2),
+                "depth_m": round(depth_m, 2),
+                "area_m2": round(best_span_m * depth_m, 1),
+                "centroid_norm_xy": [round(0.5 * (qx0 + qx1), 4), round(0.5 * (qy0 + qy1), 4)],
+                "polygon_norm_xy": quad_norm,
+                "polygon_screen_xy": [_norm_to_screen((pt[0], pt[1]), w_img, h_img) for pt in quad_norm],
+            })
+
+    # Weak-side 1v1 isolation detection
+    weak_side_isolations: List[Dict[str, Any]] = []
+    teams_present = sorted({str(p["team"]) for p in valid})
+    if ball_norm_xy is not None and len(teams_present) >= 2:
+        by_n = float(ball_norm_xy[1])
+        ball_on_top = by_n < 0.50
+        atk_teams = [possession_team] if (possession_team in teams_present) else teams_present
+        for atk_t in atk_teams:
+            def_t = next((t for t in teams_present if t != atk_t), None)
+            if def_t is None:
+                continue
+            atk_p = [p for p in valid if str(p["team"]) == atk_t]
+            def_p = [p for p in valid if str(p["team"]) == def_t]
+            ball_side_atk = [p for p in atk_p if (float(p["norm_xy"][1]) < 0.58 if ball_on_top else float(p["norm_xy"][1]) > 0.42)]
+            ball_side_def = [p for p in def_p if (float(p["norm_xy"][1]) < 0.58 if ball_on_top else float(p["norm_xy"][1]) > 0.42)]
+            if len(ball_side_atk) >= 3 and len(ball_side_def) >= 2:
+                # Look for wide receiver isolated on the opposite (weak) flank
+                weak_cands = [
+                    p for p in atk_p
+                    if (float(p["norm_xy"][1]) >= 0.68 if ball_on_top else float(p["norm_xy"][1]) <= 0.32)
+                ]
+                for wc in weak_cands:
+                    w_m = _norm_to_meters(wc["norm_xy"], pitch_x_m, pitch_y_m)
+                    def_dists = sorted([float(np.linalg.norm(_norm_to_meters(d["norm_xy"], pitch_x_m, pitch_y_m) - w_m)) for d in def_p])
+                    defs_within_10m = sum(1 for d in def_dists if d <= 10.0)
+                    nearest_d = def_dists[0] if def_dists else 25.0
+                    if defs_within_10m <= 1 and nearest_d >= 3.5:
+                        wx, wy = round(float(wc["norm_xy"][0]), 4), round(float(wc["norm_xy"][1]), 4)
+                        weak_side_isolations.append({
+                            "attacking_team": atk_t,
+                            "defending_team": def_t,
+                            "receiver_track_id": int(wc["track_id"]),
+                            "receiver_label": _player_label(wc),
+                            "receiver_shirt_no": wc.get("shirt_no"),
+                            "weak_flank": "bottom" if ball_on_top else "top",
+                            "ball_side_overload": f"{len(ball_side_atk)}v{len(ball_side_def)}",
+                            "defenders_within_10m": defs_within_10m,
+                            "nearest_defender_dist_m": round(nearest_d, 2),
+                            "isolation_radius_m": round(min(9.0, max(4.5, nearest_d * 0.75)), 2),
+                            "zone_center_norm_xy": [wx, wy],
+                            "zone_center_screen_xy": _norm_to_screen((wx, wy), w_img, h_img),
+                        })
+
+    return {
+        "hatched_pockets": hatched_pockets,
+        "weak_side_isolations": weak_side_isolations,
+    }
+
+
+def enforce_non_overlapping_clip_windows(
+    clip_windows: List[Dict[str, Any]],
+    min_frame: int = 0,
+    max_frame: Optional[int] = None,
+    min_window_frames: int = 30,
+) -> List[Dict[str, Any]]:
+    """
+    Milestone L1 Invariant: Enforces strictly monotonic non-overlapping chronological
+    clip windows (`clip[i+1].start_frame > clip[i].end_frame`) across all narrative beats
+    so duplicate corner-flag replays (`12:19-12:22` overlap) are mathematically impossible.
+    """
+    if not clip_windows:
+        return []
+    ordered = sorted(
+        [dict(w) for w in clip_windows],
+        key=lambda w: (int(w.get("start_frame", 0)), int(w.get("end_frame", 0))),
+    )
+    out: List[Dict[str, Any]] = []
+    cursor = int(min_frame)
+    hi_cap = int(max_frame) if max_frame is not None else 10**9
+
+    for idx, w in enumerate(ordered):
+        s_raw = int(w.get("start_frame", cursor))
+        e_raw = int(w.get("end_frame", s_raw + min_window_frames))
+        span = max(int(min_window_frames), e_raw - s_raw)
+
+        # Strictly greater than previous end_frame (`start_frame >= prev_end + 1`)
+        s_new = max(cursor, s_raw)
+        # Reserve enough room if max_frame is bounded
+        rem_beats = len(ordered) - idx - 1
+        max_s_allowed = hi_cap - (rem_beats + 1) * int(min_window_frames) - rem_beats
+        if max_frame is not None and s_new > max_s_allowed:
+            s_new = max(cursor, max_s_allowed)
+        e_new = min(hi_cap - rem_beats * (int(min_window_frames) + 1), s_new + span)
+        if e_new < s_new + 1:
+            e_new = min(hi_cap, s_new + max(1, min_window_frames))
+
+        item = dict(w)
+        item["start_frame"] = int(s_new)
+        item["end_frame"] = int(e_new)
+        out.append(item)
+        cursor = int(e_new) + 1
+
+    return out
 
 
 def enrich_tactical_timeline(
@@ -821,9 +1225,15 @@ def enrich_tactical_timeline(
     # 1. Pressing classifier + laggards + cover shadows
     pressing_analysis = analyze_pressing_events(timeline, pitch_x_m=pitch_x_m, pitch_y_m=pitch_y_m)
 
-    # 2. Passing networks + Counterfactual Ghost simulation grounded on progressive/actual passes
+    # 2. Passing networks + Counterfactual Ghost simulation + 8-Lens Spatial Geometry
     passing_networks: List[Dict[str, Any]] = []
     counterfactual_ghosts: List[Dict[str, Any]] = []
+    spatial_geometry_snapshots: List[Dict[str, Any]] = []
+    raw_clip_windows: List[Dict[str, Any]] = []
+    fps = float(meta.get("fps", 30.0))
+    clip_start_abs = float((meta.get("match_clock_range") or {}).get("start_sec", 0.0))
+    clip_end_abs = float((meta.get("match_clock_range") or {}).get("end_sec", clip_start_abs + 90.0))
+    max_clip_f = max(120, int(round((clip_end_abs - clip_start_abs) * fps)))
 
     sample_moments: List[Tuple[int, Optional[int], str, str]] = []
     for cue in cues:
@@ -886,6 +1296,45 @@ def enrich_tactical_timeline(
         }
         passing_networks.append(net_entry)
 
+        # Milestone L1: Formation/sub-unit geometry + hatched pockets & weak-side isolations at this moment
+        opp_team = next((t for t in attack_dirs.keys() if t != c_team), None)
+        form_geom = compute_formation_and_subunit_geometry(
+            players,
+            attack_dirs,
+            ball_norm_xy=kf.get("ball_norm_xy"),
+            pressing_team=opp_team,
+            pitch_x_m=pitch_x_m,
+            pitch_y_m=pitch_y_m,
+            w_img=w_img,
+            h_img=h_img,
+        )
+        zones = detect_exploitable_zones(
+            players,
+            attack_dirs,
+            ball_norm_xy=kf.get("ball_norm_xy"),
+            possession_team=c_team,
+            pitch_x_m=pitch_x_m,
+            pitch_y_m=pitch_y_m,
+            w_img=w_img,
+            h_img=h_img,
+        )
+        spatial_geometry_snapshots.append({
+            "keyframe_sec": int(kf.get("sec", k_i)),
+            "abs_sec": float(kf.get("abs_sec", k_i)),
+            "clock": m_clk or kf.get("clock", ""),
+            "moment_type": m_type,
+            "possession_team": c_team,
+            **form_geom,
+            **zones,
+        })
+        loc_f = int(round((float(kf.get("abs_sec", k_i)) - clip_start_abs) * fps))
+        raw_clip_windows.append({
+            "moment_type": m_type,
+            "clock": m_clk or kf.get("clock", ""),
+            "start_frame": max(0, loc_f - int(round(3.0 * fps))),
+            "end_frame": min(max_clip_f, loc_f + int(round(5.0 * fps))),
+        })
+
         # Ground GhostCounterfactualOverlay strictly on a real progressive/dangerous lane (forward_gain > 0)
         top_opt = net["progressive_options"][0]
         if top_opt["openness_pct"] >= 50 and float(top_opt["forward_gain"]) > 0.0:
@@ -915,7 +1364,15 @@ def enrich_tactical_timeline(
                 })
 
     counterfactual_ghosts.sort(key=lambda g: (0 if g.get("is_actual_pass") else 1, -g["prob_drop_pct"]))
+    chronological_clip_windows = enforce_non_overlapping_clip_windows(raw_clip_windows, min_frame=0, max_frame=max_clip_f)
     elapsed_ms = round((time.time() - t0) * 1000.0, 1)
+
+    total_pockets = sum(len(s.get("hatched_pockets") or []) for s in spatial_geometry_snapshots)
+    total_isolations = sum(len(s.get("weak_side_isolations") or []) for s in spatial_geometry_snapshots)
+    press_outcomes = {
+        k: sum(1 for r in pressing_analysis if r.get("press_outcome") == k)
+        for k in ("SUCCEEDED", "BROKEN")
+    }
 
     enriched = {
         "metadata": meta,
@@ -928,13 +1385,19 @@ def enrich_tactical_timeline(
                 cls: sum(1 for r in pressing_analysis if r["press_class"] == cls)
                 for cls in ("COUNTER_PRESS", "HIGH_TRAP", "MID_BLOCK_DROP_OFF")
             },
+            "pressing_outcome_counts": press_outcomes,
             "passing_networks_computed": len(passing_networks),
             "counterfactual_ghosts_found": len(counterfactual_ghosts),
             "best_ghost_drop_pct": counterfactual_ghosts[0]["prob_drop_pct"] if counterfactual_ghosts else 0,
+            "spatial_snapshots_computed": len(spatial_geometry_snapshots),
+            "hatched_pockets_found": total_pockets,
+            "weak_side_isolations_found": total_isolations,
         },
         "pressing_analysis": pressing_analysis,
         "passing_networks": passing_networks,
         "counterfactual_ghosts": counterfactual_ghosts,
+        "spatial_geometry": spatial_geometry_snapshots,
+        "chronological_clip_windows": chronological_clip_windows,
         "telestration_cues": cues,
         "possession_chain": timeline.get("possession_chain", []),
     }
