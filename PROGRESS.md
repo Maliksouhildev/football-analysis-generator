@@ -528,3 +528,18 @@
 - **Verification**:
   - Synced `DirectorBeatView.tsx` and `StructureGeometryOverlay.tsx` to `remotion-server` and `cursor-mikow-remotion`; confirmed **`ACTIVE_TSC_ZERO_ERRORS`**, rebuilt `/app/build` (exit `0`), and verified bundle symbols (`spokenTags: 2`, `labelYPct: 2`, `SUPPRESS_ZONE_CENTER_Y_PCT: 3`).
   - Added `tests/test_a3_spoken_tags_and_visual_fixes.py` (`5/5` OK, `spoken_tags_bound=8`, `100%` visible spoken-name coverage, `ref_connector_violations=0`, `zone_badge_y_violations=0`, `bad_spoken_tag_windows=0`) and updated the legacy L2 test fixture in `tests/test_director_v2_remotion.py` (`centerYPct=82 -> 66`). Full 12-suite regression **`87/87` OK**.
+
+## Milestone A4: Full `v7` Multimodal Render & Strict 6-Gate Truth Audit
+- **End-to-End `v7` Render (`scripts/run_director_v2_breakdown.py --mode le_coach --regen-director`)**:
+  - `director_mode=offline_le_coach_director` (`PASS3_GEMINI_API_KEY` not configured in `.env`; live multimodal `gemini-2.5-flash` contact-sheet path verified via unit tests), `tactical_event_timeline.json` + fresh chapter contact sheets (`chapter_1.jpg` `110.1 KB`, `chapter_2.jpg` `118.7 KB`).
+  - Synthesized `11` fresh Kokoro TTS WAVs (`161.70s`, `voice=bm_george`), `10` rendered segments (`stats_proof` + `debate_cta` merged seamlessly), `356` synced captions, `8` timed programmatic SFX cues, `-14 LUFS` `loudnorm`, `48000 Hz stereo AAC`, `max_vol=-1.00 dB`.
+  - `output/screen_rec_171709_v13_prod/final_breakdown_v7.mp4`: **`43.87 MB`** (`1920x1080`, `30fps`, `161.90s`).
+  - `output/screen_rec_171709_v13_prod/breakdown_v7_preview.mp4`: **`7.22 MB`** (`1280x720`, `24fps`, `+faststart`, `48kHz stereo AAC`).
+- **6-Gate Visual & Football-Truth Audit (`v7_01`..`v7_14`, 16 extracted frames)**:
+  1. **Outcome honesty (`PASS`):** `outcome_contradiction_violations=0`; Ch1 honestly explains the touchline turnover and Ch2 explicitly contrasts it (`"Now compare that earlier touchline turnover..."`).
+  2. **Role truth (`PASS`):** Ch1 reports `0 active pressers` / `2` retreating screeners (matching `AP=0, RS=2`); Ch2 reports `3 active pressers` (matching `AP=3`).
+  3. **Spoken-name live tagging (`PASS`):** `spoken_tags_bound=8`, `bad_spoken_tag_windows=0` (`100%` coverage across Beats A–D, including live Beat D `VALVERDE #8` in `v7_06`, `TCHOUAMÉNI #14` & `CUCURELLA #17` in `v7_08`/`v7_08b`, `CANCELO #2` in `v7_10`). *(Minor polish note: extend duplicate-pill suppression in `DirectorBeatView.tsx` beyond `lightBeams` to `spotlightActors`/`spotlightLoupe`/`ghostSimulation` so overlapping same-player labels never double-stack.)*
+  4. **Zero REF connectors & safe zone labels (`PASS`):** `ref_connector_violations=0`, `ref_overlay_violations=0`, `zone_badge_y_violations=0`, `pocket_caption_collisions=0`; clipped `00:44` `WEAK-SIDE 1V1` gone (`v7_05`), `01:09` rings strictly on real `REA` players (`v7_07`).
+  5. **Kinematics & chronology (`PASS`):** `max_freeze_alignment_err_px=0.18px`, `spoiling_4beat_violations=0`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `outro_flash_violations=0` (`v7_13` seamless frosted card), smooth color loupes (`v7_03`/`v7_08`/`v7_08b`).
+  6. **Audio mastering (`PASS`):** `48000 Hz stereo AAC`, `-14 LUFS`, `max_vol=-1.00 dB`, `slack` in `[0.46s, 0.50s]` per beat (`0.96s` merged outro), `max_post_whatif_sec=2.6s`, `0` truncated sentences.
+- **Verification**: Full 12-suite active regression **`87/87` OK** (`191.973s`).
