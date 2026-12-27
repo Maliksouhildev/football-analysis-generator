@@ -44,12 +44,14 @@ const formatShirtBadge = (shirtNo?: number | string | null): string | null => {
 };
 
 const shortenName = (label: string): string => {
-  const parts = label.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'TEAMMATE';
-  const lower = label.toLowerCase();
-  if (lower.startsWith('a ') || lower.startsWith('the ')) {
-    return label.toUpperCase();
+  const s = (label || '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (/^(?:a|an|the)\s+/.test(lower) || /\b(midfielder|forward|defender|goalkeeper|keeper|player|teammate|carrier|unknown)\b/.test(lower)) {
+    return '';
   }
+  const parts = s.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '';
   return parts[parts.length - 1].toUpperCase();
 };
 
@@ -200,7 +202,8 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
         })}
       </svg>
 
-      {/* Carrier badge */}
+      {/* Carrier badge (ring-only when UNKNOWN/generic) */}
+      {shortenName(carrier.label) && (
       <div
         style={{
           position: 'absolute',
@@ -252,86 +255,97 @@ export const PassNetworkOverlay: React.FC<PassNetworkOverlayProps> = ({
           {shortenName(carrier.label)}
         </span>
       </div>
+      )}
 
-      {/* Animated percentage pills for top 3 teammates */}
-      {topOptions.map((opt, idx) => {
-        const staggerStart = 12 + idx * 9;
-        const pop = spring({
-          frame: Math.max(0, relFrame - staggerStart),
-          fps,
-          config: { damping: 14, stiffness: 150, mass: 0.7 },
-        });
-        const countP = interpolate(relFrame, [staggerStart, staggerStart + 28], [0, 1], {
-          extrapolateLeft: 'clamp',
-          extrapolateRight: 'clamp',
-          easing: Easing.out(Easing.cubic),
-        });
-        const shownPct = Math.round(opt.opennessPct * countP);
-        const laneColor = getOpennessColor(opt.opennessPct);
-        const tx = (opt.xPct / 100) * canvasW;
-        const ty = (opt.yPct / 100) * canvasH;
-        // Offset pill nicely outside the receiver ring without stacking onto top HUD
-        const offsetY = ty < canvasH * 0.22 ? 26 : -48 - (idx === 1 ? 18 : 0);
-        const offsetX = idx === 2 ? 22 : idx === 1 ? -18 : 0;
-        const safeLeft = Math.max(120, Math.min(canvasW - 120, tx + offsetX));
-        const safeTop = Math.max(96, Math.min(canvasH - 170, ty + offsetY));
-        const shortName = opt.shortLabel || shortenName(opt.label);
+      {/* Animated percentage pills for top 3 teammates (vertical anti-overlap repulsion >= 38px) */}
+      {(() => {
+        const placed: { x: number; y: number }[] = [];
+        return topOptions.map((opt, idx) => {
+          const staggerStart = 12 + idx * 9;
+          const pop = spring({
+            frame: Math.max(0, relFrame - staggerStart),
+            fps,
+            config: { damping: 14, stiffness: 150, mass: 0.7 },
+          });
+          const countP = interpolate(relFrame, [staggerStart, staggerStart + 28], [0, 1], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+            easing: Easing.out(Easing.cubic),
+          });
+          const shownPct = Math.round(opt.opennessPct * countP);
+          const laneColor = getOpennessColor(opt.opennessPct);
+          const tx = (opt.xPct / 100) * canvasW;
+          const ty = (opt.yPct / 100) * canvasH;
+          const offsetY = ty < canvasH * 0.22 ? 26 : -48 - (idx === 1 ? 18 : 0);
+          const offsetX = idx === 2 ? 22 : idx === 1 ? -18 : 0;
+          const safeLeft = Math.max(120, Math.min(canvasW - 120, tx + offsetX));
+          let safeTop = Math.max(96, Math.min(canvasH - 170, ty + offsetY));
+          for (const pl of placed) {
+            if (Math.abs(safeLeft - pl.x) < 185 && Math.abs(safeTop - pl.y) < 38) {
+              safeTop = safeTop >= pl.y ? Math.min(canvasH - 170, pl.y + 38) : Math.max(96, pl.y - 38);
+            }
+          }
+          placed.push({ x: safeLeft, y: safeTop });
+          const shortName = opt.shortLabel || shortenName(opt.label);
 
-        return (
-          <div
-            key={`pn-pill-${idx}`}
-            style={{
-              position: 'absolute',
-              left: safeLeft,
-              top: safeTop,
-              transform: `translate(-50%, -50%) scale(${0.75 + 0.25 * pop})`,
-              opacity: Math.min(1, pop),
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              padding: '6px 12px',
-              borderRadius: 999,
-              background: 'rgba(11, 18, 32, 0.88)',
-              border: `1.5px solid ${laneColor}`,
-              boxShadow: `0 6px 20px rgba(0,0,0,0.48), 0 0 14px ${laneColor}38`,
-              backdropFilter: 'blur(12px)',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            <span
+          return (
+            <div
+              key={`pn-pill-${idx}`}
               style={{
-                width: 8,
-                height: 8,
-                borderRadius: '50%',
-                background: laneColor,
-                boxShadow: `0 0 8px ${laneColor}`,
-              }}
-            />
-            <span
-              style={{
-                color: '#F1F5F9',
-                fontFamily: 'Inter, system-ui, sans-serif',
-                fontWeight: 700,
-                fontSize: 13,
-                letterSpacing: '0.04em',
+                position: 'absolute',
+                left: safeLeft,
+                top: safeTop,
+                transform: `translate(-50%, -50%) scale(${0.75 + 0.25 * pop})`,
+                opacity: Math.min(1, pop),
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '6px 12px',
+                borderRadius: 999,
+                background: 'rgba(11, 18, 32, 0.88)',
+                border: `1.5px solid ${laneColor}`,
+                boxShadow: `0 6px 20px rgba(0,0,0,0.48), 0 0 14px ${laneColor}38`,
+                backdropFilter: 'blur(12px)',
+                whiteSpace: 'nowrap',
               }}
             >
-              {shortName}
-            </span>
-            <span
-              style={{
-                color: laneColor,
-                fontFamily: 'Inter, system-ui, sans-serif',
-                fontWeight: 900,
-                fontSize: 16,
-                fontVariantNumeric: 'tabular-nums',
-              }}
-            >
-              {shownPct}%
-            </span>
-          </div>
-        );
-      })}
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: laneColor,
+                  boxShadow: `0 0 8px ${laneColor}`,
+                }}
+              />
+              {shortName && (
+                <span
+                  style={{
+                    color: '#F1F5F9',
+                    fontFamily: 'Inter, system-ui, sans-serif',
+                    fontWeight: 700,
+                    fontSize: 13,
+                    letterSpacing: '0.04em',
+                  }}
+                >
+                  {shortName}
+                </span>
+              )}
+              <span
+                style={{
+                  color: laneColor,
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  fontWeight: 900,
+                  fontSize: 16,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {shownPct}%
+              </span>
+            </div>
+          );
+        });
+      })()}
 
       {/* Compact legend pill top-right */}
       <div

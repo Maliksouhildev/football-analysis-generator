@@ -280,3 +280,17 @@
   - `breakdown_v2_preview.mp4`: **`7.32 MB`** (`1280x720` H.264 `crf=28` `+faststart`, keeping **AAC `48kHz` stereo audio**).
   - Automated pre-flight: `passed=true`, `0` truncated audio beats, `0` dead freezes > 4.5s, `0` `"0"` circles, `0` `"units"` jargon, `159` synced captions, all 3 new overlays visually verified frame-by-frame.
 - **Unit Tests**: Added `tests/test_director_v2_remotion.py` -> **58/58 passing** (`1.073s`).
+
+## Milestone V1: Clean Broadcast UI — Per-Frame Tracked Badges, Zero Clutter, Zero Overlaps
+- **Per-Frame Tracked Trajectories (`vision_pipeline/director_remotion_builder.py`, `DirectorBeatView.tsx`)**:
+  - Loaded dense stitched track trajectories (`79` tracks from `pass12_cache.pkl`, fallback `keyframes_1hz`) and attached per-composition-frame `trajectory: [[xPct, yPct], ...]` arrays synced 1:1 with `speed_1.4x`/`normal_1.0x`/`slowmo_0.4x`/freeze timing (`missing_trajectories=0`).
+  - `DirectorBeatView.tsx` resolves exact player foot coordinates at every `frame` via `resolveActorPct()`, keeping ground rings and name pills glued to running players with zero drift.
+- **Zero Generic Pills, Compact Last Names & Anti-Overlap (`director_remotion_builder.py`, `DirectorBeatView.tsx`, `PassNetworkOverlay.tsx`, `GhostCounterfactualOverlay.tsx`)**:
+  - Added `is_generic_role_label()` / `_compact_last_name_label()` + TSX guards eliminating all `"A BARCELONA MIDFIELDER"` / `"A REAL MADRID FORWARD"` badge strings (`UNKNOWN` players render clean pulsing ground rings only).
+  - Compacted named pills to **LAST NAME ONLY** (`VALVERDE`, `CANCELO`, `TCHOUAMÉNI`, etc.), hard-capped simultaneous text pills to `<= 3` (`max_concurrent_pills=2`), and added vertical anti-overlap repulsion (`min_dy >= 34px` in `DirectorBeatView`, `>= 38px` in `PassNetworkOverlay`).
+- **Top-Center Auto-Dismiss Chapter Pill & Bottom-Chrome Auto-Skip**:
+  - Moved chapter banner from top-left (overlapping `BAR 0 RMA 0`) to a centered top pill (`left: '50%'`, `translate(-50%, ...)`) that animates in, holds `2.5s`, and fades out cleanly (`bad_banners=0`).
+  - Added `detect_bottom_chrome_skip_sec()` auto-detecting and skipping raw Media Player bottom-bar UI chrome (`>= 2.2s`, fallback `4.2s`).
+- **Verification**:
+  - Unit tests: **`59/59` passing (`3.229s`)**; pre-flight audit `passed=true`, `generic_pills=0`, `max_concurrent_pills=2`, `missing_trajectories=0`, `bad_banners=0`, `zero_badges=0`, `dead_freezes=0`.
+  - Synced updated TSX to `remotion-server` & `cursor-mikow-remotion:/app/src`, verified `tsc --noEmit` (`0` errors in B5/V1 components), and rebuilt `/app/build` (`exit 0`).

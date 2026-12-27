@@ -27,7 +27,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.run_tactical_breakdown import _dispatch_and_poll_remotion, ensure_local_docker_services
-from vision_pipeline.director_remotion_builder import build_director_v2_remotion_payload
+from vision_pipeline.director_remotion_builder import (
+    build_director_v2_remotion_payload,
+    is_generic_role_label,
+)
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -39,30 +42,68 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
     overlays_seen = {"pass_network": False, "ghost_simulation": False, "stat_and_map_card": False}
     zero_badges = 0
     dead_freezes = 0
+    generic_pills = 0
+    max_concurrent_pills = 0
+    missing_trajectories = 0
+    bad_banners = 0
 
     for seg in payload.get("segments", []):
         dd = seg.get("director_data") or {}
         if dd.get("passNetwork"):
             overlays_seen["pass_network"] = True
+            pn_c = (dd["passNetwork"].get("carrier") or {}).get("label", "")
+            if pn_c and is_generic_role_label(pn_c):
+                generic_pills += 1
+            for opt in dd["passNetwork"].get("options") or []:
+                if opt.get("label") and is_generic_role_label(opt["label"]):
+                    generic_pills += 1
         if dd.get("ghostSimulation"):
             overlays_seen["ghost_simulation"] = True
+            gd = (dd["ghostSimulation"].get("defender") or {}).get("label", "")
+            if gd and is_generic_role_label(gd):
+                generic_pills += 1
         if dd.get("statAndMapCard"):
             overlays_seen["stat_and_map_card"] = True
+        if dd.get("chapterBannerPosition") != "top-center":
+            bad_banners += 1
         if dd.get("playbackMode") == "freeze":
             if (dd.get("freezeFrames", 0) > 135) or not dd.get("visualLayers"):
                 dead_freezes += 1
-        for a in dd.get("spotlightActors") or []:
+        actors = dd.get("spotlightActors") or []
+        shown = 0
+        for a in actors:
             if str(a.get("shirtNo")) == "0":
                 zero_badges += 1
+            lbl = str(a.get("label") or "")
+            if lbl and is_generic_role_label(lbl):
+                generic_pills += 1
+            if a.get("showPill") and lbl:
+                shown += 1
+        max_concurrent_pills = max(max_concurrent_pills, shown)
+        if dd.get("playbackMode") in ("speed_1.4x", "normal_1.0x", "slowmo_0.4x") and actors:
+            for a in actors:
+                if not isinstance(a.get("trajectory"), list) or len(a["trajectory"]) < 10:
+                    missing_trajectories += 1
         if dd.get("pressZone"):
             for d in dd["pressZone"].get("defenders") or []:
                 if str(d.get("shirtNo")) == "0":
                     zero_badges += 1
+                lbl = str(d.get("label") or "")
+                if lbl and is_generic_role_label(lbl):
+                    generic_pills += 1
 
     if zero_badges > 0:
         issues.append(f"Found {zero_badges} '0' shirt badges")
     if dead_freezes > 0:
         issues.append(f"Found {dead_freezes} dead/overlong freezes > 4.5s")
+    if generic_pills > 0:
+        issues.append(f"Found {generic_pills} generic role pill labels")
+    if max_concurrent_pills > 3:
+        issues.append(f"Found {max_concurrent_pills} concurrent pills (> 3)")
+    if missing_trajectories > 0:
+        issues.append(f"Found {missing_trajectories} moving spotlight actors missing per-frame trajectory")
+    if bad_banners > 0:
+        issues.append(f"Found {bad_banners} non-top-center chapter banners")
     for k, ok in overlays_seen.items():
         if not ok:
             issues.append(f"Missing required overlay: {k}")
@@ -73,6 +114,10 @@ def run_preflight_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
         "overlays_seen": overlays_seen,
         "zero_badges": zero_badges,
         "dead_freezes": dead_freezes,
+        "generic_pills": generic_pills,
+        "max_concurrent_pills": max_concurrent_pills,
+        "missing_trajectories": missing_trajectories,
+        "bad_banners": bad_banners,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),
     }

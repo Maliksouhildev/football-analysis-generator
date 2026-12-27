@@ -41,10 +41,13 @@ const formatShirt = (n?: number | string | null): string | null => {
 };
 
 const shortName = (label?: string): string => {
-  if (!label) return 'DEFENDER';
-  const l = label.toLowerCase();
-  if (l.startsWith('a ') || l.startsWith('the ')) return label.toUpperCase();
-  const parts = label.trim().split(/\s+/);
+  const s = (label || '').trim();
+  if (!s) return '';
+  const l = s.toLowerCase();
+  if (/^(?:a|an|the)\s+/.test(l) || /\b(midfielder|forward|defender|goalkeeper|keeper|player|teammate|carrier|unknown)\b/.test(l)) {
+    return '';
+  }
+  const parts = s.split(/\s+/);
   return parts[parts.length - 1].toUpperCase();
 };
 

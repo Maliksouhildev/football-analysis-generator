@@ -14,12 +14,16 @@ import { GhostCounterfactualOverlay, GhostCounterfactualOverlayProps } from './G
 import { StatAndMapCard, StatAndMapCardProps } from './StatAndMapCard';
 
 export interface DirectorSpotlightActor {
+  trackId?: number;
   xPct: number;
   yPct: number;
   label: string;
+  showPill?: boolean;
+  pillOffsetY?: number;
   shirtNo?: number | string | null;
   color?: string;
   role?: 'carrier' | 'presser' | 'receiver' | 'defender' | string;
+  trajectory?: [number, number][]; // Per-composition-frame [xPct, yPct]
 }
 
 export interface DirectorPressZoneSpec {
@@ -46,6 +50,8 @@ export interface DirectorBeatSegmentData {
   durationInFrames: number;
   audioUrl?: string;
   visualLayers: string[];
+  chapterBannerPosition?: 'top-center';
+  chapterBannerDurationSec?: number;
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
   pressZone?: DirectorPressZoneSpec;
@@ -66,6 +72,82 @@ const safeShirt = (n?: number | string | null): string | null => {
   const s = String(n).trim();
   if (!s || s === '0' || s.toLowerCase() === 'null' || s.toLowerCase() === 'nan') return null;
   return s;
+};
+
+const GENERIC_ROLE_RE = /^(?:a|an|the)\s+|^(?:track\s*[:#]?\s*\w+)$|\b(midfielder|forward|defender|goalkeeper|keeper|winger|striker|fullback|wingback|player|teammate|carrier|unknown)\b$/i;
+
+const compactLastName = (raw?: string): string => {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (low === 'player' || low === 'teammate' || low === 'carrier' || low === 'defender' || low === 'unknown') return '';
+  if (GENERIC_ROLE_RE.test(s)) return '';
+  const cleaned = s.replace(/#\d+|\([^)]*\)/g, '').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '';
+  let last = parts[parts.length - 1];
+  if (parts.length >= 2 && /^(jr|sr|ii|iii)\.?$/i.test(last)) {
+    last = `${parts[parts.length - 2]} ${last}`;
+  }
+  return last.toUpperCase();
+};
+
+const resolveActorPct = (actor: DirectorSpotlightActor, frame: number): [number, number] => {
+  const traj = actor.trajectory;
+  if (Array.isArray(traj) && traj.length > 0) {
+    const idx = Math.max(0, Math.min(traj.length - 1, Math.round(frame)));
+    return [traj[idx][0], traj[idx][1]];
+  }
+  return [actor.xPct, actor.yPct];
+};
+
+const computeRepelledPills = (
+  actors: DirectorSpotlightActor[],
+  frame: number,
+  width: number,
+  height: number,
+  maxPills: number = 3,
+  minDyPx: number = 34,
+  minDxPx: number = 190
+): Map<number, { x: number; y: number; label: string }> => {
+  const priority = (r?: string) => (r === 'carrier' ? 0 : r === 'receiver' ? 1 : r === 'defender' ? 2 : 3);
+  const candidates = actors
+    .map((a, idx) => ({ a, idx, lbl: compactLastName(a.label) }))
+    .filter(({ a, lbl }) => Boolean(lbl) && a.showPill !== false)
+    .sort((p, q) => priority(p.a.role) - priority(q.a.role) || p.idx - q.idx)
+    .slice(0, maxPills);
+
+  const items = candidates
+    .map(({ a, idx, lbl }) => {
+      const [xp, yp] = resolveActorPct(a, frame);
+      const ax = Math.max(120, Math.min(width - 120, (xp / 100) * width));
+      const ay = (yp / 100) * height;
+      const baseY = a.role === 'carrier' ? ay + 24 : ay - 44;
+      return { idx, x: ax, y: Math.max(88, Math.min(height - 150, baseY)), label: lbl };
+    })
+    .sort((p, q) => p.y - q.y);
+
+  const placed: { x: number; y: number }[] = [];
+  const result = new Map<number, { x: number; y: number; label: string }>();
+  for (const it of items) {
+    let curY = it.y;
+    for (const pl of placed) {
+      if (Math.abs(it.x - pl.x) < minDxPx && Math.abs(curY - pl.y) < minDyPx) {
+        curY = Math.min(height - 150, pl.y + minDyPx);
+      }
+    }
+    if (placed.some((pl) => Math.abs(it.x - pl.x) < minDxPx && Math.abs(curY - pl.y) < minDyPx)) {
+      for (let i = placed.length - 1; i >= 0; i--) {
+        const pl = placed[i];
+        if (Math.abs(it.x - pl.x) < minDxPx && Math.abs(curY - pl.y) < minDyPx) {
+          curY = Math.max(88, pl.y - minDyPx);
+        }
+      }
+    }
+    placed.push({ x: it.x, y: curY });
+    result.set(it.idx, { x: it.x, y: curY, label: it.label });
+  }
+  return result;
 };
 
 /**
@@ -126,8 +208,21 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
   const spotActor = data.spotlightActors?.[0];
   const badge = modeBadgeText(data.playbackMode);
 
-  // Subtle chapter card entrance
-  const hudIn = interpolate(frame, [0, 14], [0, 1], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' });
+  // Top-center chapter pill: animates in, holds for 2.5s, fades out cleanly (ZERO scorebug overlap)
+  const bannerHoldF = Math.round((data.chapterBannerDurationSec ?? 2.5) * fps);
+  const bannerIn = interpolate(frame, [0, 10], [0, 1], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' });
+  const bannerOut = interpolate(frame, [Math.max(12, bannerHoldF - 14), bannerHoldF], [1, 0], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const hudIn = Math.min(bannerIn, bannerOut);
+
+  // Per-frame spotlight actor position for vignette tracking
+  const spotPos = spotActor ? resolveActorPct(spotActor, frame) : null;
+  const repelledPills =
+    spotlightActive && data.spotlightActors && !layers.has('pass_network') && !layers.has('ghost_simulation')
+      ? computeRepelledPills(data.spotlightActors, frame, width, height, 3, 34, 190)
+      : new Map<number, { x: number; y: number; label: string }>();
 
   return (
     <AbsoluteFill style={{ backgroundColor: '#05070a', overflow: 'hidden' }}>
@@ -163,50 +258,47 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </AbsoluteFill>
         )}
 
-        {/* Spotlight vignette focused cleanly on active carrier */}
-        {spotlightActive && spotActor && (
+        {/* Spotlight vignette focused cleanly on active tracked carrier */}
+        {spotlightActive && spotPos && (
           <AbsoluteFill
             style={{
               pointerEvents: 'none',
-              background: `radial-gradient(ellipse 32% 38% at ${spotActor.xPct}% ${Math.max(10, spotActor.yPct - 6)}%, rgba(0,0,0,0) 0%, rgba(4,9,18,0.44) 100%)`,
-              opacity: isFreezeBeat ? Math.max(0.25, freezeOpacity) : 0.72,
+              background: `radial-gradient(ellipse 32% 38% at ${spotPos[0]}% ${Math.max(10, spotPos[1] - 6)}%, rgba(0,0,0,0) 0%, rgba(4,9,18,0.42) 100%)`,
+              opacity: isFreezeBeat ? Math.max(0.25, freezeOpacity) : 0.65,
             }}
           />
         )}
 
-        {/* Spotlight actor ground rings & crisp badges (zero "0" circles!) */}
+        {/* Spotlight actor ground rings & compact <= 3 tracked pills (UNKNOWN = ring only, zero clutter!) */}
         {spotlightActive && data.spotlightActors && !layers.has('pass_network') && !layers.has('ghost_simulation') && (
-          <AbsoluteFill style={{ pointerEvents: 'none', opacity: isFreezeBeat ? Math.max(0.0, freezeOpacity) : 0.92 }}>
+          <AbsoluteFill style={{ pointerEvents: 'none', opacity: isFreezeBeat ? Math.max(0.0, freezeOpacity) : 0.94 }}>
             <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
               {data.spotlightActors.map((a, idx) => {
-                const ax = (a.xPct / 100) * width;
-                const ay = (a.yPct / 100) * height;
+                const [xp, yp] = resolveActorPct(a, frame);
+                const ax = (xp / 100) * width;
+                const ay = (yp / 100) * height;
                 const col = a.color || (a.role === 'presser' ? '#EF4444' : '#38BDF8');
                 const p = 0.5 + 0.5 * Math.sin((frame + idx * 9) * 0.14);
                 return (
                   <g key={`spot-ring-${idx}`}>
-                    <ellipse cx={ax} cy={ay} rx={38 + p * 4} ry={13 + p * 1.5} fill={`${col}24`} stroke={col} strokeWidth={3} />
-                    <ellipse cx={ax} cy={ay} rx={24} ry={8} fill="none" stroke="rgba(255,255,255,0.55)" strokeWidth={1.5} />
+                    <ellipse cx={ax} cy={ay} rx={36 + p * 4} ry={12.5 + p * 1.4} fill={`${col}24`} stroke={col} strokeWidth={3} />
+                    <ellipse cx={ax} cy={ay} rx={22} ry={7.5} fill="none" stroke="rgba(255,255,255,0.52)" strokeWidth={1.4} />
                   </g>
                 );
               })}
             </svg>
             {data.spotlightActors.map((a, idx) => {
-              const ax = (a.xPct / 100) * width;
-              const ay = (a.yPct / 100) * height;
+              const pill = repelledPills.get(idx);
+              if (!pill) return null; // UNKNOWN or capped: clean pulsing ground ring only!
               const col = a.color || (a.role === 'presser' ? '#EF4444' : '#38BDF8');
               const sNo = safeShirt(a.shirtNo);
-              // Keep carrier badge cleanly below feet; stagger presser badges above/outward to prevent overlap
-              const isCarrier = a.role === 'carrier';
-              const badgeTop = isCarrier ? ay + 24 : ay - (idx % 2 === 1 ? 52 : 24);
-              const badgeLeft = isCarrier ? ax : ax + (idx % 2 === 1 ? -46 : 46);
               return (
                 <div
                   key={`spot-bdg-${idx}`}
                   style={{
                     position: 'absolute',
-                    left: Math.max(120, Math.min(width - 120, badgeLeft)),
-                    top: Math.max(70, Math.min(height - 150, badgeTop)),
+                    left: pill.x,
+                    top: pill.y,
                     transform: 'translate(-50%, 0)',
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -219,7 +311,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                     fontFamily: 'Inter, system-ui, sans-serif',
                     fontWeight: 800,
                     fontSize: 12,
-                    letterSpacing: '0.05em',
+                    letterSpacing: '0.06em',
                     whiteSpace: 'nowrap',
                     boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
                   }}
@@ -245,7 +337,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                   ) : (
                     <span style={{ width: 8, height: 8, borderRadius: '50%', background: col }} />
                   )}
-                  <span>{a.label.toUpperCase()}</span>
+                  <span>{pill.label}</span>
                 </div>
               );
             })}
@@ -338,28 +430,35 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* Sleek stationary top-left chapter card */}
-      <div
-        style={{
-          position: 'absolute',
-          left: 44,
-          top: 40,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 6,
-          opacity: hudIn,
-          transform: `translateY(${(1 - hudIn) * -10}px)`,
-          zIndex: 70,
-          pointerEvents: 'none',
-          fontFamily: 'Inter, system-ui, sans-serif',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      {/* Sleek top-center chapter pill (x = 50%, holds 2.5s then fades out — ZERO scorebug overlap) */}
+      {hudIn > 0.01 && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: 28,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            padding: '9px 18px',
+            borderRadius: 999,
+            background: 'rgba(11, 18, 32, 0.88)',
+            border: `1.5px solid ${badge.color}88`,
+            backdropFilter: 'blur(14px)',
+            boxShadow: '0 12px 32px rgba(0,0,0,0.48)',
+            opacity: hudIn,
+            transform: `translate(-50%, ${((1 - hudIn) * -14).toFixed(1)}px)`,
+            zIndex: 70,
+            pointerEvents: 'none',
+            fontFamily: 'Inter, system-ui, sans-serif',
+            whiteSpace: 'nowrap',
+          }}
+        >
           <span
             style={{
-              padding: '4px 10px',
-              borderRadius: 6,
-              background: 'rgba(11, 18, 32, 0.88)',
+              padding: '3px 9px',
+              borderRadius: 999,
+              background: `${badge.color}22`,
               border: `1px solid ${badge.color}`,
               color: badge.color,
               fontSize: 11,
@@ -369,41 +468,14 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           >
             {badge.text}
           </span>
-          <span
-            style={{
-              padding: '4px 9px',
-              borderRadius: 6,
-              background: 'rgba(11, 18, 32, 0.78)',
-              border: '1px solid rgba(255,255,255,0.16)',
-              color: '#E2E8F0',
-              fontSize: 11,
-              fontWeight: 800,
-              letterSpacing: '0.08em',
-            }}
-          >
+          <span style={{ color: '#F8FAFC', fontSize: 17, fontWeight: 900, letterSpacing: '0.02em' }}>
+            {data.title}
+          </span>
+          <span style={{ color: '#94A3B8', fontSize: 12, fontWeight: 800, letterSpacing: '0.08em' }}>
             {data.beatIndex}/{data.totalBeats} · {data.clock}
           </span>
         </div>
-        <div
-          style={{
-            padding: '9px 16px',
-            borderRadius: 10,
-            background: 'rgba(11, 18, 32, 0.82)',
-            border: '1px solid rgba(255,255,255,0.14)',
-            backdropFilter: 'blur(12px)',
-            boxShadow: '0 10px 28px rgba(0,0,0,0.40)',
-          }}
-        >
-          <div style={{ color: '#F8FAFC', fontSize: 22, fontWeight: 900, letterSpacing: '0.01em' }}>
-            {data.title}
-          </div>
-          {data.statBacking && (
-            <div style={{ color: '#94A3B8', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em', marginTop: 2 }}>
-              {data.statBacking}
-            </div>
-          )}
-        </div>
-      </div>
+      )}
     </AbsoluteFill>
   );
 };
