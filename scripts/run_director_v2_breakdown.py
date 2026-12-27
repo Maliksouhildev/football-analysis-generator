@@ -40,6 +40,7 @@ from vision_pipeline.director_remotion_builder import (
     validate_livetag_pro_props,
 )
 from vision_pipeline.tactical_director import (
+    find_meta_narration_violations,
     generate_chronological_clip_documentary,
     generate_le_coach_documentary,
     is_player_mentioned_in_narration,
@@ -135,11 +136,14 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     pocket_caption_collisions = int(meta_info.get("pocket_caption_collisions", 0))
     complexity_budget_violations = int(meta_info.get("complexity_budget_violations", 0))
     outro_flash_violations = int(meta_info.get("outro_flash_violations", 0))
+    meta_narration_violations = 0
 
-    # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, and seamless outro
+    # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, seamless outro, and zero robotic meta-narration
     segs = payload.get("segments", [])
     for si in range(len(segs)):
         d_cur = segs[si].get("director_data") or {}
+        if find_meta_narration_violations(str(d_cur.get("narrationText") or "")):
+            meta_narration_violations += 1
         r_cur = str(d_cur.get("beatRole") or "")
         if r_cur in ("board_state_freeze", "loupe_motion", "causal_freeze"):
             if len(active_overlay_layer_keys(d_cur)) > 2:
@@ -191,6 +195,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {complexity_budget_violations} beats exceeding R3 <=2 overlay complexity budget")
     if outro_flash_violations > 0:
         issues.append(f"Found {outro_flash_violations} unmerged Proof->Debate outro transitions risking raw flash")
+    if meta_narration_violations > 0:
+        issues.append(f"Found {meta_narration_violations} robotic meta-narration stage directions")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -221,6 +227,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "pocket_caption_collisions": pocket_caption_collisions,
         "complexity_budget_violations": complexity_budget_violations,
         "outro_flash_violations": outro_flash_violations,
+        "meta_narration_violations": meta_narration_violations,
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
         "captions": len(payload.get("subtitles", [])),

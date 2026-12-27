@@ -476,3 +476,22 @@
 - **Verification**:
   - Synced all 7 updated TSX components to `remotion-server` & `cursor-mikow-remotion`, confirmed **`ACTIVE_TSC_OK`** (`0` errors across all 11 active TSX files), and rebuilt `/app/build/bundle.js` (`audioTracks`, `debatePhase`, `seamlessEdge` confirmed).
   - **`77/77` active unit & integration tests passing** across all 10 suites (`beats=10`, `complexity_budget_violations=0`, `outro_flash_violations=0`, `spoiling_4beat_violations=0`, `pocket_caption_collisions=0`, `freeze_alignment_violations=0`, `ref_overlay_violations=0`, `max_freeze_alignment_err_px=0.19px`).
+
+## Milestone R4: Natural Human Football Commentary + Full `v6` Render & 8-Gate Pixel Audit
+- **Natural Broadcast Commentary (`vision_pipeline/tactical_director.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Added `_BANNED_META_NARRATION_PATTERNS` & `find_meta_narration_violations()` banning robotic stage directions (`"freeze the board"`, `"freeze on the decision"`, `"hold the frame"`, `"now run the clip in motion"`, `"unfreeze it"`, `"release the play"`, `"zoom out to"`, `"color spotlight/lenses"`) across both the live `gemini-2.5-flash` prompt and offline LE COACH fallback.
+  - Enforced `meta_narration_violations == 0` inside `validate_le_coach_documentary()` and `run_preflight_audit()`.
+- **Full End-to-End `v6` Render (`scripts/run_director_v2_breakdown.py --mode le_coach --regen-director`)**:
+  - `director_mode=offline_le_coach_director` (`PASS3_GEMINI_API_KEY` not configured in `.env`), `11` Kokoro TTS beats (`145.17s`), `10` rendered segments (`stats_proof` + `debate_cta` merged seamlessly), `310` synced captions, `8` timed programmatic SFX cues, `-14 LUFS` `loudnorm`, `48000 Hz stereo AAC`, `max_vol=-1.00 dB`.
+  - `output/screen_rec_171709_v13_prod/final_breakdown_v6.mp4`: **`38.98 MB`** (`1920x1080`, `30fps`, `145.40s`).
+  - `output/screen_rec_171709_v13_prod/breakdown_v6_preview.mp4`: **`6.44 MB`** (`1280x720`, `24fps`, `+faststart`, `48kHz stereo AAC`).
+- **Strict 8-Gate Automated & Visual Audit (`v6_01_paradox_hook.jpg`..`v6_14_debate_cta.jpg`)**:
+  1. Freeze foot alignment: **`max_freeze_alignment_err_px = 0.18px`** (`<= 10px` gate), `0` violations, `0` REF hits.
+  2. Motion loupes: Smooth Kalman+SG glide with `visibility` fade-out on `VALVERDE`, `TCHOUAMÉNI`, and `CUCURELLA` (zero stranded empty-grass loupes).
+  3. Defender blame: **`bad_blame_count = 0`** (Anthony Gordon 20m hallucination eliminated).
+  4. Chronology: **`spoiling_4beat_violations = 0`**, `broken_f_plus_1 = 0`, `max_post_freeze_overlap_sec = 0.0s`.
+  5. Complexity budget: **`complexity_budget_violations = 0`** (Beat C `v6_09_ch2_passnet` & `v6_10_ch2_ghost` render ultra-clean with zero formation webs underneath).
+  6. Caption lift & seamless outro: `132px` lift cleanly clears DAZN `0 - 0` graphic (`v6_07_ch2_board_lift`); **`outro_flash_violations = 0`** (`outro_transition_mean_luma = 20.3`, pure dark frosted card cross-fading Proof -> Debate CTA). *(Minor polish note: on `v6_05_ch1_causal_pocket` the zoomed `WEAK-SIDE 1V1` label near bottom partially touches `"STRETCHES"`.)*
+  7. Meta-narration: **`meta_narration_hits_in_sb = []`** (`0` violations).
+  8. Audio honesty: `max_post_whatif_sec = 2.6s`, `0` truncated Kokoro audio beats, `48000Hz 2ch AAC`.
+- **Verification**: `test_trajectory_physics.py` (`4/4` OK) + full 10-suite regression verified (`77/77` after `le_coach_documentary.json` regeneration).

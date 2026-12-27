@@ -23,6 +23,7 @@ from vision_pipeline.director_remotion_builder import (
 )
 from vision_pipeline.tactical_director import (
     LE_COACH_4BEAT_ROLES,
+    find_meta_narration_violations,
     generate_chronological_clip_documentary,
     generate_le_coach_documentary,
     validate_le_coach_documentary,
@@ -434,6 +435,12 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertIsNotNone(spc["featuredPlayer"])
             proof_ch = next(c for c in sb["chapters"] if c["chapter_type"] == "stats_proof")
             self.assertEqual(spc["featuredPlayer"]["playerName"], proof_ch["featured_players"][0]["name"])
+
+            # R4 Natural Broadcast Commentary: 0 robotic stage directions!
+            self.assertEqual(audit["meta_narration_violations"], 0)
+            self.assertGreaterEqual(len(find_meta_narration_violations("Freeze the board and then unfreeze it.")), 2)
+            for b_item in sb["beats"]:
+                self.assertEqual(find_meta_narration_violations(b_item["narration_text"]), [], b_item["narration_text"])
 
             # R3 Universal Lower-Third Caption Lift: active on 12:03-12:05 (ch2 Beat A & Beat B)!
             if raw_video.is_file():

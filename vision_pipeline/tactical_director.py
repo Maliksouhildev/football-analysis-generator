@@ -77,6 +77,26 @@ _BANNED_PATTERNS = [
     re.compile(r"\bseg=\d+\b", re.I),
 ]
 
+_BANNED_META_NARRATION_PATTERNS = [
+    re.compile(r"\bfreeze\s+the\s+board\b", re.I),
+    re.compile(r"\bfreeze\s+on\s+the\s+decision\b", re.I),
+    re.compile(r"\bhold\s+the\s+frame\b", re.I),
+    re.compile(r"\bnow\s+run\s+the\s+clip\s+in\s+motion\b", re.I),
+    re.compile(r"\bunfreeze\s+it\b", re.I),
+    re.compile(r"\brelease\s+the\s+play\b", re.I),
+    re.compile(r"\bzoom\s+out\s+to\b", re.I),
+    re.compile(r"\bcolor\s+(?:spotlight|lenses)\b", re.I),
+]
+
+
+def find_meta_narration_violations(text: str) -> List[str]:
+    """Returns any robotic stage-direction / meta-editing phrases detected in `text`."""
+    hits: List[str] = []
+    for pat in _BANNED_META_NARRATION_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
 
 def sanitize_football_narration(text: str) -> str:
     """Strips/rewrites any raw data jargon into clean, natural broadcast football English."""
@@ -1349,6 +1369,9 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
             jv = find_jargon_violations(nt)
             if jv:
                 errs.append(f"{b.get('beat_id')}: jargon={jv}")
+            mv = find_meta_narration_violations(nt)
+            if mv:
+                errs.append(f"{b.get('beat_id')}: meta_narration={mv}")
             if raw_clock_re.search(nt):
                 errs.append(f"{b.get('beat_id')}: raw clock timestamp in narration: {nt}")
 
@@ -1487,7 +1510,8 @@ def generate_le_coach_documentary(
             "3. Include an explicit Pattern Callback in lc_ch2_a_board linking back to Chapter 1.\n"
             f"4. Use ONLY accessible coaching lexicon when drawn on screen: {', '.join(CONTROLLED_COACHING_LEXICON)}.\n"
             "5. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
-            "6. End lc_99_debate_cta with a binary audience debate question.\n"
+            "6. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'. Narrate the football directly like a real TV analyst ('Look at Barcelona's midfield shape...', 'Watch Valverde's first touch...', 'The moment he turns, the press collapses').\n"
+            "7. End lc_99_debate_cta with a binary audience debate question.\n"
             'Return ONLY valid JSON: {"narrations": {"lc_00_paradox": "...", ...}}'
         )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={eff_key}"
@@ -1590,49 +1614,49 @@ def generate_le_coach_documentary(
         passive_gap = float(passive.get("dist_to_action_m", passive.get("gap_m", 4.2))) if has_verified_passive else 0.0
         closers = max(2, int(best_press.get("counter_press_closers", 3)))
 
-        # Beat A: Board-State Freeze (4-7s)
+        # Beat A: Board-State Setup (natural broadcast analyst tone — ZERO robotic stage directions!)
         n_1a = _narr(
             "lc_ch1_a_board",
-            f"Freeze the board before the trap springs. Look at the solid shape: {pt_name} locks its midfield block tight while {ct_name} positions {c_lbl} right between the lines.",
+            f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
         )
-        # Beat B: Grayscale Color-Loupe Motion (3-6s) — never blame an irrelevant distant player!
+        # Beat B: Live Motion Trigger — never blame an irrelevant distant player!
         if has_verified_passive and passive_lbl:
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Now run the clip in motion and keep your eyes locked inside the color spotlight on {c_lbl} and {passive_lbl}. As the ball travels in, {closers} pressers jump hard toward the touchline.",
+                f"Watch {c_lbl} and {passive_lbl} as the pass travels in. The moment {c_lbl} checks toward the touchline, {closers} {pt_name} players sprint to close him down.",
             )
         else:
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Now run the clip in motion and keep your eyes locked inside the color spotlight on {c_lbl}. As the ball travels in, {closers} {pt_name} pressers jump hard toward the touchline.",
+                f"Watch {c_lbl}'s movement as the pass arrives. The instant the ball reaches his feet, {closers} {pt_name} players jump aggressively toward the touchline.",
             )
-        # Beat C: Causal Freeze + Progressive Reveal + Socratic Question (5-9s, 1.38x zoom)
+        # Beat C: Causal Breakdown + Socratic Question (5-9s, 1.38x zoom)
         if outcome == "BROKEN":
             if has_verified_passive and passive_lbl:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
-                    f"Hold the frame right here. Watch closely — what did {c_lbl} spot before turning out of this counter-press? "
-                    f"When {pt_name} commits three players to the ball, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, inevitably opening a huge pocket between the lines.",
+                    f"What did {c_lbl} spot before turning away from that pressure? "
+                    f"When {pt_name} commits three defenders to the ball, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, leaving a huge pocket wide open between the lines.",
                 )
             else:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
-                    f"Hold the frame right here. Watch closely — what did {c_lbl} spot before turning out of this counter-press? "
-                    f"When {pt_name} commits three players to the ball, the structural gap behind the pressing line stretches wide open, inevitably creating a clean pocket between the lines.",
+                    f"What did {c_lbl} spot before turning away from that pressure? "
+                    f"When {pt_name} commits three players hard to the ball, the structural gap behind the pressing line stretches wide open, carving out a clean pocket between the lines.",
                 )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"Unfreeze it and watch the payoff: {c_lbl} exploits that open half-space immediately, breaking the counter-press in a single touch and flipping territory on its head.",
+                f"The moment {c_lbl} turns into that half-space, the entire counter-press collapses in one touch and territory flips instantly.",
             )
         else:
             n_1c = _narr(
                 "lc_ch1_c_causal",
-                f"Hold the frame right here. Watch closely — why has {c_lbl} run out of safe angles? "
-                f"When {pt_name} closes the pressing trap with {closers} players, the cover shadow kills the vertical lane and forces a hurried exit.",
+                f"Why has {c_lbl} suddenly run out of safe angles? "
+                f"With {closers} {pt_name} defenders locking the trap, their cover shadow shuts off the vertical lane and forces a hurried exit.",
             )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"Release the play and you see the immediate consequence: the counter-press suffocates the carrier and hands possession straight back.",
+                f"The pressing trap closes cleanly, suffocating the carrier and winning possession straight back.",
             )
 
         ch1_loupe_ids = [t for t in (c_tid, passive.get("track_id") if has_verified_passive else None) if t is not None]
@@ -1758,16 +1782,16 @@ def generate_le_coach_documentary(
             "lc_ch2_a_board",
             f"Remember how that broken counter-press pulled the midfield out of shape earlier? Watch the exact same pattern repeat: the ball-side overload squeezes centrally while the far flank opens into an island.",
         )
-        # Beat B: Grayscale Color-Loupe Motion (3-6s)
+        # Beat B: Live Motion Build-Up (3-6s)
         n_2b = _narr(
             "lc_ch2_b_loupe",
-            f"Follow the two color lenses as the play develops: {c_lbl} scans across the pitch while {r_lbl} holds width completely unchecked on the weak side.",
+            f"Watch {c_lbl}'s head lift as the play develops. Across the pitch, {r_lbl} quietly holds width completely unchecked on the weak side.",
         )
-        # Beat C: Causal Freeze + Progressive Reveal (Curved Switch -> What-If Ghost Shift, 5-9s, 1.38x zoom)
+        # Beat C: Causal Breakdown (Curved Switch -> What-If Ghost Fix, 5-9s, 1.38x zoom)
         n_2c = _narr(
             "lc_ch2_c_causal",
-            f"Freeze on the decision. When defenders collapse onto the ball side, it leaves a {p_bef} percent open weak-side switch to {r_lbl}. "
-            f"Now watch the coaching fix: if {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
+            f"When defenders collapse onto the ball side, it opens a {p_bef} percent weak-side switch straight to {r_lbl}. "
+            f"If {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
         )
         # Beat D: Ultra-crisp Unfrozen Payoff (4 words -> ~1.7s WAV -> ~2.2s beat, strictly <= 3.0s post-What-If!)
         n_2d = _narr(
@@ -1881,13 +1905,13 @@ def generate_le_coach_documentary(
     if sp_saves >= 3:
         proof_narr = _narr(
             "lc_98_stats_proof",
-            f"Zoom out to the full-match proof and the story clicks into place. {home_name} dominated possession at {home_s.get('possession_pct', 50):.0f} percent with {home_s.get('shots', 0)} shots, "
+            f"Over the full ninety minutes, the numbers tell the exact same story. {home_name} dominated possession at {home_s.get('possession_pct', 50):.0f} percent with {home_s.get('shots', 0)} shots, "
             f"while {sp_name} produced {sp_saves} huge saves even while losing {sp_lb_lost} of {sp_lb_att} long balls under pressure.",
         )
     else:
         proof_narr = _narr(
             "lc_98_stats_proof",
-            f"Zoom out to the full-match proof: {home_name} controlled {home_s.get('possession_pct', 50):.0f} percent possession and {home_s.get('pass_accuracy_pct', 0):.0f} percent pass accuracy, "
+            f"Over the full ninety minutes, {home_name} controlled {home_s.get('possession_pct', 50):.0f} percent possession and {home_s.get('pass_accuracy_pct', 0):.0f} percent pass accuracy, "
             f"yet {away_name} led pressing recoveries {away_s.get('pressing_recoveries', 0)} to {home_s.get('pressing_recoveries', 0)} and punished transitions.",
         )
     proof_beat = {
