@@ -1742,10 +1742,10 @@ def generate_le_coach_documentary(
             f"Freeze on the decision. When defenders collapse onto the ball side, it leaves a {p_bef} percent open weak-side switch to {r_lbl}. "
             f"Now watch the coaching fix: if {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
         )
-        # Beat D: Crisp Unfrozen Payoff (STRICT <= 3.0s post-What-If cap — ZERO 15s corner-flag drag!)
+        # Beat D: Ultra-crisp Unfrozen Payoff (4 words -> ~1.7s WAV -> ~2.2s beat, strictly <= 3.0s post-What-If!)
         n_2d = _narr(
             "lc_ch2_d_payoff",
-            f"Instead, the curved switch sails cleanly across to {r_lbl}, unlocking the entire far side.",
+            "Watch the switch land.",
         )
 
         ch2_beats = [

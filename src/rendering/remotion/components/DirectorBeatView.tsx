@@ -80,6 +80,7 @@ export interface DirectorBeatSegmentData {
   durationInFrames: number;
   audioUrl?: string;
   visualLayers: string[];
+  revealSchedule?: { element: string; appear_at_frame: number; role?: string }[];
   chapterBannerPosition?: 'top-center';
   chapterBannerDurationSec?: number;
   captionBottomOffsetPx?: number;
@@ -206,8 +207,10 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
   const isWhatIf = Boolean(ct?.isWhatIfRewind);
   const preRollF = Math.max(0, data.preRollFrames ?? ct?.preRollFrames ?? 0);
   const rewindF = Math.max(0, data.rewindFlashFrames ?? ct?.rewindFlashFrames ?? 0);
-  const freezeCapSec = data.beatRole === 'causal_freeze' ? 9.5 : data.beatRole === 'board_state_freeze' ? 7.5 : 4.5;
-  const maxFreezeF = Math.min(Math.round(fps * freezeCapSec), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
+  const isStructuredL3Freeze = data.beatRole === 'causal_freeze' || data.beatRole === 'board_state_freeze';
+  const maxFreezeF = isStructuredL3Freeze
+    ? Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? dur)
+    : Math.min(Math.round(fps * 4.5), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
   const hasFreezePhase = maxFreezeF > 0 && Boolean(data.freezeFrameUrl);
   const freezeStartF = preRollF + rewindF;
   const freezeEndF = freezeStartF + (hasFreezePhase ? maxFreezeF : 0);
@@ -499,29 +502,41 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </AbsoluteFill>
         )}
 
-        {/* Overlay 1: TacticAI Pass Network (anchored tightly during Phase B freeze <= 4.5s) */}
-        {layers.has('pass_network') && data.passNetwork && inFreeze && (
-          <PassNetworkOverlay
-            {...data.passNetwork}
-            startFrame={freezeStartF}
-            durationFrames={Math.max(40, maxFreezeF)}
-            canvasW={width}
-            canvasH={height}
-          />
-        )}
+        {/* Overlay 1: TacticAI Pass Network (hands off cleanly to Ghost Fix on progressive causal_freeze) */}
+        {(() => {
+          const hasDualPassAndGhost = Boolean(
+            layers.has('pass_network') && data.passNetwork && layers.has('ghost_simulation') && data.ghostSimulation
+          );
+          const ghostRevealOffset = hasDualPassAndGhost
+            ? Math.max(45, Math.min(Math.max(46, maxFreezeF - 60), data.revealSchedule?.[1]?.appear_at_frame ?? 78))
+            : 0;
+          return (
+            <>
+              {layers.has('pass_network') && data.passNetwork && inFreeze && (
+                <PassNetworkOverlay
+                  {...data.passNetwork}
+                  startFrame={freezeStartF}
+                  durationFrames={hasDualPassAndGhost ? ghostRevealOffset + 6 : Math.max(40, maxFreezeF)}
+                  canvasW={width}
+                  canvasH={height}
+                />
+              )}
 
-        {/* Overlay 2: Counterfactual Ghost Defender Slide (Phase B freeze right after 0.3s rewind flash) */}
-        {layers.has('ghost_simulation') && data.ghostSimulation && inFreeze && (
-          <GhostCounterfactualOverlay
-            {...data.ghostSimulation}
-            startFrame={freezeStartF}
-            durationFrames={Math.max(40, maxFreezeF)}
-            slideDelayFrames={12}
-            slideDurationFrames={Math.max(36, Math.round(maxFreezeF * 0.50))}
-            canvasW={width}
-            canvasH={height}
-          />
-        )}
+              {/* Overlay 2: Counterfactual Ghost Defender Slide */}
+              {layers.has('ghost_simulation') && data.ghostSimulation && inFreeze && (
+                <GhostCounterfactualOverlay
+                  {...data.ghostSimulation}
+                  startFrame={freezeStartF + ghostRevealOffset}
+                  durationFrames={Math.max(40, maxFreezeF - ghostRevealOffset)}
+                  slideDelayFrames={10}
+                  slideDurationFrames={Math.max(32, Math.round((maxFreezeF - ghostRevealOffset) * 0.45))}
+                  canvasW={width}
+                  canvasH={height}
+                />
+              )}
+            </>
+          );
+        })()}
 
         {/* LiveTag Pro Overlay A: Grayscale + Tracked Color Loupe (motion or freeze) */}
         {data.spotlightLoupe && (data.spotlightLoupe.targets?.length || 0) > 0 && (
@@ -577,8 +592,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* Optional dimmed tactical backdrop for full-match summary / outro stat cards */}
-      {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && (
+      {/* Optional dimmed tactical backdrop for legacy outro stat cards (skip when full-screen L2 card renders) */}
+      {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && !data.statsProofCard && !data.paradoxHookIntro && (
         <AbsoluteFill
           style={{
             pointerEvents: 'none',
@@ -597,8 +612,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* Sleek top-center chapter pill (x = 50%, holds 2.5s then fades out — ZERO scorebug overlap) */}
-      {hudIn > 0.01 && (
+      {/* Sleek top-center chapter pill (hidden on full-screen Paradox Hook / Stats Proof cards) */}
+      {hudIn > 0.01 && !data.paradoxHookIntro && !data.statsProofCard && (
         <div
           style={{
             position: 'absolute',

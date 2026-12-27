@@ -420,3 +420,15 @@
   - Implemented `build_sfx_cue_schedule()`, `master_audio_wav()`, `master_final_video_audio()` (FFmpeg `adelay` + `amix=normalize=0` + `loudnorm=I=-14:TP=-1.5:LRA=11` + `alimiter=limit=0.95` at `48000 Hz stereo`, `-c:v copy`), and `probe_audio_stream()`.
   - Wired `master_final_video_audio()` directly into `scripts/run_director_v2_breakdown.py` before preview compression so both full 1080p renders and 720p previews carry timed SFX and `-14 LUFS` broadcast loudness.
 - **Verification**: Added `tests/test_audio_mastering.py` -> **`71/71` active unit tests passing (`25.72s`)**.
+
+## Milestone L5: LE COACH Engine End-to-End Proof Render (`v5`) & Zero-Touch Daily Match Factory
+- **LE COACH `v5` End-to-End Render (`scripts/run_director_v2_breakdown.py --mode le_coach`)**:
+  - Wired `le_coach` as default mode in `run_director_v2_breakdown.py`, added dual `pass_network -> ghost_simulation` progressive handoff & WAV-locked structured freezes in `DirectorBeatView.tsx`, synced & bundled `/app/build` (`0` active `tsc` errors).
+  - Rendered full 5-chapter, 11-beat LE COACH documentary (`158.10s`, `348` synced captions, `9` timed programmatic SFX cues, `-14 LUFS` `loudnorm`, `48kHz stereo AAC`, `max_vol=-0.8 dB`, `zero_clipping=True`):
+    - `output/screen_rec_171709_v13_prod/final_breakdown_v5.mp4`: **`52.80 MB`** (`1920x1080` `30fps`).
+    - `output/screen_rec_171709_v13_prod/breakdown_v5_preview.mp4`: **`8.35 MB`** (`1280x720` `24fps` `+faststart`, keeping `48kHz stereo AAC`).
+    - `output/screen_rec_171709_v13_prod/publish_pack.json` (`5` timestamped YouTube chapters + SEO title + binary debate CTA) & `thumbnail_best.jpg` (`1920x1080`, `frame=1916`, `Laplacian=197.3`).
+  - **8-Gate Visual Audit (`v5_01_paradox_hook.jpg`..`v5_11_debate_cta.jpg`)**: Verified Ken Burns Paradox Hook Intro (`BARCELONA 1 - 2 REAL MADRID` + 4 stat chips), Grayscale + 2 Tracked Color Loupes (`VALVERDE`/`GORDON`, `TCHOUAMÉNI`/`CUCURELLA`), grounded rings + formation connectors + yellow vertical light-beam + progressive hatched `OPEN POCKET` + `PassNetwork -> Ghost Cancelo (+3.7m)` handoff, honest `BROKEN` counter-press verdict, `2.6s` post-What-If payoff cap (`0` truncated sentences), full-screen Sofascore-style `StatsProofCard` (`#13 Andrii Lunin 5 SAVES · 8/15`), bottom pill clamping (`yPct <= 78%`), and binary debate question CTA.
+- **Zero-Touch Daily Match Factory (`scripts/run_daily_match_factory.py` + `tests/test_daily_match_factory.py`)**:
+  - Single-command 6-stage pipeline (`rich_dossier -> selective_slice -> tracking_and_math -> director_and_audio -> render_and_master -> publish_pack`) with Data-First selective slicing (`scan_uncut_wide_shot` + `enforce_non_overlapping_clip_windows`), crash-resumable `checkpoint_state.json` (`0.0s` instant resume), auto-generated `publish_pack.json`, and `1920x1080` `thumbnail_best.jpg`.
+- **Verification**: **`72/72` active unit & integration tests passing** across all 9 active test suites.

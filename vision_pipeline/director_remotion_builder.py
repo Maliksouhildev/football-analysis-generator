@@ -863,12 +863,12 @@ def build_director_v2_remotion_payload(
         default_sec = float(beat.get("segment_duration_sec", est_sec))
         min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(default_sec * fps))
         seg_frames = max(min_locked_frames, int(math.ceil(float(beat.get("segment_duration_sec", 0.0)) * fps)))
-        # Enforce strict <= 3.0s post-What-If payoff cap when narration allows (never > 4.0s!)
+        # Enforce strict <= 3.0s (or WAV + 0.45s <= 3.95s) post-What-If payoff cap without truncating audio
         if beat_role == "unfrozen_payoff" and (prev_was_what_if or beat.get("max_payoff_sec") is not None):
             cap_s = min(3.0, float(beat.get("max_payoff_sec", 3.0)))
             if aud_sec > 0:
-                cap_s = min(3.95, max(cap_s, aud_sec + 0.35))
-            seg_frames = min(seg_frames, int(round(cap_s * fps)))
+                cap_s = min(3.95, max(cap_s, aud_sec + 0.45))
+            seg_frames = min(seg_frames, int(math.ceil(cap_s * fps)))
         seg_sec_exact = seg_frames / float(fps)
 
         if aud_sec > 0 and seg_sec_exact < aud_sec + 0.30:
@@ -1008,18 +1008,20 @@ def build_director_v2_remotion_payload(
             f_anchor = prev_causal_freeze_frame if prev_causal_freeze_frame is not None else max(min_clean_frame, last_used_end)
             freeze_frame_idx = int(f_anchor)
             rs_f = int(f_anchor) + 1
+            tail_reserve = 65 if idx < total_beats - 1 else 0
+            eff_hi = max(rs_f + 20, max_src_frame - tail_reserve)
             if prev_was_what_if:
                 post_whatif_sec_this_beat = round(seg_sec_exact, 3)
                 max_post_whatif_sec = max(max_post_whatif_sec, post_whatif_sec_this_beat)
                 video_speed = 1.0
-                span_f = max(30, min(max_src_frame - rs_f, int(round(seg_sec_exact * fps))))
+                span_f = max(20, min(eff_hi - rs_f, int(round(seg_sec_exact * fps))))
             else:
                 resume_slowmo_sec = min(2.0, seg_sec_exact)
                 slow_src_f = int(round(resume_slowmo_sec * resume_slowmo_speed * fps))
                 norm_src_f = int(round(max(0.0, seg_sec_exact - resume_slowmo_sec) * resume_normal_speed * fps))
-                span_f = max(30, min(max_src_frame - rs_f, slow_src_f + norm_src_f))
+                span_f = max(20, min(eff_hi - rs_f, slow_src_f + norm_src_f))
                 video_speed = resume_normal_speed
-            re_f = min(max_src_frame, rs_f + span_f)
+            re_f = min(eff_hi, rs_f + span_f)
             source_start_frame = rs_f
             resume_start_frame = rs_f
             source_end_frame = re_f
@@ -1031,8 +1033,12 @@ def build_director_v2_remotion_payload(
 
         elif beat_role in ("stats_proof", "debate_cta"):
             # Full-screen frosted Stats Proof / Binary Debate Outro (strictly chronological, zero overlap)
-            rs_f = max(min_clean_frame, min(max_src_frame - 20, last_used_end + 1))
-            re_f = min(max_src_frame, rs_f + 30)
+            rem_after = max(0, total_beats - idx)
+            slot_span = 28
+            rs_f = max(min_clean_frame, last_used_end + 1)
+            re_f = min(max_src_frame - rem_after * (slot_span + 1), rs_f + slot_span)
+            if re_f <= rs_f:
+                re_f = min(max_src_frame, rs_f + 15)
             video_speed = _clamp(((re_f - rs_f) / float(fps)) / max(1.0, seg_sec_exact), 0.35, 1.0)
             source_start_frame = rs_f
             resume_start_frame = rs_f
@@ -1700,7 +1706,7 @@ def build_director_v2_remotion_payload(
                     out_mp4=assets_clips / clip_name,
                     fps=fps,
                 )
-            else:
+            elif resume_frames > 0:
                 _extract_speed_ramped_subclip(
                     raw_video_path=raw_video_path,
                     clip_start_sec=resume_start_frame / float(fps),

@@ -40,6 +40,7 @@ from vision_pipeline.director_remotion_builder import (
 )
 from vision_pipeline.tactical_director import (
     generate_chronological_clip_documentary,
+    generate_le_coach_documentary,
     is_player_mentioned_in_narration,
     synthesize_storyboard_audio,
 )
@@ -85,7 +86,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         if dd.get("chapterBannerPosition") != "top-center":
             bad_banners += 1
         beat_role = str(dd.get("beatRole") or "")
-        freeze_limit_f = 285 if beat_role == "causal_freeze" else (225 if beat_role == "board_state_freeze" else 135)
+        dur_in_f = int(dd.get("durationInFrames", 135) or 135)
+        freeze_limit_f = dur_in_f if beat_role in ("causal_freeze", "board_state_freeze") else 135
         if dd.get("playbackMode") == "freeze" or int(dd.get("freezeFrames", 0)) > 0:
             if (int(dd.get("freezeFrames", 0)) > freeze_limit_f) or not dd.get("visualLayers"):
                 dead_freezes += 1
@@ -206,15 +208,16 @@ def export_preview_with_audio(src_mp4: Path, out_mp4: Path, target_max_mb: float
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render Milestone T3/V3 chronological documentary via Remotion")
+    ap = argparse.ArgumentParser(description="Render LE COACH 4-Beat / V3 documentary via Remotion")
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--video", required=True)
-    ap.add_argument("--storyboard", default=None, help="Explicit storyboard JSON path (default: auto-generate chronological V3 clip documentary)")
-    ap.add_argument("--regen-director", action="store_true", help="Force regeneration of V3 clip documentary + Kokoro TTS audio")
+    ap.add_argument("--mode", choices=("le_coach", "v3_clip"), default="le_coach", help="Director engine mode (default: le_coach)")
+    ap.add_argument("--storyboard", default=None, help="Explicit storyboard JSON path")
+    ap.add_argument("--regen-director", action="store_true", help="Force regeneration of documentary + Kokoro TTS audio")
     ap.add_argument("--docker-renders-dir", default=str(DEFAULT_DOCKER_RENDERS_DIR))
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
-    ap.add_argument("--final-name", default="final_breakdown_v4.mp4")
-    ap.add_argument("--preview-name", default="breakdown_v4_preview.mp4")
+    ap.add_argument("--final-name", default="final_breakdown_v5.mp4")
+    ap.add_argument("--preview-name", default="breakdown_v5_preview.mp4")
     ap.add_argument("--sfx-dir", default=str(DEFAULT_SFX_DIR))
     ap.add_argument("--no-audio-master", action="store_true", help="Skip SFX layering & -14 LUFS mastering")
     ap.add_argument("--skip-render", action="store_true")
@@ -229,6 +232,26 @@ def main() -> int:
 
     if args.storyboard:
         sb_path = Path(args.storyboard)
+    elif args.mode == "le_coach":
+        sb_path = run_dir / "le_coach_documentary.json"
+        audio_dir = run_dir / "director_audio_le_coach"
+        rich_p = run_dir / "rich_match_dossier.json"
+        dos_p = rich_p if rich_p.is_file() else (run_dir / "match_dossier.json")
+        sb_data = generate_le_coach_documentary(
+            rich_dossier_path=dos_p,
+            enriched_path=run_dir / "tactical_analysis_enriched.json",
+            out_path=sb_path,
+            force_regenerate=args.regen_director,
+        )
+        director_src = str(sb_data.get("source", "offline_le_coach_director"))
+        mode_tag = "gemini_2.5_flash" if "gemini" in director_src else "offline_le_coach_director"
+        logger.info("[Director] Active director_mode=%s (storyboard=%s)", mode_tag, sb_path.name)
+        needs_tts = args.regen_director or any(
+            not b.get("audio_wav_path") or not Path(str(b["audio_wav_path"])).is_file()
+            for b in sb_data.get("beats", [])
+        )
+        if needs_tts:
+            synthesize_storyboard_audio(sb_path, audio_dir, voice="bm_george")
     else:
         sb_path = run_dir / "director_documentary_v3_clip.json"
         audio_dir = run_dir / "director_audio_v3"
@@ -264,7 +287,7 @@ def main() -> int:
         logger.info("Skipping Remotion render (--skip-render).")
         return 0
 
-    job = _dispatch_and_poll_remotion(payload, remotion_host=args.remotion_host, poll_interval_sec=5.0, timeout_sec=1800.0)
+    job = _dispatch_and_poll_remotion(payload, remotion_host=args.remotion_host, poll_interval_sec=5.0, timeout_sec=3600.0)
     out_container = str(job.get("outputPath", ""))
     # Map container /app/out/... or /tmp/renders/... -> F:\DockerRenders\...
     host_mp4 = None
