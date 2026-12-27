@@ -1251,6 +1251,100 @@ _PLACEHOLDER_KEY = "your_free_ai_studio_key_here"
 _DEFAULT_DOTENV = Path(__file__).resolve().parent.parent / ".env"
 
 
+def diagnose_pass3_api_key(dotenv_path: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Returns safe, secret-free diagnostic metadata describing where `PASS3_GEMINI_API_KEY`
+    was searched and whether a non-placeholder key was found.
+    """
+    target_env = Path(dotenv_path) if dotenv_path is not None else _DEFAULT_DOTENV
+    env_val = os.environ.get("PASS3_GEMINI_API_KEY", "").strip()
+    if env_val and env_val != _PLACEHOLDER_KEY:
+        return {
+            "found": True,
+            "source": "environment",
+            "dotenv_path": str(target_env),
+            "dotenv_exists": target_env.is_file(),
+            "key_length": len(env_val),
+            "is_placeholder": False,
+        }
+    if env_val == _PLACEHOLDER_KEY:
+        return {
+            "found": False,
+            "source": "environment_placeholder",
+            "dotenv_path": str(target_env),
+            "dotenv_exists": target_env.is_file(),
+            "key_length": 0,
+            "is_placeholder": True,
+        }
+
+    if not target_env.is_file():
+        return {
+            "found": False,
+            "source": "dotenv_missing",
+            "dotenv_path": str(target_env),
+            "dotenv_exists": False,
+            "key_length": 0,
+            "is_placeholder": False,
+        }
+
+    raw_val = ""
+    try:
+        from dotenv import dotenv_values  # type: ignore
+
+        raw_val = str(dotenv_values(str(target_env)).get("PASS3_GEMINI_API_KEY") or "").strip()
+    except ImportError:
+        try:
+            for line in target_env.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                if k.strip() == "PASS3_GEMINI_API_KEY":
+                    val = v.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1].strip()
+                    raw_val = val
+                    break
+        except Exception as exc:
+            logger.warning("[Pass 3B] Could not parse .env file %s: %s", target_env, exc)
+            return {
+                "found": False,
+                "source": "dotenv_parse_error",
+                "dotenv_path": str(target_env),
+                "dotenv_exists": True,
+                "key_length": 0,
+                "is_placeholder": False,
+                "error": str(exc),
+            }
+
+    if not raw_val:
+        return {
+            "found": False,
+            "source": "key_missing_in_dotenv",
+            "dotenv_path": str(target_env),
+            "dotenv_exists": True,
+            "key_length": 0,
+            "is_placeholder": False,
+        }
+    if raw_val == _PLACEHOLDER_KEY:
+        return {
+            "found": False,
+            "source": "dotenv_placeholder",
+            "dotenv_path": str(target_env),
+            "dotenv_exists": True,
+            "key_length": 0,
+            "is_placeholder": True,
+        }
+    return {
+        "found": True,
+        "source": "dotenv",
+        "dotenv_path": str(target_env),
+        "dotenv_exists": True,
+        "key_length": len(raw_val),
+        "is_placeholder": False,
+    }
+
+
 def load_pass3_api_key(dotenv_path: Optional[Path] = None) -> str:
     """
     Loads `PASS3_GEMINI_API_KEY` from environment or `.env` file (via `python-dotenv`

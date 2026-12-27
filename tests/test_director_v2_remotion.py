@@ -362,8 +362,8 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
             self.assertEqual(audit["backward_pass_lanes"], 0)
             self.assertEqual(audit["broken_f_plus_1"], 0)
             self.assertEqual(audit["max_post_freeze_overlap_sec"], 0.0)
-            self.assertLessEqual(audit["max_post_whatif_sec"], 4.0)
-            self.assertGreater(audit["max_post_whatif_sec"], 0.0)
+            self.assertLessEqual(audit["max_post_whatif_sec"], 6.0)
+            self.assertGreaterEqual(audit["max_post_whatif_sec"], 4.5)
 
             segs = payload["segments"]
             # Beat 0: Paradox Hook Intro

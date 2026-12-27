@@ -55,8 +55,17 @@ export interface TacticalArrowSpec {
   appearAtFrame?: number;
 }
 
+export interface ScreeningBarrierSpec {
+  pointsPct: [number, number][]; // Retreating/screening defenders blocking center
+  color?: string;
+  label?: string;
+  labelYPct?: number;
+  appearAtFrame?: number;
+}
+
 export interface StructureGeometryOverlayProps {
   connectors?: ConnectorLineSpec[];
+  screeningBarriers?: ScreeningBarrierSpec[];
   pressingCages?: PressingCageSpec[];
   hatchedPockets?: HatchedPocketSpec[];
   weakSideIsolations?: WeakSideIsolationSpec[];
@@ -86,6 +95,7 @@ const clampPillY = (yPct: number, canvasH: number): number => {
  */
 export const StructureGeometryOverlay: React.FC<StructureGeometryOverlayProps> = ({
   connectors = [],
+  screeningBarriers = [],
   pressingCages = [],
   hatchedPockets = [],
   weakSideIsolations = [],
@@ -261,6 +271,40 @@ export const StructureGeometryOverlay: React.FC<StructureGeometryOverlayProps> =
                     <ellipse cx={(x / 100) * canvasW} cy={(y / 100) * canvasH} rx={34} ry={12} fill="none" stroke={col} strokeWidth={3.2} />
                   </g>
                 ))}
+            </g>
+          );
+        })}
+
+        {/* 4b) Red Screening Barrier Lines (Milestone F1: retreating block sealing central lanes) */}
+        {screeningBarriers.map((sb, idx) => {
+          const appear = Math.max(0, sb.appearAtFrame ?? 10);
+          if (relFrame < appear || sb.pointsPct.length < 2) return null;
+          const p = interpolate(relFrame - appear, [0, 16], [0, 1], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' });
+          const col = sb.color || '#EF4444';
+          const polyPts = sb.pointsPct
+            .map(([x, y]) => `${((x / 100) * canvasW).toFixed(1)},${((y / 100) * canvasH).toFixed(1)}`)
+            .join(' ');
+          const midX = sb.pointsPct.reduce((s, pt) => s + pt[0], 0) / sb.pointsPct.length;
+          const midY = sb.pointsPct.reduce((s, pt) => s + pt[1], 0) / sb.pointsPct.length;
+          if (sb.label && midY <= SUPPRESS_ZONE_CENTER_Y_PCT) {
+            floatingLabels.push({
+              key: `sb-lbl-${idx}`,
+              x: Math.max(130, Math.min(canvasW - 130, (midX / 100) * canvasW)),
+              y: clampPillY(sb.labelYPct ?? midY - 6, canvasH),
+              text: sb.label,
+              color: col,
+            });
+          }
+          return (
+            <g key={`barrier-${idx}`} opacity={p}>
+              <polyline points={polyPts} fill="none" stroke="#050912" strokeWidth={13} strokeLinecap="round" strokeLinejoin="round" />
+              <polyline points={polyPts} fill="none" stroke={col} strokeWidth={6.5} strokeLinecap="round" strokeLinejoin="round" />
+              {sb.pointsPct.map(([x, y], pi) => (
+                <g key={`sb-r-${idx}-${pi}`}>
+                  <ellipse cx={(x / 100) * canvasW} cy={(y / 100) * canvasH} rx={34 + pulse * 3} ry={12 + pulse * 1} fill="rgba(239,68,68,0.22)" stroke="#050912" strokeWidth={6} />
+                  <ellipse cx={(x / 100) * canvasW} cy={(y / 100) * canvasH} rx={34 + pulse * 3} ry={12 + pulse * 1} fill="none" stroke={col} strokeWidth={3.2} />
+                </g>
+              ))}
             </g>
           );
         })}

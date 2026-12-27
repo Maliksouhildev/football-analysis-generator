@@ -291,7 +291,8 @@ class TestTacticalEventTimelineA1(unittest.TestCase):
             self.assertEqual(ch1["active_presser_count"], 0)
             ch1_text = " ".join(b["narration_text"] for b in ch1["beats"])
             self.assertEqual(find_outcome_contradictions(ch1_text, "TURNOVER_LOST"), [], ch1_text)
-            self.assertIn("0 active pressers", ch1_text)
+            self.assertNotIn("0 active pressers", ch1_text.lower())
+            self.assertTrue("no forward" in ch1_text.lower() or "resists biting" in ch1_text.lower() or "retreat" in ch1_text.lower(), ch1_text)
 
             # Chapter 2 is PROGRESSION_SUCCESS with AP=3 -> connected contrast bridge referencing CH1 turnover + exact AP=3!
             ch2 = next(c for c in sb["chapters"] if c["chapter_id"] == "chapter_02_switch_4beat")

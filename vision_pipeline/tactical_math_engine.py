@@ -106,9 +106,143 @@ def _estimate_velocities_at_index(
 
 
 def _is_ref(player: Dict[str, Any]) -> bool:
+    if player.get("is_hsv_ref_outlier"):
+        return True
     t = str(player.get("team", "")).strip().upper()
     r = str(player.get("role", "")).strip().upper()
     return t in ("REF", "REFEREE", "OFFICIAL", "") or r in ("REF", "REFEREE", "OFFICIAL")
+
+
+def sample_torso_kit_stats(
+    frame_bgr: np.ndarray,
+    bbox: Any,
+) -> Optional[Dict[str, Any]]:
+    """
+    Samples turf-masked torso median HSV/RGB + cyan referee jersey fraction from a raw BGR
+    broadcast frame crop (`x: 25%..75%, y: 20%..55%`).
+    """
+    if frame_bgr is None or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        import cv2
+    except Exception:
+        return None
+    h_img, w_img = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = [int(round(float(v))) for v in bbox]
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    tx1 = max(0, x1 + int(0.25 * bw))
+    tx2 = min(w_img, x1 + int(0.75 * bw))
+    ty1 = max(0, y1 + int(0.20 * bh))
+    ty2 = min(h_img, y1 + int(0.55 * bh))
+    crop = frame_bgr[ty1:ty2, tx1:tx2]
+    if crop.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    non_turf = ~((hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 86) & (hsv[:, :, 1] >= 45))
+    hsv_px = hsv[non_turf] if np.any(non_turf) else hsv.reshape(-1, 3)
+    bgr_px = crop[non_turf] if np.any(non_turf) else crop.reshape(-1, 3)
+    hsv_med = np.median(hsv_px, axis=0)
+    bgr_med = np.median(bgr_px, axis=0)
+    cyan_frac = float(np.mean((hsv_px[:, 0] >= 82) & (hsv_px[:, 0] <= 112) & (hsv_px[:, 1] >= 65) & (hsv_px[:, 2] >= 80)))
+    neon_frac = float(np.mean((hsv_px[:, 0] >= 24) & (hsv_px[:, 0] <= 52) & (hsv_px[:, 1] >= 110) & (hsv_px[:, 2] >= 150)))
+    return {
+        "torso_hsv": [round(float(hsv_med[0]), 1), round(float(hsv_med[1]), 1), round(float(hsv_med[2]), 1)],
+        "torso_rgb": [round(float(bgr_med[2]), 1), round(float(bgr_med[1]), 1), round(float(bgr_med[0]), 1)],
+        "cyan_frac": round(cyan_frac, 3),
+        "neon_frac": round(neon_frac, 3),
+    }
+
+
+def classify_hsv_kit_outlier_referees(
+    players: List[Dict[str, Any]],
+    frame_bgr: Optional[np.ndarray] = None,
+    rgb_outlier_dist: float = 85.0,
+) -> List[Dict[str, Any]]:
+    """
+    Milestone F1 HSV Kit-Outlier Referee Guard:
+    Filters out not only explicit `REF`/`REFEREE`/`OFFICIAL` tracks, but also any player
+    whose torso jersey HSV/RGB median is a visual outlier from both teams' median kit colors
+    (catching cyan/light-blue or neon referee shirts mislabeled as `REA`/`BAR`/`UNKNOWN`).
+    Returns a clean copy of `players` tagged with `is_hsv_ref_outlier`.
+    """
+    enriched: List[Dict[str, Any]] = []
+    rgb_by_team: Dict[str, List[np.ndarray]] = defaultdict(list)
+    hsv_by_team: Dict[str, List[np.ndarray]] = defaultdict(list)
+
+    for p in players:
+        cp = dict(p)
+        if frame_bgr is not None and cp.get("torso_rgb") is None and cp.get("bbox") is not None:
+            stats = sample_torso_kit_stats(frame_bgr, cp["bbox"])
+            if stats:
+                cp.update(stats)
+        tm = str(cp.get("team", "")).strip().upper()
+        if tm not in ("REF", "REFEREE", "OFFICIAL", "") and not cp.get("is_gk"):
+            if cp.get("torso_rgb") is not None:
+                rgb_by_team[tm].append(np.asarray(cp["torso_rgb"], dtype=np.float64))
+            if cp.get("torso_hsv") is not None:
+                hsv_by_team[tm].append(np.asarray(cp["torso_hsv"], dtype=np.float64))
+        enriched.append(cp)
+
+    team_medians_rgb: Dict[str, np.ndarray] = {
+        tm: np.median(np.stack(vals, axis=0), axis=0)
+        for tm, vals in rgb_by_team.items()
+        if len(vals) >= 3
+    }
+    team_medians_hsv: Dict[str, np.ndarray] = {
+        tm: np.median(np.stack(vals, axis=0), axis=0)
+        for tm, vals in hsv_by_team.items()
+        if len(vals) >= 3
+    }
+
+    # If either team itself wears cyan/neon kits, don't false-flag that whole team!
+    team_is_cyan = any(
+        (82.0 <= float(hv[0]) <= 112.0 and float(hv[1]) >= 65.0 and float(hv[2]) >= 80.0)
+        for hv in team_medians_hsv.values()
+    )
+    team_is_neon = any(
+        (24.0 <= float(hv[0]) <= 52.0 and float(hv[1]) >= 110.0 and float(hv[2]) >= 150.0)
+        for hv in team_medians_hsv.values()
+    )
+
+    out: List[Dict[str, Any]] = []
+    for cp in enriched:
+        if cp.get("is_gk"):
+            cp["is_hsv_ref_outlier"] = False
+            out.append(cp)
+            continue
+        is_outlier = False
+        cyan_f = float(cp.get("cyan_frac", 0.0) or 0.0)
+        neon_f = float(cp.get("neon_frac", 0.0) or 0.0)
+        t_hsv = cp.get("torso_hsv")
+        t_rgb = cp.get("torso_rgb")
+
+        # 1) Explicit cyan/light-blue referee jersey check
+        if not team_is_cyan and cyan_f >= 0.30:
+            is_outlier = True
+        elif not team_is_cyan and t_hsv is not None:
+            hh, ss, vv = float(t_hsv[0]), float(t_hsv[1]), float(t_hsv[2])
+            if 82.0 <= hh <= 112.0 and ss >= 65.0 and vv >= 90.0:
+                is_outlier = True
+
+        # 2) Explicit neon-yellow/lime referee jersey check
+        if not is_outlier and not team_is_neon and neon_f >= 0.35:
+            is_outlier = True
+        elif not is_outlier and not team_is_neon and t_hsv is not None:
+            hh, ss, vv = float(t_hsv[0]), float(t_hsv[1]), float(t_hsv[2])
+            if 24.0 <= hh <= 52.0 and ss >= 110.0 and vv >= 150.0:
+                is_outlier = True
+
+        # 3) RGB distance outlier from BOTH teams' median kits
+        if not is_outlier and len(team_medians_rgb) >= 2 and t_rgb is not None and t_hsv is not None:
+            sat = float(t_hsv[1])
+            rgb_v = np.asarray(t_rgb, dtype=np.float64)
+            dists = [float(np.linalg.norm(rgb_v - med_r)) for med_r in team_medians_rgb.values()]
+            if sat >= 55.0 and min(dists) >= float(rgb_outlier_dist):
+                is_outlier = True
+
+        cp["is_hsv_ref_outlier"] = bool(is_outlier)
+        out.append(cp)
+    return out
 
 
 def _player_label(player: Dict[str, Any]) -> str:
@@ -964,13 +1098,16 @@ def compute_formation_and_subunit_geometry(
     pitch_y_m: float = DEFAULT_PITCH_Y_M,
     w_img: int = 1920,
     h_img: int = 1040,
+    frame_bgr: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
-    Milestone L1 Lens: Computes per-freeze team line connectors (back line, midfield line),
+    Milestone L1/F1 Lens: Computes per-freeze team line connectors (back line, midfield line),
     pressing cage polygon (4-6 defenders around ball), and secondary sub-unit pairs
     (flank duo vs. central midfield pivot) for LiveTag Pro geometry rendering.
+    Applies HSV kit-outlier referee filtering whenever torso stats or `frame_bgr` are present.
     """
-    valid = [p for p in players if not _is_ref(p) and p.get("norm_xy") is not None and not p.get("is_gk")]
+    kit_checked = classify_hsv_kit_outlier_referees(players, frame_bgr=frame_bgr)
+    valid = [p for p in kit_checked if not _is_ref(p) and p.get("norm_xy") is not None and not p.get("is_gk")]
     by_team: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for p in valid:
         by_team[str(p["team"])].append(p)

@@ -33,9 +33,11 @@ from vision_pipeline.audio_mastering import (
     master_final_video_audio,
 )
 from vision_pipeline.director_remotion_builder import (
+    _read_active_pill_count_by_player,
     active_overlay_layer_keys,
     build_director_v2_remotion_payload,
     compute_max_post_freeze_overlap_sec,
+    count_progressive_visual_reveals,
     is_generic_role_label,
     validate_livetag_pro_props,
 )
@@ -143,6 +145,9 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     ref_connector_violations = int(meta_info.get("ref_connector_violations", 0))
     zone_badge_y_violations = int(meta_info.get("zone_badge_y_violations", 0))
     bad_spoken_tag_windows = 0
+    duplicate_pill_violations = 0
+    robotic_zero_presser_strings = 0
+    thin_long_freezes = 0
 
     # Independently verify 4-beat non-spoiling chronology, <=2 overlay complexity budget, seamless outro, and zero robotic meta-narration
     segs = payload.get("segments", [])
@@ -150,8 +155,20 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         d_cur = segs[si].get("director_data") or {}
         if find_meta_narration_violations(str(d_cur.get("narrationText") or "")):
             meta_narration_violations += 1
+        if "0 active pressers" in str(d_cur.get("narrationText") or "").lower():
+            robotic_zero_presser_strings += 1
         if find_outcome_contradictions(str(d_cur.get("narrationText") or ""), d_cur.get("verifiedOutcome")):
             outcome_contradiction_violations += 1
+        fz_f_cur = int(d_cur.get("freezeFrames", 0) or 0)
+        if fz_f_cur > 240 and count_progressive_visual_reveals(d_cur) < 2:
+            thin_long_freezes += 1
+        # Sample duplicate-pill guard across every 5th frame of the beat
+        dur_f_chk = int(d_cur.get("durationInFrames", 1) or 1)
+        for fi_chk in range(0, dur_f_chk, 5):
+            pc = _read_active_pill_count_by_player(d_cur, fi_chk)
+            if any(v > 1 for v in pc.values()):
+                duplicate_pill_violations += 1
+                break
         sg_cur = d_cur.get("structureGeometry") or {}
         for cn in sg_cur.get("connectors") or []:
             if any(str(t).upper() in ("REF", "REFEREE", "OFFICIAL") for t in (cn.get("actorTeams") or [])):
@@ -212,8 +229,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {chronological_violations} chronological time-jump violations")
     if backward_pass_lanes > 0:
         issues.append(f"Found {backward_pass_lanes} backward primary pass/ghost lanes (forward_gain <= 0)")
-    if max_post_whatif_sec > 4.0:
-        issues.append(f"Post-What-If payoff exceeded 4.0s cap ({max_post_whatif_sec:.2f}s)")
+    if max_post_whatif_sec > 6.0:
+        issues.append(f"Post-What-If payoff exceeded 6.0s cap ({max_post_whatif_sec:.2f}s)")
     if freeze_alignment_violations > 0:
         issues.append(f"Found {freeze_alignment_violations} freeze-frame foot alignment violations (> 10px, max={max_freeze_alignment_err_px:.1f}px)")
     if ref_overlay_violations > 0:
@@ -236,6 +253,12 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {zone_badge_y_violations} zone badges exceeding safe yPct <= 68% / 72% gate")
     if bad_spoken_tag_windows > 0:
         issues.append(f"Found {bad_spoken_tag_windows} spoken-name tag windows shorter than [word_start-9, word_end+36]")
+    if duplicate_pill_violations > 0:
+        issues.append(f"Found {duplicate_pill_violations} beats with duplicate stacked player pills")
+    if robotic_zero_presser_strings > 0:
+        issues.append(f"Found {robotic_zero_presser_strings} beats containing robotic '0 active pressers' string")
+    if thin_long_freezes > 0:
+        issues.append(f"Found {thin_long_freezes} freeze beats > 8.0s with < 2 progressive visual reveals")
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -271,6 +294,9 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "ref_connector_violations": ref_connector_violations,
         "zone_badge_y_violations": zone_badge_y_violations,
         "bad_spoken_tag_windows": bad_spoken_tag_windows,
+        "duplicate_pill_violations": duplicate_pill_violations,
+        "robotic_zero_presser_strings": robotic_zero_presser_strings,
+        "thin_long_freezes": thin_long_freezes,
         "spoken_tags_bound": int(meta_info.get("spoken_tags_bound", 0)),
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
@@ -319,6 +345,7 @@ def main() -> int:
     ap.add_argument("--preview-name", default="breakdown_v5_preview.mp4")
     ap.add_argument("--sfx-dir", default=str(DEFAULT_SFX_DIR))
     ap.add_argument("--no-audio-master", action="store_true", help="Skip SFX layering & -14 LUFS mastering")
+    ap.add_argument("--require-live-ai", action="store_true", help="Fail loudly if live gemini-2.5-flash does not succeed")
     ap.add_argument("--skip-render", action="store_true")
     args = ap.parse_args()
 
@@ -346,6 +373,7 @@ def main() -> int:
             force_regenerate=args.regen_director,
             event_timeline_path=et_p if et_p.is_file() else None,
             raw_video_path=raw_video if raw_video.is_file() else None,
+            require_live_ai=bool(args.require_live_ai),
         )
         director_src = str(sb_data.get("source", "offline_le_coach_director"))
         mode_tag = "gemini_2.5_flash" if "gemini" in director_src else "offline_le_coach_director"

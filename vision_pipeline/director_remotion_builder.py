@@ -31,6 +31,7 @@ from vision_pipeline.tactical_director import (
     is_player_mentioned_in_narration,
 )
 from vision_pipeline.tactical_math_engine import (
+    classify_hsv_kit_outlier_referees,
     compute_formation_and_subunit_geometry,
     detect_exploitable_zones,
 )
@@ -321,6 +322,184 @@ def bind_spoken_player_tags(
             "visibility": best_vis,
         })
     return tags_out
+
+
+def count_progressive_visual_reveals(director_data: Dict[str, Any]) -> int:
+    """Counts distinct progressive visual graphics animating on a freeze beat (F1 `<= 8.0s` cap when `< 2`)."""
+    n = 0
+    if director_data.get("lightBeams") and (director_data["lightBeams"].get("beams") or []):
+        n += 1
+    sg = director_data.get("structureGeometry") or {}
+    if sg.get("screeningBarriers"):
+        n += 1
+    if sg.get("hatchedPockets"):
+        n += 1
+    if sg.get("weakSideIsolations"):
+        n += 1
+    if sg.get("arrows"):
+        n += len(sg["arrows"])
+    if director_data.get("passNetwork"):
+        n += 1
+    if director_data.get("ghostSimulation"):
+        n += 1
+    return n
+
+
+def build_screening_trap_geometry(
+    snapped_players: List[Dict[str, Any]],
+    carrier_player: Optional[Dict[str, Any]],
+    pressing_team: str,
+    src_w: int,
+    src_h: int,
+    barrier_appear_frame: int = 16,
+    arrow_appear_frame: int = 48,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Milestone F1: On screening/retreating `TURNOVER_LOST` causal freezes, builds:
+      1. Red `screeningBarriers` polyline connecting 2-4 retreating defenders sealing the center.
+      2. Orange dashed steering arrow pointing from the carrier toward the touchline trap zone.
+    """
+    pt_u = str(pressing_team or "").strip().upper()
+    def_pool = [
+        p for p in snapped_players
+        if not is_referee_role(p.get("team"), p.get("role"))
+        and not p.get("is_hsv_ref_outlier")
+        and not p.get("is_gk")
+        and (not pt_u or str(p.get("team", "")).upper() == pt_u)
+    ]
+    barriers: List[Dict[str, Any]] = []
+    arrows: List[Dict[str, Any]] = []
+    if len(def_pool) >= 2:
+        if carrier_player is not None:
+            cx_f, cy_f = _foot_xy_from_player(carrier_player, src_w, src_h)
+            def_pool.sort(key=lambda p: math.hypot(_foot_xy_from_player(p, src_w, src_h)[0] - cx_f, _foot_xy_from_player(p, src_w, src_h)[1] - cy_f))
+        else:
+            def_pool.sort(key=lambda p: abs(float(p["norm_xy"][1]) - 0.5))
+        # Pick 2-4 defenders and order them top-to-bottom along Y to draw a clean barrier wall
+        chosen = sorted(def_pool[: min(4, len(def_pool))], key=lambda p: float(p["norm_xy"][1]))
+        pts_pct = [list(_cover_pct(*_foot_xy_from_player(p, src_w, src_h), src_w, src_h)) for p in chosen]
+        avg_y = sum(pt[1] for pt in pts_pct) / float(len(pts_pct))
+        barriers.append({
+            "pointsPct": pts_pct,
+            "color": "#EF4444",
+            "label": "SCREENING LINE",
+            "labelYPct": clamp_pill_y_above_subtitles(avg_y - 6.0, max_y_pct=MAX_ZONE_LABEL_Y_PCT),
+            "appearAtFrame": int(barrier_appear_frame),
+            "actorTeams": [str(p.get("team", pt_u)).upper() for p in chosen],
+        })
+
+    if carrier_player is not None:
+        cx_f, cy_f = _foot_xy_from_player(carrier_player, src_w, src_h)
+        cxp, cyp = _cover_pct(cx_f, cy_f, src_w, src_h)
+        # Steer toward nearest touchline trap zone (top touchline ~y=22% if carrier in upper half, else y=66%)
+        trap_y = 22.0 if cyp <= 52.0 else 66.0
+        trap_x = _clamp(cxp + (8.0 if cxp < 75.0 else -8.0), 12.0, 88.0)
+        arrows.append({
+            "fromXPct": cxp,
+            "fromYPct": cyp,
+            "toXPct": round(trap_x, 2),
+            "toYPct": round(trap_y, 2),
+            "kind": "run_dashed",
+            "color": "#F97316",
+            "appearAtFrame": int(arrow_appear_frame),
+            "label": "TOUCHLINE TRAP",
+        })
+    return barriers, arrows
+
+
+def _load_bgr_frame_at_idx(raw_video_path: Path, frame_idx: int) -> Optional[np.ndarray]:
+    if not raw_video_path.is_file():
+        return None
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(raw_video_path))
+        if not cap.isOpened():
+            return None
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(frame_idx)))
+        ok, img = cap.read()
+        cap.release()
+        return img if ok else None
+    except Exception:
+        return None
+
+
+def _read_active_pill_count_by_player(director_data: Dict[str, Any], frame_idx: int) -> Dict[str, int]:
+    """Counts rendered text pills per normalized last-name key at `frame_idx` matching `DirectorBeatView.tsx` dedup logic."""
+    counts: Dict[str, int] = {}
+    layers = set(director_data.get("visualLayers") or [])
+    fz_f = int(director_data.get("freezeFrames", 0) or 0)
+    pre_f = int(director_data.get("preRollFrames", 0) or 0)
+    rew_f = int(director_data.get("rewindFlashFrames", 0) or 0)
+    in_freeze = fz_f > 0 and (pre_f + rew_f) <= frame_idx < (pre_f + rew_f + fz_f)
+
+    def _inc(raw_lbl: Any) -> None:
+        k = _compact_last_name_str(raw_lbl)
+        if k:
+            counts[k] = counts.get(k, 0) + 1
+
+    active_names: set[str] = set()
+    if in_freeze and director_data.get("lightBeams"):
+        for b in director_data["lightBeams"].get("beams") or []:
+            k = _compact_last_name_str(b.get("label"))
+            if k:
+                active_names.add(k)
+                _inc(k)
+    if director_data.get("spotlightLoupe"):
+        for lt in director_data["spotlightLoupe"].get("targets") or []:
+            if frame_idx >= int(lt.get("appearAtFrame", 0) or 0):
+                k = _compact_last_name_str(lt.get("label"))
+                if k:
+                    active_names.add(k)
+                    _inc(k)
+    if "spotlight" in layers and not ("pass_network" in layers or "ghost_simulation" in layers):
+        for a in (director_data.get("spotlightActors") or []):
+            if a.get("showPill") and a.get("label"):
+                k = _compact_last_name_str(a.get("label"))
+                if k:
+                    active_names.add(k)
+                    _inc(k)
+    has_dual = bool(
+        in_freeze
+        and "pass_network" in layers
+        and director_data.get("passNetwork")
+        and "ghost_simulation" in layers
+        and director_data.get("ghostSimulation")
+    )
+    rev_sched = list(director_data.get("revealSchedule") or [])
+    ghost_off = (
+        max(45, min(max(46, fz_f - 60), int(rev_sched[1]["appear_at_frame"]) if len(rev_sched) >= 2 else 78))
+        if has_dual
+        else 0
+    )
+    rel_fz = frame_idx - (pre_f + rew_f)
+    pn_active = bool(in_freeze and "pass_network" in layers and director_data.get("passNetwork") and (not has_dual or rel_fz < ghost_off))
+    gh_active = bool(in_freeze and "ghost_simulation" in layers and director_data.get("ghostSimulation") and (not has_dual or rel_fz >= ghost_off))
+
+    if pn_active:
+        pn = director_data["passNetwork"]
+        for lbl in [pn.get("carrier", {}).get("label")] + [o.get("label") for o in pn.get("options") or []]:
+            k = _compact_last_name_str(lbl)
+            if k:
+                active_names.add(k)
+                _inc(k)
+    if gh_active:
+        gh = director_data["ghostSimulation"]
+        for lbl in (
+            gh.get("defender", {}).get("label"),
+            gh.get("lane", {}).get("carrierLabel"),
+            gh.get("lane", {}).get("targetLabel"),
+        ):
+            k = _compact_last_name_str(lbl)
+            if k:
+                active_names.add(k)
+                _inc(k)
+    # Spoken tags only emit a pill when NOT already rendered by any active layer above
+    for st in (director_data.get("spokenTags") or []):
+        if int(st.get("startFrame", 0)) <= frame_idx <= int(st.get("endFrame", -1)):
+            k = _compact_last_name_str(st.get("label"))
+            if k and k not in active_names:
+                _inc(k)
+    return counts
 
 
 def active_overlay_layer_keys(director_data: Dict[str, Any]) -> List[str]:
@@ -1230,11 +1409,14 @@ def build_director_v2_remotion_payload(
         default_sec = float(beat.get("segment_duration_sec", est_sec))
         min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(default_sec * fps))
         seg_frames = max(min_locked_frames, int(math.ceil(float(beat.get("segment_duration_sec", 0.0)) * fps)))
-        # Enforce strict <= 3.0s (or WAV + 0.45s <= 3.95s) post-What-If payoff cap without truncating audio
+        # Enforce F1 payoff bounds: allow switch payoff >= 4.5s (4.5-5.5s, WAV + 0.45s <= 6.0s)
         if beat_role == "unfrozen_payoff" and (prev_was_what_if or beat.get("max_payoff_sec") is not None):
-            cap_s = min(3.0, float(beat.get("max_payoff_sec", 3.0)))
+            min_s = float(beat.get("min_payoff_sec", 0.0) or 0.0)
+            cap_s = min(5.5, float(beat.get("max_payoff_sec", 5.5)))
             if aud_sec > 0:
-                cap_s = min(3.95, max(cap_s, aud_sec + 0.45))
+                cap_s = min(6.0, max(cap_s, aud_sec + 0.45))
+            if min_s > 0:
+                seg_frames = max(seg_frames, int(math.ceil(min_s * fps)))
             seg_frames = min(seg_frames, int(math.ceil(cap_s * fps)))
         seg_sec_exact = seg_frames / float(fps)
 
@@ -2081,16 +2263,27 @@ def build_director_v2_remotion_payload(
                             ref_pts_norm = [(rx / float(src_w), ry / float(src_h)) for rx, ry in rlist]
                             break
 
+                # Decode exact freeze frame F BGR for live HSV kit-outlier referee filtering!
+                fz_frame_bgr = (
+                    _load_bgr_frame_at_idx(raw_video_path, int(freeze_frame_idx))
+                    if (freeze_frame_idx is not None and raw_video_path.is_file())
+                    else None
+                )
+                snapped_clean = [
+                    sp for sp in classify_hsv_kit_outlier_referees(snapped_players, frame_bgr=fz_frame_bgr)
+                    if not sp.get("is_hsv_ref_outlier")
+                ]
                 fg = compute_formation_and_subunit_geometry(
-                    snapped_players,
+                    snapped_clean,
                     attack_dirs,
                     ball_norm_xy=kf.get("ball_norm_xy"),
                     pressing_team=opp_team_hint,
                     w_img=src_w,
                     h_img=src_h,
+                    frame_bgr=fz_frame_bgr,
                 )
                 zn = detect_exploitable_zones(
-                    snapped_players,
+                    snapped_clean,
                     attack_dirs,
                     ball_norm_xy=kf.get("ball_norm_xy"),
                     possession_team=c_team_hint or None,
@@ -2497,9 +2690,38 @@ def build_director_v2_remotion_payload(
                 spotlight_actors = []
             else:
                 # Keep ONLY <= 1 action-grounded hatched pocket (or 1 weak-side iso) + <= 1 arrow; ZERO 10-player webs!
+                # Milestone F1: On screening/retreating TURNOVER_LOST causal freezes, progressively draw:
+                #   (a) red screening barrier line connecting retreating central defenders, AND
+                #   (b) dashed steering arrow toward the touchline trap zone!
+                screening_barriers_out: List[Dict[str, Any]] = []
                 pks = list((structure_geometry or {}).get("hatchedPockets") or [])[:1]
                 isos = [] if pks else list((structure_geometry or {}).get("weakSideIsolations") or [])[:1]
                 ars = list((structure_geometry or {}).get("arrows") or [])[:1]
+                is_screening_trap = bool(
+                    str(focus.get("verified_outcome") or "").upper() == "TURNOVER_LOST"
+                    or int(focus.get("active_presser_count", 1) or 0) == 0
+                )
+                if is_screening_trap and snapped_players:
+                    c_p_scr = _resolve_snapped_player(
+                        int(focus["carrier_track_id"]) if focus.get("carrier_track_id") is not None else None,
+                        fallback_name=focus.get("carrier_label"),
+                        fallback_team=focus.get("carrier_team"),
+                    )
+                    pt_scr = str(focus.get("pressing_team") or "")
+                    rev_sch = list(beat.get("reveal_schedule") or [])
+                    b_af = int(rev_sch[1]["appear_at_frame"]) if len(rev_sch) >= 2 else 18
+                    a_af = int(rev_sch[2]["appear_at_frame"]) if len(rev_sch) >= 3 else 60
+                    screening_barriers_out, trap_ars = build_screening_trap_geometry(
+                        snapped_players=snapped_players,
+                        carrier_player=c_p_scr,
+                        pressing_team=pt_scr,
+                        src_w=src_w,
+                        src_h=src_h,
+                        barrier_appear_frame=min(max(6, seg_frames - 45), b_af),
+                        arrow_appear_frame=min(max(12, seg_frames - 30), a_af),
+                    )
+                    if trap_ars:
+                        ars = trap_ars[:1]
                 safe_isos: List[Dict[str, Any]] = []
                 for iso_i in isos:
                     raw_iy = float(iso_i.get("centerYPct", 50.0))
@@ -2518,12 +2740,13 @@ def build_director_v2_remotion_payload(
                 structure_geometry = (
                     {
                         "connectors": [],
+                        "screeningBarriers": screening_barriers_out[:1],
                         "pressingCages": [],
                         "hatchedPockets": pks,
                         "weakSideIsolations": isos,
                         "arrows": ars,
                     }
-                    if (pks or isos or ars)
+                    if (screening_barriers_out or pks or isos or ars)
                     else None
                 )
                 press_zone = None
@@ -2584,6 +2807,39 @@ def build_director_v2_remotion_payload(
             spoken_bound_total += len(spoken_tags)
             spoken_expected_total += len(spoken_tags)
 
+        # Milestone F1: Build pulsing red turnover marker on TURNOVER_LOST payoff beats (~11:44-11:46)
+        turnover_marker: Optional[Dict[str, Any]] = None
+        if beat_role == "unfrozen_payoff" and str(focus.get("verified_outcome") or "").upper() == "TURNOVER_LOST":
+            to_kf = _find_nearest_keyframe(keyframes, anchor_abs_sec + 6.0)
+            b_nxy = (to_kf or {}).get("ball_norm_xy")
+            if b_nxy is not None:
+                txp, typ = _cover_pct(float(b_nxy[0]) * src_w, float(b_nxy[1]) * src_h, src_w, src_h)
+            elif spotlight_actors:
+                txp, typ = float(spotlight_actors[0]["xPct"]), float(spotlight_actors[0]["yPct"])
+            else:
+                txp, typ = 55.0, 32.0
+            t_start_m = max(0, min(seg_frames - 45, int(round(seg_frames * 0.55))))
+            t_end_m = min(seg_frames - 1, t_start_m + int(round(2.4 * fps)))
+            turnover_marker = {
+                "xPct": round(_clamp(txp, 8.0, 92.0), 2),
+                "yPct": round(_clamp(typ, 12.0, MAX_ZONE_LABEL_Y_PCT), 2),
+                "label": "TURNOVER",
+                "startFrame": t_start_m,
+                "endFrame": t_end_m,
+            }
+
+        # Milestone F1: Cap any freeze beat with < 2 progressive visual reveals to <= 8.0s!
+        if freeze_frames > int(round(8.0 * fps)):
+            prog_cnt = count_progressive_visual_reveals({
+                "lightBeams": light_beams,
+                "structureGeometry": structure_geometry,
+                "passNetwork": pass_network,
+                "ghostSimulation": ghost_sim,
+            })
+            if prog_cnt < 2:
+                logger.warning("[F1] %s has only %d progressive reveals -> capping freeze to 8.0s", bid, prog_cnt)
+                freeze_frames = int(round(8.0 * fps))
+
         director_data: Dict[str, Any] = {
             "beatId": bid,
             "beatRole": beat_role or None,
@@ -2614,6 +2870,7 @@ def build_director_v2_remotion_payload(
             "zoomTarget": zoom_target,
             "spotlightActors": spotlight_actors,
             "spokenTags": spoken_tags,
+            "turnoverMarker": turnover_marker,
             "pressZone": press_zone,
             "passNetwork": pass_network,
             "ghostSimulation": ghost_sim,

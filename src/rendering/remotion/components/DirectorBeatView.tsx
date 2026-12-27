@@ -51,6 +51,14 @@ export interface DirectorSpokenPlayerTag {
   visibility: number[]; // Per-composition-frame 0..1 track-loss & edge fade-out
 }
 
+export interface DirectorTurnoverMarker {
+  xPct: number;
+  yPct: number;
+  label?: string;
+  startFrame: number;
+  endFrame: number;
+}
+
 export interface DirectorPressZoneSpec {
   carrierXPct: number;
   carrierYPct: number;
@@ -108,6 +116,7 @@ export interface DirectorBeatSegmentData {
   zoomTarget?: { xPct: number; yPct: number; maxScale?: number };
   spotlightActors?: DirectorSpotlightActor[];
   spokenTags?: DirectorSpokenPlayerTag[];
+  turnoverMarker?: DirectorTurnoverMarker | null;
   pressZone?: DirectorPressZoneSpec;
   passNetwork?: Omit<PassNetworkOverlayProps, 'startFrame' | 'durationFrames'>;
   ghostSimulation?: Omit<GhostCounterfactualOverlayProps, 'startFrame' | 'durationFrames'>;
@@ -618,7 +627,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           />
         )}
 
-        {/* Milestone A3: Automatic Spoken-Name -> Live Tracked Tag Binding ("Named = Tagged On Screen") */}
+        {/* Milestone A3/F1: Automatic Spoken-Name -> Live Tracked Tag Binding (deduplicated across ALL active layers!) */}
         {Array.isArray(data.spokenTags) && data.spokenTags.length > 0 && (() => {
           const activeTags = data.spokenTags
             .map((tag, idx) => {
@@ -640,11 +649,44 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 : 1;
               const alpha = Math.min(fadeIn, fadeOut) * rawVis;
               if (alpha <= 0.02) return null;
-              // Skip duplicate pill text ONLY if an identical lightBeam pill is already rendered during freeze
-              const beamHasSameLabel =
+
+              const tagNorm = compactLastName(tag.label);
+              // NEVER stack a second spoken-name pill if ANY active layer already displays this player on this frame!
+              const hasLightBeam =
                 inFreeze &&
-                Boolean(data.lightBeams?.beams?.some((b) => compactLastName(b.label) === compactLastName(tag.label)));
-              return { tag, idx, xp, yp, alpha, showPill: !beamHasSameLabel };
+                Boolean(data.lightBeams?.beams?.some((b) =>
+                  (b.trackId !== undefined && b.trackId === tag.trackId) || (tagNorm && compactLastName(b.label) === tagNorm)
+                ));
+              const hasLoupe = Boolean(data.spotlightLoupe?.targets?.some((lt) =>
+                frame >= (lt.appearAtFrame ?? 0) &&
+                ((lt.trackId !== undefined && lt.trackId === tag.trackId) || (tagNorm && compactLastName(lt.label) === tagNorm))
+              ));
+              const hasSpotlightActor = Boolean(
+                spotlightActive &&
+                !layers.has('pass_network') &&
+                !layers.has('ghost_simulation') &&
+                Array.from(repelledPills.entries()).some(([aIdx, pl]) => {
+                  const act = visibleSpotlightActors[aIdx];
+                  return (act?.trackId !== undefined && act.trackId === tag.trackId) || (tagNorm && compactLastName(pl.label) === tagNorm);
+                })
+              );
+              const hasPassNet = Boolean(
+                inFreeze &&
+                layers.has('pass_network') &&
+                data.passNetwork &&
+                ((tagNorm && compactLastName(data.passNetwork.carrier?.label) === tagNorm) ||
+                  data.passNetwork.options?.some((o) => tagNorm && compactLastName(o.label) === tagNorm))
+              );
+              const hasGhost = Boolean(
+                inFreeze &&
+                layers.has('ghost_simulation') &&
+                data.ghostSimulation &&
+                ((tagNorm && compactLastName(data.ghostSimulation.defender?.label) === tagNorm) ||
+                  (tagNorm && compactLastName(data.ghostSimulation.lane?.carrierLabel) === tagNorm) ||
+                  (tagNorm && compactLastName(data.ghostSimulation.lane?.targetLabel) === tagNorm))
+              );
+              const duplicatePill = hasLightBeam || hasLoupe || hasSpotlightActor || hasPassNet || hasGhost;
+              return { tag, idx, xp, yp, alpha, showPill: !duplicatePill, showRing: !hasLoupe && !hasLightBeam };
             })
             .filter((x): x is NonNullable<typeof x> => x !== null);
           if (activeTags.length === 0) return null;
@@ -652,7 +694,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           return (
             <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 60 }}>
               <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
-                {activeTags.map(({ tag, idx, xp, yp, alpha }) => {
+                {activeTags.map(({ tag, idx, xp, yp, alpha, showRing }) => {
+                  if (!showRing) return null;
                   const ax = (xp / 100) * width;
                   const ay = (yp / 100) * height;
                   const col = tag.color || '#FACC15';
@@ -722,6 +765,47 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                   </div>
                 );
               })}
+            </AbsoluteFill>
+          );
+        })()}
+
+        {/* Milestone F1: Pulsing red turnover marker on TURNOVER_LOST payoff beat */}
+        {data.turnoverMarker && frame >= data.turnoverMarker.startFrame && frame <= data.turnoverMarker.endFrame && (() => {
+          const tm = data.turnoverMarker;
+          const fadeIn = interpolate(frame, [tm.startFrame, tm.startFrame + 8], [0, 1], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' });
+          const fadeOut = interpolate(frame, [Math.max(tm.startFrame + 9, tm.endFrame - 10), tm.endFrame], [1, 0], { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' });
+          const alpha = Math.min(fadeIn, fadeOut);
+          const p = 0.5 + 0.5 * Math.sin(frame * 0.25);
+          const txP = (tm.xPct / 100) * width;
+          const tyP = (tm.yPct / 100) * height;
+          const pillY = Math.max(82, Math.min(height * 0.68, tyP - 52));
+          return (
+            <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 61, opacity: alpha }}>
+              <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', inset: 0 }}>
+                <ellipse cx={txP} cy={tyP} rx={52 + p * 12} ry={20 + p * 5} fill="rgba(239,68,68,0.18)" stroke="#EF4444" strokeWidth={4} />
+                <ellipse cx={txP} cy={tyP} rx={30 + p * 4} ry={11 + p * 2} fill="none" stroke="#FFFFFF" strokeWidth={2} strokeDasharray="6 4" />
+              </svg>
+              <div
+                style={{
+                  position: 'absolute',
+                  left: Math.max(115, Math.min(width - 115, txP)),
+                  top: pillY,
+                  transform: 'translate(-50%, 0)',
+                  padding: '4px 12px',
+                  borderRadius: 6,
+                  background: 'rgba(127,29,29,0.95)',
+                  border: '2px solid #EF4444',
+                  color: '#FEE2E2',
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  fontWeight: 900,
+                  fontSize: 13,
+                  letterSpacing: '0.1em',
+                  whiteSpace: 'nowrap',
+                  boxShadow: '0 8px 20px rgba(0,0,0,0.6)',
+                }}
+              >
+                {tm.label || 'TURNOVER'}
+              </div>
             </AbsoluteFill>
           );
         })()}

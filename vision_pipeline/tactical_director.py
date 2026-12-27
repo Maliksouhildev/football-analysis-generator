@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
-from vision_pipeline.pass3_identity_solver import load_pass3_api_key
+from vision_pipeline.pass3_identity_solver import diagnose_pass3_api_key, load_pass3_api_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("vision_pipeline.tactical_director")
@@ -1573,6 +1573,7 @@ def generate_le_coach_documentary(
     base_backoff_sec: float = 1.0,
     event_timeline_path: Optional[Path | str] = None,
     raw_video_path: Optional[Path | str] = None,
+    require_live_ai: bool = False,
 ) -> Dict[str, Any]:
     """
     Milestone L3 + A2 Multimodal Tactical Investigator Director (LE COACH 4-Beat Loop):
@@ -1717,12 +1718,32 @@ def generate_le_coach_documentary(
             if cs2 is not None:
                 chapter_contact_sheets["chapter_2"] = str(cs2)
 
-    # Optional live multimodal gemini-2.5-flash pedagogical script rewriting (strictly validated; falls back cleanly)
-    eff_key = api_key if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
+    # Optional live multimodal gemini-2.5-flash pedagogical script rewriting (LOUD diagnostics, never silent!)
+    key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
+    if api_key is not None:
+        eff_key = api_key.strip()
+        logger.info(
+            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | key_source=explicit_arg | key_found=%s | model=gemini-2.5-flash",
+            key_diag["dotenv_path"],
+            key_diag["dotenv_exists"],
+            bool(eff_key),
+        )
+    else:
+        eff_key = load_pass3_api_key(dotenv_path=dotenv_path)
+        logger.info(
+            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | key_source=%s | key_found=%s | key_len=%d | model=gemini-2.5-flash",
+            key_diag["dotenv_path"],
+            key_diag["dotenv_exists"],
+            key_diag["source"],
+            key_diag["found"],
+            key_diag["key_length"],
+        )
+
     llm_narration_overrides: Dict[str, str] = {}
     director_source = "offline_le_coach_director"
+    live_ai_failure_reason: Optional[str] = None
     if eff_key:
-        logger.info("[LeCoach Director] director_mode=gemini_2.5_flash (contact_sheets=%d)", len(chapter_contact_sheets))
+        logger.info("[LeCoach Director] Calling live gemini-2.5-flash (contact_sheets=%d, max_retries=%d)...", len(chapter_contact_sheets), max_retries)
         rich_prompt_data = {
             "match": f"{home_name} vs {away_name}",
             "score": score_str,
@@ -1764,14 +1785,14 @@ def generate_le_coach_documentary(
             "lc_ch2_a_board, lc_ch2_b_loupe, lc_ch2_c_causal, lc_ch2_d_payoff, lc_98_stats_proof, lc_99_debate_cta.\n"
             "STRICT RULES:\n"
             "1. OUTCOME HONESTY (CRITICAL): If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain the real nuance of why the retreating/screening defenders trapped the next pass and won possession back!\n"
-            "2. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers'!\n"
+            "2. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers' and NEVER write robotic phrases like '0 active pressers'!\n"
             "3. CONNECTED MATCH ARCHITECTURE: Chapter 2 (`lc_ch2_a_board`) MUST explicitly bridge and contrast against Chapter 1's verified outcome (e.g., contrast Chapter 1's touchline turnover against Chapter 2's weak-side switch!).\n"
             "4. ON-SCREEN IDENTITY DISCIPLINE: Only name players identified in the telemetry; never invent or name invisible players.\n"
             "5. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
             f"6. Use ONLY accessible coaching lexicon when drawn on screen: {', '.join(CONTROLLED_COACHING_LEXICON)}.\n"
             "7. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
             "8. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'.\n"
-            "9. Keep lc_ch2_d_payoff ultra-crisp (<= 5 words) and end lc_99_debate_cta with a binary audience debate question.\n"
+            "9. Keep lc_ch1_c_causal tight (<= 28 words), give lc_ch2_d_payoff natural broadcast phrasing (8-12 words so viewers watch the switch land and carry forward), and end lc_99_debate_cta with a binary audience debate question.\n"
             'Return ONLY valid JSON: {"narrations": {"lc_00_paradox": "...", ...}}'
         )
         parts_payload: List[Dict[str, Any]] = [{"text": prompt}]
@@ -1791,6 +1812,8 @@ def generate_le_coach_documentary(
             try:
                 resp = requests.post(url, json=payload_req, timeout=60)
                 if resp.status_code in (429, 500, 502, 503, 504):
+                    live_ai_failure_reason = f"gemini-2.5-flash HTTP {resp.status_code}: {str(resp.text)[:400]}"
+                    logger.warning("[LeCoach Director] Live Gemini retryable failure (attempt %d/%d): %s", attempt + 1, max_retries, live_ai_failure_reason)
                     if attempt + 1 < max_retries:
                         time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
                     continue
@@ -1805,6 +1828,7 @@ def generate_le_coach_documentary(
                         }
                         # Guard: discard any LLM beat that contradicts verified_outcome or violates meta-narration/jargon
                         safe_map: Dict[str, str] = {}
+                        rejected_beats: List[str] = []
                         for k_b, v_t in cand_map.items():
                             v_out_b = (
                                 (ch1_ctx or {}).get("verified_outcome")
@@ -1817,16 +1841,36 @@ def generate_le_coach_documentary(
                                 and not find_outcome_contradictions(v_t, v_out_b)
                             ):
                                 safe_map[k_b] = v_t
+                            else:
+                                rejected_beats.append(k_b)
+                        if rejected_beats:
+                            logger.warning("[LeCoach Director] Rejected unsafe LLM beats: %s", rejected_beats)
                         if len(safe_map) >= 6:
                             llm_narration_overrides = safe_map
                             director_source = "gemini:gemini-2.5-flash"
+                            live_ai_failure_reason = None
+                            logger.info("[LeCoach Director] Live gemini-2.5-flash ACCEPTED (%d/%d beats passed guards)", len(safe_map), len(cand_map))
+                        else:
+                            live_ai_failure_reason = f"Only {len(safe_map)}/{len(cand_map)} Gemini beats passed safety/outcome guards (rejected={rejected_beats})"
+                            logger.error("[LeCoach Director] %s", live_ai_failure_reason)
+                    else:
+                        live_ai_failure_reason = f"Gemini JSON schema invalid or <8 narrations: {str(parsed)[:300]}"
+                        logger.error("[LeCoach Director] %s", live_ai_failure_reason)
+                else:
+                    live_ai_failure_reason = f"gemini-2.5-flash HTTP {resp.status_code}: {str(resp.text)[:500]}"
+                    logger.error("[LeCoach Director] Live Gemini FAILED loudly: %s", live_ai_failure_reason)
                 break
             except Exception as exc:
-                logger.warning("[LeCoach Director] Live Gemini error (attempt %d/%d): %s", attempt + 1, max_retries, exc)
+                live_ai_failure_reason = f"{type(exc).__name__}: {exc}"
+                logger.error("[LeCoach Director] Live Gemini exception (attempt %d/%d): %s", attempt + 1, max_retries, live_ai_failure_reason)
                 if attempt + 1 < max_retries:
                     time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
     else:
-        logger.info("[LeCoach Director] director_mode=offline_le_coach_director (PASS3_GEMINI_API_KEY not configured)")
+        live_ai_failure_reason = f"PASS3_GEMINI_API_KEY not available (source={key_diag['source']}, dotenv={key_diag['dotenv_path']}, exists={key_diag['dotenv_exists']})"
+        logger.warning("[LeCoach Director] FALLBACK -> offline_le_coach_director | reason=%s", live_ai_failure_reason)
+
+    if require_live_ai and director_source != "gemini:gemini-2.5-flash":
+        raise RuntimeError(f"--require-live-ai enforced, but live gemini-2.5-flash did not succeed! Details: {live_ai_failure_reason}")
 
     def _narr(bid: str, fallback: str) -> str:
         raw_t = llm_narration_overrides.get(bid) or fallback
@@ -1910,14 +1954,14 @@ def generate_le_coach_documentary(
 
         def _press_phrase(ap_n: int, rs_n: int, team_n: str) -> str:
             if ap_n == 0:
-                return f"0 active pressers dive in while {max(1, rs_n)} {team_n} defenders retreat and screen the lanes"
+                return f"no forward jumps out while {max(1, rs_n)} {team_n} defenders hold their retreat and screen the middle"
             if ap_n == 1:
-                return f"1 active presser closes in while {max(1, rs_n)} {team_n} teammates hold their screening retreat"
-            return f"{ap_n} active {team_n} pressers step up while {rs_n} teammates screen behind"
+                return f"one pressing player closes down while {max(1, rs_n)} {team_n} teammates hold their screening retreat"
+            return f"{ap_n} {team_n} pressers step up while {rs_n} teammates screen behind"
 
         p1_desc = _press_phrase(ap_cnt_1, rs_cnt_1, pt_name)
 
-        # Beat A: Board-State Setup (natural broadcast analyst tone — ZERO robotic stage directions!)
+        # Beat A: Board-State Setup (natural broadcast analyst tone — ZERO robotic strings or duplicate sentences!)
         if ch1_verified_outcome == "TURNOVER_LOST":
             n_1a = _narr(
                 "lc_ch1_a_board",
@@ -1925,16 +1969,15 @@ def generate_le_coach_documentary(
             )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc}, steering the play straight toward the touchline.",
+                f"Watch {c_lbl} receive on the turn. {pt_name} resists biting from the front, steering him away from the middle toward the flank.",
             )
             n_1c = _narr(
                 "lc_ch1_c_causal",
-                f"Why does this sequence end in a turnover instead of clean progression? "
-                f"Because {p1_desc}, refusing to bite centrally and forcing {c_lbl} wide into a touchline trap where the next touch has nowhere left to go.",
+                f"Why does this move die on the touchline? That red barrier of {max(1, rs_cnt_1)} screening defenders seals off the center, funneling {c_lbl} wide into a trap.",
             )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"{c_lbl} shakes off the trailing chase and slips the wide pass, but because {pt_name} held their retreat, the receiver is immediately trapped on the touchline and possession flips straight back.",
+                f"{c_lbl} shakes off the trailing chase and slips the wide pass, but {pt_name}'s retreat traps the receiver on the touchline and wins the ball right back.",
             )
         elif outcome == "BROKEN":
             n_1a = _narr(
@@ -2044,7 +2087,8 @@ def generate_le_coach_documentary(
                 "visual_layers": ["light_beam", "structure_geometry", "press_zone", "zoom_target"],
                 "reveal_schedule": [
                     {"element": "light_beam", "appear_at_frame": 9, "role": "socratic_focus"},
-                    {"element": "hatched_pocket_and_run", "appear_at_frame": 72, "role": "causal_reveal"},
+                    {"element": "screening_barrier_line", "appear_at_frame": 18, "role": "screening_barrier"},
+                    {"element": "touchline_steering_arrow", "appear_at_frame": 60, "role": "causal_reveal"},
                 ],
                 "focus_entities": {
                     "carrier_track_id": c_tid,
@@ -2141,10 +2185,10 @@ def generate_le_coach_documentary(
             f"When {ap_cnt_2} active defenders collapse onto the ball side, it opens a {p_bef} percent weak-side switch straight to {r_lbl}. "
             f"If {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
         )
-        # Beat D: Ultra-crisp Unfrozen Payoff (4 words -> ~1.7s WAV -> ~2.2s beat, strictly <= 3.0s post-What-If!)
+        # Beat D: Natural switch payoff (>= 4.5s so viewers see the winger receive & drive forward!)
         n_2d = _narr(
             "lc_ch2_d_payoff",
-            "Watch the switch land.",
+            "Watch the switch land cleanly as he drives straight toward the penalty box.",
         )
 
         ch2_beats = [
@@ -2234,8 +2278,9 @@ def generate_le_coach_documentary(
                 "t_sec": round(n_t, 2),
                 "playback_mode": "normal_1.0x",
                 "freeze_max_sec": 0.0,
-                "max_payoff_sec": 3.0,  # Strictly <= 3.0s post-What-If cap!
-                "estimated_duration_sec": 3.0,
+                "min_payoff_sec": 4.5,
+                "max_payoff_sec": 5.5,
+                "estimated_duration_sec": 5.0,
                 "narration_text": n_2d,
                 "visual_layers": ["spotlight"],
                 "focus_entities": {
@@ -2244,7 +2289,7 @@ def generate_le_coach_documentary(
                     "receiver_label": r_lbl,
                     "verified_outcome": ch2_verified_outcome,
                 },
-                "stat_backing": "Crisp <=3s post-What-If payoff",
+                "stat_backing": "4.5-5.5s switch payoff showing reception and drive",
             },
         ]
         chapters.append({

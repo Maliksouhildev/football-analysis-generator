@@ -543,3 +543,21 @@
   5. **Kinematics & chronology (`PASS`):** `max_freeze_alignment_err_px=0.18px`, `spoiling_4beat_violations=0`, `broken_f_plus_1=0`, `max_post_freeze_overlap_sec=0.0s`, `outro_flash_violations=0` (`v7_13` seamless frosted card), smooth color loupes (`v7_03`/`v7_08`/`v7_08b`).
   6. **Audio mastering (`PASS`):** `48000 Hz stereo AAC`, `-14 LUFS`, `max_vol=-1.00 dB`, `slack` in `[0.46s, 0.50s]` per beat (`0.96s` merged outro), `max_post_whatif_sec=2.6s`, `0` truncated sentences.
 - **Verification**: Full 12-suite active regression **`87/87` OK** (`191.973s`).
+
+## Milestone F1: Live Gemini Diagnostics, Screening-Trap Visuals, Pill Deduplication & HSV Referee Guard
+- **Loud Live `gemini-2.5-flash` Diagnostics & Natural Fallback (`vision_pipeline/pass3_identity_solver.py`, `vision_pipeline/tactical_director.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Added secret-free `diagnose_pass3_api_key()` reporting exact `.env` path, existence, key source/length (never the secret), model called (`gemini-2.5-flash`), and full HTTP status / error body or exception on failure (zero silent fallback).
+  - Added `--require-live-ai` CLI flag to `run_director_v2_breakdown.py` (raises `RuntimeError` with full diagnostics if Gemini does not succeed).
+  - Eliminated robotic `"0 active pressers dive in"` phrasing and repeated consecutive sentences in offline fallback; tightened `lc_ch1_c_causal` (`<= 28` words) and expanded `lc_ch2_d_payoff` (`4.5–5.5s` natural reception/drive phrasing).
+- **Screening-Trap Progressive Visuals & Freeze Cap (`vision_pipeline/director_remotion_builder.py`, `src/rendering/remotion/components/StructureGeometryOverlay.tsx`)**:
+  - Added `screeningBarriers` to `StructureGeometryOverlay.tsx` and `build_screening_trap_geometry()` rendering: (a) red **SCREENING LINE** connecting 2–4 retreating central defenders (`f=18`), and (b) dashed orange steering arrow toward the touchline trap (`f=60`) alongside the carrier light beam (`f=9`) -> `>= 3` staggered progressive graphics (`>= 45f` stagger).
+  - Added `count_progressive_visual_reveals()` capping any freeze beat with `< 2` progressive reveals to `<= 8.0s` (`240f`).
+- **Spoken-Name Pill Deduplication (`vision_pipeline/director_remotion_builder.py`, `src/rendering/remotion/components/DirectorBeatView.tsx`)**:
+  - Extended duplicate-pill suppression in `DirectorBeatView.tsx` across `lightBeams`, `spotlightLoupe`, `spotlightActors`, `passNetwork`, and `ghostSimulation` (never stacking a second pill for the same player/trackId on the same frame).
+  - Added `_read_active_pill_count_by_player()` (modeling sequential `passNetwork -> ghostSimulation` handoff) and asserted `duplicate_pill_violations == 0` in `run_preflight_audit()`.
+- **HSV Kit-Outlier Referee Guard & Clearer Payoffs (`vision_pipeline/tactical_math_engine.py`, `vision_pipeline/director_remotion_builder.py`, `src/rendering/remotion/components/DirectorBeatView.tsx`)**:
+  - Added `sample_torso_kit_stats()` and `classify_hsv_kit_outlier_referees()` catching cyan/light-blue, neon-yellow/lime, and RGB distance outliers (`>= 85.0` from both teams' median kits) even when mislabeled as `REA`/`BAR`/`UNKNOWN`, wired into `compute_formation_and_subunit_geometry()` with decoded freeze-frame BGR pixels.
+  - Added pulsing red `turnoverMarker` (`TURNOVER`) on `TURNOVER_LOST` payoff beats (`lc_ch1_d_payoff`) and ensured switch payoff (`lc_ch2_d_payoff`) runs `>= 4.5s`.
+- **Verification**:
+  - Synced `DirectorBeatView.tsx` and `StructureGeometryOverlay.tsx` to `remotion-server` and `cursor-mikow-remotion`; confirmed **`ACTIVE_TSC_ZERO_ERRORS`**, rebuilt `/app/build` (exit `0`), and verified bundle symbols (`turnoverMarker: 2`, `screeningBarriers: 2`).
+  - Added `tests/test_f1_diagnostics_and_visual_fixes.py` (`4/4` OK); full 13-suite regression **`91/91` OK** (`duplicate_pill_violations=0`, `robotic_zero_presser_strings=0`, `thin_long_freezes=0`, `ref_connector_violations=0`, `max_post_whatif_sec=5.0s`).
