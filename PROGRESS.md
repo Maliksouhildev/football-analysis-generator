@@ -408,3 +408,15 @@
     - Full-screen frosted `StatsProofCard` (`backdropDimOpacity = 0.86`) over 7 team comparison rows + featured player heatmap/pass map.
   - Updated `DirectorBeatView.tsx` (`beatRole` freeze caps, synced & bundled into `/app/build`, `0` active `tsc` errors) and `run_preflight_audit()` (`validate_livetag_pro_props`, `max_post_whatif_sec <= 4.0s`).
 - **Verification**: Exported `output/screen_rec_171709_v13_prod/le_coach_documentary.json` (`5` chapters, `11` beats, `~93.0s`); **`68/68` unit tests passing (`25.24s`)** with `passed=true`, `chronological_violations=0`, `max_post_freeze_overlap_sec=0.0`, `max_post_whatif_sec=3.0`, `broken_f_plus_1=0`.
+
+## Milestone L4: Broadcast Audio Mastering, Football Pronunciation Lexicon & Tactical SFX
+- **Football Pronunciation Lexicon (`configs/pronunciation_overrides.json`, `vision_pipeline/audio_mastering.py`)**:
+  - Added 36 football phonetic overrides (`Cucurella -> Koo-koo-reh-yah`, `Valverde -> Val-vehr-day`, `Tchouaméni -> Choo-ah-men-ee`, `Huijsen -> How-sen`, `Diomande -> Dee-oh-mahn-day`, `Güler -> Goo-lair`, `João -> Zhoo-ow`, `Cancelo -> Kan-seh-lo`, plus La Liga / UCL names) applied strictly to Kokoro TTS input inside `synthesize_storyboard_audio()` via `apply_pronunciation_overrides()` — leaving `beat["narration_text"]`, Remotion captions, and player pills 100% untouched.
+- **Programmatic Broadcast SFX (`output/sfx/` — pure NumPy/SciPy, zero copyrighted files)**:
+  - `freeze_whoosh.wav` (`0.35s`, `48kHz stereo`, `-18.0 dB` RMS, `max=-6.7 dB`, `zero_clipping=True`) for Beat A/C freeze entries.
+  - `spotlight_swell.wav` (`0.25s`, `48kHz stereo`, `-20.0 dB` RMS, `max=-9.9 dB`, `zero_clipping=True`) for yellow light-beam / color loupe locks.
+  - `rewind_tick.wav` (`0.30s`, `48kHz stereo`, `-16.1 dB` RMS, `max=-1.4 dB`, `zero_clipping=True`) for `WHAT-IF SIMULATION` flashes.
+- **Broadcast `-14 LUFS` Loudness Mastering (`vision_pipeline/audio_mastering.py`, `scripts/run_director_v2_breakdown.py`)**:
+  - Implemented `build_sfx_cue_schedule()`, `master_audio_wav()`, `master_final_video_audio()` (FFmpeg `adelay` + `amix=normalize=0` + `loudnorm=I=-14:TP=-1.5:LRA=11` + `alimiter=limit=0.95` at `48000 Hz stereo`, `-c:v copy`), and `probe_audio_stream()`.
+  - Wired `master_final_video_audio()` directly into `scripts/run_director_v2_breakdown.py` before preview compression so both full 1080p renders and 720p previews carry timed SFX and `-14 LUFS` broadcast loudness.
+- **Verification**: Added `tests/test_audio_mastering.py` -> **`71/71` active unit tests passing (`25.72s`)**.

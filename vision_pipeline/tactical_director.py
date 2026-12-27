@@ -956,19 +956,27 @@ def synthesize_storyboard_audio(
     voice: str = "bm_george",
     tail_pad_sec: float = 0.45,
 ) -> Dict[str, Any]:
-    """Synthesizes local CPU Kokoro TTS `.wav` files for every beat and locks segment durations."""
+    """
+    Synthesizes local CPU Kokoro TTS `.wav` files for every beat using phonetic football
+    pronunciation overrides strictly for TTS (never mutating `narration_text` captions)
+    and locks segment durations.
+    """
     from src.rendering.audio_engine import AudioEngine
+    from vision_pipeline.audio_mastering import apply_pronunciation_overrides, load_pronunciation_lexicon
 
     sb_path = Path(storyboard_path)
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
     out_dir = Path(audio_out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    lexicon = load_pronunciation_lexicon()
 
     engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice)
     total_sec = 0.0
     for idx, beat in enumerate(sb.get("beats", []), 1):
         wav_p = out_dir / f"{beat['beat_id']}.wav"
-        dur_sec = float(engine.synthesize_commentary_clip(beat["narration_text"], wav_p, voice=voice, response_format="wav"))
+        # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
+        tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
+        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, response_format="wav"))
         seg_dur = math.ceil((dur_sec + float(tail_pad_sec)) * 30.0) / 30.0
         assert seg_dur >= dur_sec + 0.30, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.30s"
         beat["audio_wav_path"] = str(wav_p)

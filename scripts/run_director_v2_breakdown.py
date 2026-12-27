@@ -27,6 +27,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.run_tactical_breakdown import _dispatch_and_poll_remotion, ensure_local_docker_services
+from vision_pipeline.audio_mastering import (
+    DEFAULT_SFX_DIR,
+    ensure_tactical_sfx_bank,
+    master_final_video_audio,
+)
 from vision_pipeline.director_remotion_builder import (
     build_director_v2_remotion_payload,
     compute_max_post_freeze_overlap_sec,
@@ -210,6 +215,8 @@ def main() -> int:
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
     ap.add_argument("--final-name", default="final_breakdown_v4.mp4")
     ap.add_argument("--preview-name", default="breakdown_v4_preview.mp4")
+    ap.add_argument("--sfx-dir", default=str(DEFAULT_SFX_DIR))
+    ap.add_argument("--no-audio-master", action="store_true", help="Skip SFX layering & -14 LUFS mastering")
     ap.add_argument("--skip-render", action="store_true")
     args = ap.parse_args()
 
@@ -271,7 +278,16 @@ def main() -> int:
         raise RuntimeError(f"Could not locate rendered MP4 on host from container path: {out_container}")
 
     final_mp4 = run_dir / args.final_name
-    shutil.copy2(host_mp4, final_mp4)
+    if args.no_audio_master:
+        shutil.copy2(host_mp4, final_mp4)
+    else:
+        ensure_tactical_sfx_bank(Path(args.sfx_dir))
+        master_final_video_audio(
+            input_mp4=host_mp4,
+            output_mp4=final_mp4,
+            payload=payload,
+            sfx_dir=Path(args.sfx_dir),
+        )
     final_mb = final_mp4.stat().st_size / (1024 * 1024)
 
     preview_mp4 = run_dir / args.preview_name
