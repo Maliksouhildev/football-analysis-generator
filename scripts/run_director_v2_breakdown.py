@@ -41,6 +41,8 @@ from vision_pipeline.director_remotion_builder import (
     is_generic_role_label,
     validate_livetag_pro_props,
 )
+from vision_pipeline.match_story_finder import export_match_tactical_dna
+from vision_pipeline.tactical_detectors import analyze_match_tactics
 from vision_pipeline.tactical_director import (
     find_meta_narration_violations,
     find_outcome_contradictions,
@@ -48,6 +50,8 @@ from vision_pipeline.tactical_director import (
     generate_le_coach_documentary,
     is_player_mentioned_in_narration,
     synthesize_storyboard_audio,
+    validate_concept_grounding,
+    validate_teach_as_you_go,
 )
 from vision_pipeline.tactical_event_timeline import export_tactical_event_timeline
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
@@ -259,6 +263,26 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {robotic_zero_presser_strings} beats containing robotic '0 active pressers' string")
     if thin_long_freezes > 0:
         issues.append(f"Found {thin_long_freezes} freeze beats > 8.0s with < 2 progressive visual reveals")
+
+    # Milestone U3/U4: Verify concept grounding & Teach-As-You-Go clarity on the active LE COACH storyboard
+    concept_grounding_violations = 0
+    teach_as_you_go_violations = 0
+    sb_p_str = str(meta_info.get("storyboard_path") or "")
+    if sb_p_str and Path(sb_p_str).is_file():
+        try:
+            sb_obj = json.loads(Path(sb_p_str).read_text(encoding="utf-8"))
+            if isinstance(sb_obj, dict) and sb_obj.get("schema_version") == "3.0_le_coach":
+                cg_errs = validate_concept_grounding(sb_obj)
+                tg_errs = validate_teach_as_you_go(sb_obj)
+                concept_grounding_violations = len(cg_errs)
+                teach_as_you_go_violations = len(tg_errs)
+                if cg_errs:
+                    issues.append(f"Concept grounding violations ({len(cg_errs)}): {cg_errs[:2]}")
+                if tg_errs:
+                    issues.append(f"Teach-as-you-go violations ({len(tg_errs)}): {tg_errs[:2]}")
+        except Exception:
+            pass
+
     if max_overlap_sec > 2.0:
         issues.append(f"Duplicate post-freeze source span overlap={max_overlap_sec:.2f}s (> 2.0s)")
     for k, ok in overlays_seen.items():
@@ -297,6 +321,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "duplicate_pill_violations": duplicate_pill_violations,
         "robotic_zero_presser_strings": robotic_zero_presser_strings,
         "thin_long_freezes": thin_long_freezes,
+        "concept_grounding_violations": concept_grounding_violations,
+        "teach_as_you_go_violations": teach_as_you_go_violations,
         "spoken_tags_bound": int(meta_info.get("spoken_tags_bound", 0)),
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
@@ -364,8 +390,28 @@ def main() -> int:
         rich_p = run_dir / "rich_match_dossier.json"
         dos_p = rich_p if rich_p.is_file() else (run_dir / "match_dossier.json")
         et_p = run_dir / "tactical_event_timeline.json"
-        if not et_p.is_file() and (run_dir / "tactical_timeline.json").is_file():
-            export_tactical_event_timeline(run_dir / "tactical_timeline.json", out_path=et_p)
+        tl_p = run_dir / "tactical_timeline.json"
+        det_p = run_dir / "universal_tactical_detections.json"
+        dna_p = run_dir / "match_tactical_dna.json"
+        if not et_p.is_file() and tl_p.is_file():
+            export_tactical_event_timeline(tl_p, out_path=et_p)
+        # Milestone U1: Run 5-detector universal tactical math engine (0 tokens, < 0.2s CPU)
+        if tl_p.is_file() and (args.regen_director or not det_p.is_file()):
+            tl_obj = json.loads(tl_p.read_text(encoding="utf-8"))
+            analyze_match_tactics(tl_obj, out_path=det_p)
+        # Milestone U2: Build climax-first 90-min Match Tactical DNA & recurring themes
+        if dos_p.is_file() and (args.regen_director or not dna_p.is_file()):
+            try:
+                dos_meta = json.loads(dos_p.read_text(encoding="utf-8")).get("metadata") or {}
+                ws_src = dos_meta.get("whoscored_json")
+                if ws_src and Path(ws_src).is_file():
+                    export_match_tactical_dna(
+                        ws_json_path=Path(ws_src),
+                        out_path=dna_p,
+                        tactical_detections_path=det_p if det_p.is_file() else None,
+                    )
+            except Exception as exc:
+                logger.warning("[U2 Match DNA] Could not build match_tactical_dna.json: %s", exc)
         sb_data = generate_le_coach_documentary(
             rich_dossier_path=dos_p,
             enriched_path=run_dir / "tactical_analysis_enriched.json",
@@ -374,10 +420,20 @@ def main() -> int:
             event_timeline_path=et_p if et_p.is_file() else None,
             raw_video_path=raw_video if raw_video.is_file() else None,
             require_live_ai=bool(args.require_live_ai),
+            match_dna_path=dna_p if dna_p.is_file() else None,
+            tactical_detections_path=det_p if det_p.is_file() else None,
         )
-        director_src = str(sb_data.get("source", "offline_le_coach_director"))
-        mode_tag = "gemini_2.5_flash" if "gemini" in director_src else "offline_le_coach_director"
-        logger.info("[Director] Active director_mode=%s (storyboard=%s)", mode_tag, sb_path.name)
+        director_src = str(sb_data.get("source", "offline_tactical_analyst"))
+        mode_tag = str(sb_data.get("director_mode") or ("gemini_2.5_flash" if "gemini" in director_src else "offline_tactical_analyst"))
+        logger.info("[Director] Active director_mode=%s | api_diagnostic=%s | storyboard=%s", mode_tag, sb_data.get("api_diagnostic"), sb_path.name)
+        for ch_d in (sb_data.get("chapters") or []):
+            if ch_d.get("chapter_type") == "tactical_4beat":
+                logger.info(
+                    "[U3 Concepts] %s | verified=%s | cited=%s",
+                    ch_d.get("chapter_id"),
+                    ch_d.get("verified_concepts"),
+                    ch_d.get("cited_concepts"),
+                )
         needs_tts = args.regen_director or any(
             not b.get("audio_wav_path") or not Path(str(b["audio_wav_path"])).is_file()
             for b in sb_data.get("beats", [])

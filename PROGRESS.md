@@ -613,3 +613,23 @@
 - **Verification**:
   - Added `tests/test_u3_evidence_locked_analyst.py` (`5/5` OK): concept-grounding rejection tests, all-9-term first-use Teach-As-You-Go validation, live Gemini mock hallucination stripping + traceback logging, real El Clasico DNA+detector grounding, and an independent **second-match synthetic fixture** (`Arsenal FC 3-0 Inter Milan`) confirming `0` El Clasico leakage.
   - Full 16-suite active regression: **`107/107` OK** (`224.8s`).
+
+## Milestone U4: Universal Tactical Brain `v9` Render & Strict 6-Gate Proof
+- **End-to-End U1–U3 Pipeline Wiring (`scripts/run_director_v2_breakdown.py`, `scripts/run_daily_match_factory.py`)**:
+  - Wired U1 (`analyze_match_tactics()` -> `universal_tactical_detections.json`), U2 (`export_match_tactical_dna()` -> `match_tactical_dna.json`), and U3 (`validate_concept_grounding()` + `validate_teach_as_you_go()` inside `run_preflight_audit()` + `generate_le_coach_documentary()`) into both the breakdown renderer and the zero-touch daily match factory.
+- **Full `v9` Render (`final_breakdown_v9.mp4` & `breakdown_v9_preview.mp4`)**:
+  - **Explicit AI Status:** `director_mode=offline_tactical_analyst` (`.env` exists at workspace root; `PASS3_GEMINI_API_KEY_detected=False`, `key_source=key_missing_in_dotenv` — logged loudly with zero silent fallback).
+  - **5-Detector `verified_concepts` Fired Per Chapter (`158.6 ms`, `0` tokens):**
+    - `chapter_01_press_4beat`: `verified=['ZONAL_BLOCK', 'BETWEEN_THE_LINES', 'MAN_MARKING', 'POSITIONAL_PERMUTATION', 'PINNING', 'HALF_SPACE', 'NUMERICAL_SUPERIORITY', 'OVERLOAD_TO_ISOLATE', 'PRESSING_TRIGGER', 'COVER_SHADOW', 'REST_DEFENSE', 'HIGH_LINE_OFFSIDE_TRAP']`, `cited=['BETWEEN_THE_LINES', 'ZONAL_BLOCK']`.
+    - `chapter_02_switch_4beat`: `verified=['OVERLOAD_TO_ISOLATE', 'PRESSING_TRIGGER', 'COVER_SHADOW', 'MAN_MARKING', 'PIVOT_DROP', 'POSITIONAL_PERMUTATION', 'PINNING', 'BETWEEN_THE_LINES', 'HALF_SPACE', 'NUMERICAL_SUPERIORITY', 'THIRD_MAN_RUN', 'REST_DEFENSE', 'HIGH_LINE_OFFSIDE_TRAP']`, `cited=['OVERLOAD_TO_ISOLATE', 'PINNING', 'PRESSING_TRIGGER']`.
+  - Synthesized `11` fresh Kokoro TTS WAVs (`164.27s`, `voice=bm_george`), `10` rendered segments (`374` synced captions), `8` timed SFX cues, `-14 LUFS` `loudnorm`, `48000 Hz stereo AAC`, `max_vol=-1.00 dB`, beat audio slack `[+0.46s, +0.51s]` (`+0.96s` merged outro).
+  - `output/screen_rec_171709_v13_prod/final_breakdown_v9.mp4`: **`47.17 MB`** (`1920x1080`, `30fps`, `164.37s`).
+  - `output/screen_rec_171709_v13_prod/breakdown_v9_preview.mp4`: **`7.50 MB`** (`<= 12 MB`, `1280x720`, H.264 `+faststart`, `48kHz stereo AAC`).
+- **6-Gate Visual & Technical Audit (`v9_01`..`v9_10`, 10 extracted frames)**:
+  1. **Gate 1 (`PASS`):** `100%` concept-to-detector grounding (`concept_grounding_violations=0`, `cited_concepts <= verified_concepts`).
+  2. **Gate 2 (`PASS`):** `teach_as_you_go_violations=0` — first-use plain-English translations rendered inline (`between the lines`, `overload to isolate`, `pinning`).
+  3. **Gate 3 (`PASS`):** `0` sky-blue referee pins in BOTH `11:37` screening barrier (`v9_04`) AND `12:04` formation line (`v9_06`); `ref_connector_violations=0`, `ref_overlay_violations=0`.
+  4. **Gate 4 (`PASS`):** `duplicate_pill_violations=0` (`v9_04`, `v9_07`, `v9_08`) and `0` truncated Kokoro audio beats (`slack >= +0.46s` on every beat).
+  5. **Gate 5 (`PASS`):** Synthetic 2nd-match universality tests (`Arsenal FC 3-0 Inter Milan`) pass in `tests/test_match_tactical_dna.py` & `tests/test_u3_evidence_locked_analyst.py` with `0` hardcoded strings / `0` El Clasico leakage.
+  6. **Gate 6 (`PASS`):** Active TSX check `ACTIVE_TSC_ZERO_ERRORS`, `/app/build` `BUNDLE_EXIT=0` (`screeningBarriers=2`, `turnoverMarker=2`).
+- **Verification**: Full 16-suite active regression **`107/107` OK** (`215.9s`).

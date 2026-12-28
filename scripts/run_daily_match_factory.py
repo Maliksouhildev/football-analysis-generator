@@ -49,7 +49,12 @@ from vision_pipeline.director_remotion_builder import (
     build_director_v2_remotion_payload,
     clamp_zoom_centroid,
 )
-from vision_pipeline.match_story_finder import export_rich_match_dossier, scan_uncut_wide_shot
+from vision_pipeline.match_story_finder import (
+    export_match_tactical_dna,
+    export_rich_match_dossier,
+    scan_uncut_wide_shot,
+)
+from vision_pipeline.tactical_detectors import analyze_match_tactics
 from vision_pipeline.tactical_director import generate_le_coach_documentary, synthesize_storyboard_audio
 from vision_pipeline.tactical_event_timeline import export_tactical_event_timeline
 from vision_pipeline.tactical_math_engine import enforce_non_overlapping_clip_windows, enrich_tactical_timeline
@@ -451,14 +456,40 @@ def run_daily_match_factory(
             subprocess.run(cmd, check=True)
         enrich_tactical_timeline(timeline_p, out_path=enriched_p)
         et_p = out_dir / "tactical_event_timeline.json"
+        det_p = out_dir / "universal_tactical_detections.json"
+        dna_p = out_dir / "match_tactical_dna.json"
         if timeline_p.is_file():
             export_tactical_event_timeline(timeline_p, out_path=et_p)
-        state = save_checkpoint(out_dir, state, "tracking_and_math", {"enriched": str(enriched_p), "event_timeline": str(et_p)})
+            tl_obj = json.loads(timeline_p.read_text(encoding="utf-8"))
+            analyze_match_tactics(tl_obj, out_path=det_p)
+        if Path(whoscored_path).is_file():
+            export_match_tactical_dna(
+                ws_json_path=whoscored_path,
+                out_path=dna_p,
+                tactical_detections_path=det_p if det_p.is_file() else None,
+            )
+        state = save_checkpoint(
+            out_dir,
+            state,
+            "tracking_and_math",
+            {
+                "enriched": str(enriched_p),
+                "event_timeline": str(et_p),
+                "tactical_detections": str(det_p),
+                "match_tactical_dna": str(dna_p),
+            },
+        )
 
-    # STAGE 4: LE COACH 4-Beat Director + Phonetic Kokoro TTS + Tactical SFX Bank (L3 + L4)
+    # STAGE 4: LE COACH 4-Beat Director + Phonetic Kokoro TTS + Tactical SFX Bank (L3 + L4 + U3)
     et_p = out_dir / "tactical_event_timeline.json"
+    det_p = out_dir / "universal_tactical_detections.json"
+    dna_p = out_dir / "match_tactical_dna.json"
     if not et_p.is_file() and timeline_p.is_file():
         export_tactical_event_timeline(timeline_p, out_path=et_p)
+    if not det_p.is_file() and timeline_p.is_file():
+        analyze_match_tactics(json.loads(timeline_p.read_text(encoding="utf-8")), out_path=det_p)
+    if not dna_p.is_file() and Path(whoscored_path).is_file():
+        export_match_tactical_dna(ws_json_path=whoscored_path, out_path=dna_p, tactical_detections_path=det_p if det_p.is_file() else None)
     if "director_and_audio" not in done or not storyboard_p.is_file():
         storyboard = generate_le_coach_documentary(
             rich_dossier_path=rich_dossier_p,
@@ -466,6 +497,8 @@ def run_daily_match_factory(
             out_path=storyboard_p,
             force_regenerate=force,
             event_timeline_path=et_p if et_p.is_file() else None,
+            match_dna_path=dna_p if dna_p.is_file() else None,
+            tactical_detections_path=det_p if det_p.is_file() else None,
         )
         ensure_tactical_sfx_bank(sfx_dir)
         if not skip_tts:
