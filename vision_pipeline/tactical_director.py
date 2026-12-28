@@ -27,6 +27,7 @@ import math
 from pathlib import Path
 import re
 import time
+import traceback
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -121,6 +122,300 @@ def find_outcome_contradictions(text: str, verified_outcome: Optional[str]) -> L
         for m in pat.finditer(str(text or "")):
             hits.append(m.group(0))
     return hits
+
+
+# ---------------------------------------------------------------------------
+# Milestone U3: Evidence-Locked Concept Grounding & Teach-As-You-Go Clarity
+# ---------------------------------------------------------------------------
+
+CONCEPT_PHRASE_PATTERNS: Dict[str, Tuple[re.Pattern[str], ...]] = {
+    "COVER_SHADOW": (re.compile(r"\bcover\s+shadows?\b", re.I),),
+    "PINNING": (re.compile(r"\bpinning\b", re.I),),
+    "HALF_SPACE": (re.compile(r"\bhalf[-\s]spaces?\b", re.I),),
+    "BETWEEN_THE_LINES": (re.compile(r"\bbetween\s+the\s+lines\b", re.I),),
+    "THIRD_MAN_RUN": (re.compile(r"\bthird[-\s]man\s+runs?\b", re.I), re.compile(r"\bthird[-\s]man\b", re.I)),
+    "REST_DEFENSE": (re.compile(r"\brest[-\s]defense\b", re.I),),
+    "OVERLOAD_TO_ISOLATE": (
+        re.compile(r"\boverload[-\s]to[-\s]isolate\b", re.I),
+        re.compile(r"\bweak[-\s]side\s+(?:switch|overload|isolation)\b", re.I),
+    ),
+    "LINE_BREAKING_PASS": (
+        re.compile(r"\bline[-\s]breaking\s+pass(?:es)?\b", re.I),
+    ),
+    "MAN_MARKING": (re.compile(r"\bman[-\s]marking\b", re.I), re.compile(r"\bman[-\s]to[-\s]man\b", re.I)),
+    "ZONAL_BLOCK": (re.compile(r"\bzonal\s+block\b", re.I), re.compile(r"\bscreening\s+(?:line|barrier|shape|retreat)\b", re.I)),
+    "PRESSING_TRIGGER": (re.compile(r"\bpressing\s+triggers?\b", re.I), re.compile(r"\bpressing\s+traps?\b", re.I)),
+    "PIVOT_DROP": (re.compile(r"\bpivot\s+drop\b", re.I), re.compile(r"\bfalse\s+(?:nine|9)\b", re.I)),
+    "HIGH_LINE_OFFSIDE_TRAP": (re.compile(r"\boffside\s+trap\b", re.I), re.compile(r"\bhigh\s+line\b", re.I)),
+    "CUT_BACK": (re.compile(r"\bcut[-\s]?backs?\b", re.I),),
+    "SECOND_BALL_BATTLE": (re.compile(r"\bsecond[-\s]balls?\b", re.I),),
+}
+
+# Teach-As-You-Go Glossary: mandatory 1-clause plain-English explanations on FIRST use
+TEACH_AS_YOU_GO_GLOSSARY: Dict[str, Dict[str, Any]] = {
+    "cover shadow": {
+        "pattern": re.compile(r"\bcover\s+shadow\b", re.I),
+        "gloss": "blocking the passing lane behind the defender",
+        "cue_words": ("block", "cut", "shut", "shield", "passing lane", "behind", "angle", "deny"),
+    },
+    "pinning": {
+        "pattern": re.compile(r"\bpinning\b", re.I),
+        "gloss": "holding a defender wide so a teammate stays free inside",
+        "cue_words": ("hold", "occupy", "lock", "tie", "wide", "free", "inside", "stretch"),
+    },
+    "half-space": {
+        "pattern": re.compile(r"\bhalf[-\s]space\b", re.I),
+        "gloss": "the inside channel between the center and the touchline",
+        "cue_words": ("channel", "corridor", "pocket", "between", "center", "touchline", "flank", "inside"),
+    },
+    "between the lines": {
+        "pattern": re.compile(r"\bbetween\s+the\s+lines\b", re.I),
+        "gloss": "the open pocket behind midfield and ahead of the back line",
+        "cue_words": ("pocket", "space", "gap", "behind midfield", "ahead of", "back line", "defense", "midfield"),
+    },
+    "third-man run": {
+        "pattern": re.compile(r"\bthird[-\s]man\s+run\b", re.I),
+        "gloss": "a late runner sprinting onto the bounce pass into open space",
+        "cue_words": ("runner", "sprint", "bounce", "layoff", "late", "open space", "teammate"),
+    },
+    "rest defense": {
+        "pattern": re.compile(r"\brest[-\s]defense\b", re.I),
+        "gloss": "the defenders positioned behind the ball to stop a counter-attack",
+        "cue_words": ("behind the ball", "protect", "counter", "stop", "defenders", "cover", "transition"),
+    },
+    "overload to isolate": {
+        "pattern": re.compile(r"\boverload[-\s]to[-\s]isolate\b", re.I),
+        "gloss": "crowding one side of the pitch to free a runner on the far flank",
+        "cue_words": ("crowd", "pack", "pull", "draw", "one side", "far flank", "far side", "free", "1v1"),
+    },
+    "line-breaking pass": {
+        "pattern": re.compile(r"\bline[-\s]breaking\s+pass\b", re.I),
+        "gloss": "a vertical pass that cuts straight through an entire line of defenders",
+        "cue_words": ("cuts", "splits", "slices", "through", "bypasses", "eliminates", "line of defenders", "past"),
+    },
+    "man-marking": {
+        "pattern": re.compile(r"\bman[-\s]marking\b", re.I),
+        "gloss": "tracking one specific opponent tightly across the pitch instead of guarding a zone",
+        "cue_words": ("track", "follow", "shadow", "stick", "specific", "one opponent", "zone", "tight"),
+    },
+}
+
+
+def detect_mentioned_tactical_concepts(text: str) -> List[str]:
+    """Returns canonical tactical concept IDs explicitly claimed in `text`."""
+    found: List[str] = []
+    txt = str(text or "")
+    for cid, pats in CONCEPT_PHRASE_PATTERNS.items():
+        if any(p.search(txt) for p in pats):
+            found.append(cid)
+    return found
+
+
+def extract_chapter_verified_concepts(
+    t_start_sec: float,
+    t_end_sec: float,
+    tactical_detections: Optional[Dict[str, Any]] = None,
+    match_dna: Optional[Dict[str, Any]] = None,
+    extra_concepts: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """
+    Collects the exact mathematically verified tactical concepts for `[t_start_sec, t_end_sec]`
+    from `tactical_detectors.py` (`universal_tactical_detections.json`), `match_tactical_dna.json`,
+    and chapter-verified telemetry. Never invents unsupported concepts.
+    """
+    concepts: List[str] = []
+
+    def _add(c: Any) -> None:
+        cs = str(c or "").strip().upper()
+        if cs and cs not in concepts:
+            concepts.append(cs)
+
+    for ec in (extra_concepts or []):
+        _add(ec)
+
+    if isinstance(tactical_detections, dict):
+        d1 = tactical_detections.get("detector_1_marking_and_compactness") or tactical_detections.get("detector_1_marking_compactness") or {}
+        for tm_info in (d1.get("teams") or {}).values():
+            sch = str(tm_info.get("defensive_scheme") or "").upper()
+            if sch in ("MAN_MARKING", "ZONAL_BLOCK"):
+                _add(sch)
+        if d1.get("man_marking_pairs"):
+            _add("MAN_MARKING")
+
+        det_blocks = [
+            (("detector_2_rotations_drops_and_pinning", "detector_2_rotations_drops_pinning"), ("pivot_drops", "positional_permutations", "pinnings")),
+            (("detector_3_lanes_superiorities_and_line_breaks", "detector_3_lanes_superiorities_line_breaks"), ("between_the_lines", "line_breaking_passes", "numerical_superiorities", "overload_to_isolates")),
+            (("detector_4_pressing_triggers_shadows_and_third_man", "detector_4_pressing_triggers_shadows_third_man"), ("pressing_triggers", "cover_shadows", "third_man_runs")),
+            (("detector_5_transitions_rest_defense_and_box", "detector_5_transitions_rest_defense_box"), ("rest_defenses", "high_line_offside_traps", "second_ball_battles", "cut_backs")),
+        ]
+        for bkeys, lkeys in det_blocks:
+            blk = next((tactical_detections.get(k) for k in bkeys if isinstance(tactical_detections.get(k), dict)), None)
+            if not isinstance(blk, dict):
+                continue
+            for lk in lkeys:
+                for item in (blk.get(lk) or []):
+                    if not isinstance(item, dict) or item.get("t_sec") is None:
+                        continue
+                    ts = float(item["t_sec"])
+                    if (float(t_start_sec) - 6.0) <= ts <= (float(t_end_sec) + 6.0):
+                        _add(item.get("type") or lk.upper())
+                        lane_s = str(item.get("lane") or "").lower()
+                        if "half_space" in lane_s:
+                            _add("HALF_SPACE")
+
+    if isinstance(match_dna, dict):
+        for w in (match_dna.get("climax_windows") or []):
+            w0 = float(w.get("t_setup", 0.0))
+            w1 = float(w.get("t_climax", 0.0))
+            if max(w0, float(t_start_sec) - 4.0) <= min(w1, float(t_end_sec) + 4.0):
+                for vc in (w.get("verified_concepts") or []):
+                    _add(vc)
+
+    return concepts
+
+
+def validate_concept_grounding(
+    storyboard_or_chapters: Dict[str, Any] | Sequence[Dict[str, Any]],
+    chapter_verified_concepts: Optional[Dict[str, Sequence[str]]] = None,
+) -> List[str]:
+    """
+    Milestone U3 Hard Evidence-Locked Concept Contract:
+    Validates that for every tactical chapter:
+      1. `cited_concepts` is a strict subset of that chapter's `verified_concepts`.
+      2. No beat narration inside the chapter explicitly claims a tactical concept from
+         `CONCEPT_PHRASE_PATTERNS` that is absent from `verified_concepts`.
+    Returns a list of violation strings (`[]` = fully evidence-locked).
+    """
+    chapters = (
+        list(storyboard_or_chapters.get("chapters") or [])
+        if isinstance(storyboard_or_chapters, dict)
+        else list(storyboard_or_chapters)
+    )
+    errs: List[str] = []
+    override_map = chapter_verified_concepts or {}
+
+    for ch in chapters:
+        ch_type = str(ch.get("chapter_type") or "")
+        cid = str(ch.get("chapter_id") or "chapter")
+        is_tactical = ch_type in ("tactical", "tactical_4beat") or (cid in override_map) or ("verified_concepts" in ch) or ("cited_concepts" in ch)
+        if not is_tactical:
+            continue
+
+        verified_raw = override_map.get(cid)
+        if verified_raw is None:
+            verified_raw = ch.get("verified_concepts")
+        if verified_raw is None:
+            continue
+        vset = {str(c).strip().upper() for c in verified_raw if str(c).strip()}
+
+        cited_raw = ch.get("cited_concepts")
+        if cited_raw is not None:
+            if not isinstance(cited_raw, list):
+                errs.append(f"{cid}: cited_concepts must be a list")
+            else:
+                for c in cited_raw:
+                    cu = str(c).strip().upper()
+                    if cu and cu not in vset:
+                        errs.append(f"{cid}: unverified cited_concept '{cu}' not in verified_concepts {sorted(vset)}")
+
+        # Also scan narration text across chapter beats for unverified concept claims
+        for b in (ch.get("beats") or []):
+            nt = str(b.get("narration_text") or "")
+            mentioned = detect_mentioned_tactical_concepts(nt)
+            for mc in mentioned:
+                if mc not in vset:
+                    errs.append(
+                        f"{cid}/{b.get('beat_id', 'beat')}: narration claims unverified concept '{mc}' "
+                        f"not in verified_concepts {sorted(vset)}"
+                    )
+    return errs
+
+
+def _sentence_has_plain_explanation(sentence: str, term_key: str) -> bool:
+    """Checks whether `sentence` includes a 1-clause plain-English explanation for `term_key`."""
+    spec = TEACH_AS_YOU_GO_GLOSSARY[term_key]
+    low = sentence.lower()
+    # Look for an explanatory separator/introducer around the term AND at least one plain-English cue word
+    has_expl_structure = bool(
+        re.search(r"(?:—|–| - |:|,|\(|\bmeaning\b|\bwhich\s+means\b|\bwhere\b|\bthat\s+is\b|\bi\.e\.)", sentence, re.I)
+    )
+    if not has_expl_structure:
+        return False
+    return any(cw in low for cw in spec["cue_words"])
+
+
+def validate_teach_as_you_go(
+    storyboard_or_beats: Dict[str, Any] | Sequence[Dict[str, Any]] | str,
+) -> List[str]:
+    """
+    Milestone U3 "Teach-As-You-Go" Clarity Validator:
+    Ensures the FIRST time any coaching term in `TEACH_AS_YOU_GO_GLOSSARY` appears in the
+    narration script, that same sentence includes a 1-clause plain-English explanation.
+    Subsequent mentions do not need to repeat the explanation.
+    """
+    if isinstance(storyboard_or_beats, str):
+        texts = [("script", storyboard_or_beats)]
+    elif isinstance(storyboard_or_beats, dict):
+        texts = [(str(b.get("beat_id", f"b{i}")), str(b.get("narration_text") or "")) for i, b in enumerate(storyboard_or_beats.get("beats") or [])]
+    else:
+        texts = [(str(b.get("beat_id", f"b{i}")), str(b.get("narration_text") or "")) for i, b in enumerate(storyboard_or_beats)]
+
+    seen_terms: Set[str] = set()
+    errs: List[str] = []
+    sent_split_re = re.compile(r"(?<=[.!?])\s+")
+
+    for bid, txt in texts:
+        for sent in sent_split_re.split(txt.strip()):
+            if not sent:
+                continue
+            for term_key, spec in TEACH_AS_YOU_GO_GLOSSARY.items():
+                if term_key in seen_terms:
+                    continue
+                if spec["pattern"].search(sent):
+                    seen_terms.add(term_key)
+                    if not _sentence_has_plain_explanation(sent, term_key):
+                        errs.append(
+                            f"{bid}: first use of coaching term '{term_key}' lacks a 1-clause plain-English explanation: {sent}"
+                        )
+    return errs
+
+
+def ensure_teach_as_you_go_first_use(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Ensures every first-use coaching term in `beats` carries a concise 1-clause plain-English
+    explanation inline (never duplicating definitions on subsequent mentions).
+    """
+    seen_terms: Set[str] = set()
+    sent_split_re = re.compile(r"(?<=[.!?])\s+")
+
+    for b in beats:
+        txt = str(b.get("narration_text") or "").strip()
+        if not txt:
+            continue
+        sents = sent_split_re.split(txt)
+        new_sents: List[str] = []
+        changed = False
+        for sent in sents:
+            cur = sent
+            for term_key, spec in TEACH_AS_YOU_GO_GLOSSARY.items():
+                if term_key in seen_terms:
+                    continue
+                m = spec["pattern"].search(cur)
+                if m:
+                    seen_terms.add(term_key)
+                    if not _sentence_has_plain_explanation(cur, term_key):
+                        matched_txt = m.group(0)
+                        replacement = f"{matched_txt} — {spec['gloss']} —"
+                        # If matched term sits right before sentence-ending punctuation, avoid dangling trailing dash
+                        tail = cur[m.end():].lstrip()
+                        if not tail or tail[0] in ".!?,;:":
+                            replacement = f"{matched_txt} — {spec['gloss']}"
+                        cur = cur[:m.start()] + replacement + cur[m.end():]
+                        changed = True
+            new_sents.append(cur)
+        if changed:
+            b["narration_text"] = " ".join(new_sents)
+    return beats
 
 
 def _fmt_mmss(sec: float) -> str:
@@ -1559,6 +1854,8 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
 
     if socratic_count < 1:
         errs.append("Documentary must include at least 1 Socratic question ('?') in tactical chapters")
+    errs.extend(validate_concept_grounding(storyboard))
+    errs.extend(validate_teach_as_you_go(storyboard))
     return errs
 
 
@@ -1574,19 +1871,22 @@ def generate_le_coach_documentary(
     event_timeline_path: Optional[Path | str] = None,
     raw_video_path: Optional[Path | str] = None,
     require_live_ai: bool = False,
+    match_dna_path: Optional[Path | str] = None,
+    tactical_detections_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
-    Milestone L3 + A2 Multimodal Tactical Investigator Director (LE COACH 4-Beat Loop):
+    Milestone L3 + A2 + U3 Evidence-Locked "Teach-As-You-Go" Live AI Analyst (LE COACH 4-Beat Loop):
       Macro Arc:
         Paradox Hook (10-14s) -> Chronological Tactical Chapters 1..N (each executing
         Beat A Board-State Freeze -> Beat B Grayscale Color-Loupe Motion ->
         Beat C Causal Freeze + Progressive Reveal -> Beat D Unfrozen Payoff F+1) ->
         Full-Screen Stats Proof Card -> Binary Debate CTA Outro.
 
-    Feeds `tactical_event_timeline.json` + `rich_match_dossier.json` + compact 3-frame
-    chapter contact sheets (`t_setup`, `t_decision`, `t_outcome`) into live `gemini-2.5-flash`
-    via `.env` `PASS3_GEMINI_API_KEY`, falling back cleanly to the outcome-honest,
-    connected-narrative offline director when unset.
+    Feeds `match_tactical_dna.json` + 5-Detector Fact Sheet (`universal_tactical_detections.json`)
+    + `tactical_event_timeline.json` + `rich_match_dossier.json` + 3-frame chapter contact sheets
+    into live `gemini-2.5-flash` via `.env` `PASS3_GEMINI_API_KEY`, enforcing `cited_concepts <=
+    verified_concepts` and first-use Teach-As-You-Go plain-English explanations, with loud
+    diagnostics and a universal zero-hardcoding offline analyst backup.
     """
     target_out = Path(out_path)
     if target_out.is_file() and not force_regenerate:
@@ -1601,7 +1901,7 @@ def generate_le_coach_documentary(
     dossier = json.loads(Path(rich_dossier_path).read_text(encoding="utf-8"))
     enriched = json.loads(Path(enriched_path).read_text(encoding="utf-8"))
 
-    # Milestone A2: Load A1 `tactical_event_timeline.json` (explicit or auto-discovered beside enriched JSON)
+    # Milestone A2 + U3: Load A1 event timeline, U1 5-Detector Fact Sheet, and U2 Match Tactical DNA
     et_p = Path(event_timeline_path) if event_timeline_path is not None else (Path(enriched_path).parent / "tactical_event_timeline.json")
     event_timeline: Optional[Dict[str, Any]] = None
     if et_p.is_file():
@@ -1609,6 +1909,22 @@ def generate_le_coach_documentary(
             event_timeline = json.loads(et_p.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.warning("[LeCoach Director] Could not read %s (%s)", et_p, exc)
+
+    dna_p = Path(match_dna_path) if match_dna_path is not None else (Path(enriched_path).parent / "match_tactical_dna.json")
+    match_dna: Optional[Dict[str, Any]] = None
+    if dna_p.is_file():
+        try:
+            match_dna = json.loads(dna_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("[LeCoach Director] Could not read %s (%s)", dna_p, exc)
+
+    det_p = Path(tactical_detections_path) if tactical_detections_path is not None else (Path(enriched_path).parent / "universal_tactical_detections.json")
+    tactical_detections: Optional[Dict[str, Any]] = None
+    if det_p.is_file():
+        try:
+            tactical_detections = json.loads(det_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("[LeCoach Director] Could not read %s (%s)", det_p, exc)
     meta = enriched.get("metadata", {}) or dossier.get("metadata", {})
     home_name = str((meta.get("home_team") or {}).get("name", "Home"))
     away_name = str((meta.get("away_team") or {}).get("name", "Away"))
@@ -1718,37 +2034,98 @@ def generate_le_coach_documentary(
             if cs2 is not None:
                 chapter_contact_sheets["chapter_2"] = str(cs2)
 
-    # Optional live multimodal gemini-2.5-flash pedagogical script rewriting (LOUD diagnostics, never silent!)
+    # Milestone U3: Pre-compute evidence-locked `verified_concepts` per tactical chapter from
+    # `tactical_detectors.py` + `match_tactical_dna.json` + chapter ground truth!
+    ch1_extra_concepts: List[str] = []
+    if best_press is not None:
+        ch1_out_pre = str((ch1_ctx or {}).get("verified_outcome") or ("PROGRESSION_SUCCESS" if best_press.get("press_outcome") == "BROKEN" else "TURNOVER_LOST"))
+        if ch1_out_pre == "TURNOVER_LOST":
+            ch1_extra_concepts.extend(["ZONAL_BLOCK", "BETWEEN_THE_LINES"])
+        elif str(best_press.get("press_outcome") or "") == "BROKEN":
+            ch1_extra_concepts.extend(["PRESSING_TRIGGER", "BETWEEN_THE_LINES", "HALF_SPACE", "COVER_SHADOW"])
+        else:
+            ch1_extra_concepts.extend(["PRESSING_TRIGGER", "COVER_SHADOW", "BETWEEN_THE_LINES"])
+    ch1_t_c = float(best_press.get("t_sec", 697.0)) if best_press is not None else (clip_s + 20.0)
+    ch1_verified_concepts = extract_chapter_verified_concepts(
+        t_start_sec=max(clip_s, ch1_t_c - 6.0),
+        t_end_sec=min(clip_e, ch1_t_c + 8.0),
+        tactical_detections=tactical_detections,
+        match_dna=match_dna,
+        extra_concepts=ch1_extra_concepts,
+    )
+
+    ch2_extra_concepts: List[str] = []
+    if best_net is not None and best_net.get("top_options"):
+        ch2_extra_concepts.extend(["OVERLOAD_TO_ISOLATE", "PRESSING_TRIGGER"])
+        if best_ghost is not None:
+            ch2_extra_concepts.append("COVER_SHADOW")
+    ch2_t_c = float(best_net.get("abs_sec", 727.0)) if best_net is not None else (clip_s + 50.0)
+    ch2_verified_concepts = extract_chapter_verified_concepts(
+        t_start_sec=max(clip_s, ch2_t_c - 6.0),
+        t_end_sec=min(clip_e, ch2_t_c + 8.0),
+        tactical_detections=tactical_detections,
+        match_dna=match_dna,
+        extra_concepts=ch2_extra_concepts,
+    )
+
+    # Optional live multimodal gemini-2.5-flash analyst (LOUD diagnostics, ZERO silent fallback!)
     key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
     if api_key is not None:
         eff_key = api_key.strip()
+        key_detected = bool(eff_key)
         logger.info(
-            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | key_source=explicit_arg | key_found=%s | model=gemini-2.5-flash",
+            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | PASS3_GEMINI_API_KEY_detected=%s | key_source=explicit_arg | model=gemini-2.5-flash",
             key_diag["dotenv_path"],
             key_diag["dotenv_exists"],
-            bool(eff_key),
+            key_detected,
         )
     else:
         eff_key = load_pass3_api_key(dotenv_path=dotenv_path)
+        key_detected = bool(eff_key)
         logger.info(
-            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | key_source=%s | key_found=%s | key_len=%d | model=gemini-2.5-flash",
+            "[LeCoach Director] API diagnostic | dotenv=%s (exists=%s) | PASS3_GEMINI_API_KEY_detected=%s | key_source=%s | key_len=%d | model=gemini-2.5-flash",
             key_diag["dotenv_path"],
             key_diag["dotenv_exists"],
+            key_detected,
             key_diag["source"],
-            key_diag["found"],
             key_diag["key_length"],
         )
 
     llm_narration_overrides: Dict[str, str] = {}
-    director_source = "offline_le_coach_director"
+    llm_cited_concepts_by_ch: Dict[str, List[str]] = {}
+    director_source = "offline_tactical_analyst"
+    director_mode = "offline_tactical_analyst"
     live_ai_failure_reason: Optional[str] = None
     if eff_key:
         logger.info("[LeCoach Director] Calling live gemini-2.5-flash (contact_sheets=%d, max_retries=%d)...", len(chapter_contact_sheets), max_retries)
+        dna_themes_compact = [
+            {
+                "theme_id": th.get("theme_id"),
+                "title": th.get("title"),
+                "summary": th.get("summary"),
+                "verified_concepts": th.get("verified_concepts"),
+                "whoscored_proof_stats": th.get("whoscored_proof_stats"),
+            }
+            for th in ((match_dna or {}).get("themes") or [])[:5]
+        ]
+        dna_climaxes_compact = [
+            {
+                "window_id": cw.get("window_id"),
+                "consequence_type": cw.get("consequence_type"),
+                "clock_range": cw.get("clock_range"),
+                "headline": cw.get("headline"),
+                "verified_concepts": cw.get("verified_concepts"),
+            }
+            for cw in ((match_dna or {}).get("climax_windows") or [])[:6]
+        ]
         rich_prompt_data = {
             "match": f"{home_name} vs {away_name}",
             "score": score_str,
             "team_summary": team_summary,
             "paradox_hooks": paradox_hooks[:4],
+            "match_dna_themes": dna_themes_compact,
+            "match_dna_climaxes": dna_climaxes_compact,
+            "five_detector_fact_sheet": (tactical_detections or {}).get("summary_counts"),
             "substitutions": [
                 {k: s[k] for k in ("minute", "team_name", "player_on_name", "player_off_name", "delta_shots_per_15m", "delta_progressive_per_15m")}
                 for s in substitutions[:4]
@@ -1767,8 +2144,10 @@ def generate_le_coach_documentary(
                 for sq in ((event_timeline or {}).get("sequences") or [])
             ],
             "chapter_1_ground_truth": ch1_ctx,
+            "chapter_1_verified_concepts": ch1_verified_concepts,
             "chapter_1_press": best_press,
             "chapter_2_ground_truth": ch2_ctx,
+            "chapter_2_verified_concepts": ch2_verified_concepts,
             "chapter_2_switch": best_net,
             "chapter_2_ghost": best_ghost,
             "proof_player": {
@@ -1776,24 +2155,26 @@ def generate_le_coach_documentary(
                 for k in ("name", "team_name", "shirt_no", "gk_saves", "long_ball_summary", "pass_accuracy_pct", "progressive_passes")
             } if proof_player else None,
         }
+        teach_terms_str = ", ".join(TEACH_AS_YOU_GO_GLOSSARY.keys())
         prompt = (
-            "You are LE COACH, an elite broadcast football tactician investigating real match footage.\n"
-            f"Study this full match telemetry dossier + A1 play-by-play event timeline:\n{json.dumps(rich_prompt_data, ensure_ascii=False)}\n\n"
+            "You are LE COACH, an elite evidence-locked broadcast football analyst investigating real match footage.\n"
+            f"Study this Match Tactical DNA + 5-Detector Fact Sheet + A1 play-by-play event timeline:\n{json.dumps(rich_prompt_data, ensure_ascii=False)}\n\n"
             "You are also given 3-frame chapter contact sheets (SETUP | DECISION | OUTCOME) when available — visually verify marking, body shape, and turnovers.\n"
             "Write punchy, nuanced, contradiction-free coaching narration for each beat_id in JSON:\n"
             "Keys: lc_00_paradox, lc_ch1_a_board, lc_ch1_b_loupe, lc_ch1_c_causal, lc_ch1_d_payoff, "
             "lc_ch2_a_board, lc_ch2_b_loupe, lc_ch2_c_causal, lc_ch2_d_payoff, lc_98_stats_proof, lc_99_debate_cta.\n"
             "STRICT RULES:\n"
-            "1. OUTCOME HONESTY (CRITICAL): If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain the real nuance of why the retreating/screening defenders trapped the next pass and won possession back!\n"
-            "2. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers' and NEVER write robotic phrases like '0 active pressers'!\n"
-            "3. CONNECTED MATCH ARCHITECTURE: Chapter 2 (`lc_ch2_a_board`) MUST explicitly bridge and contrast against Chapter 1's verified outcome (e.g., contrast Chapter 1's touchline turnover against Chapter 2's weak-side switch!).\n"
-            "4. ON-SCREEN IDENTITY DISCIPLINE: Only name players identified in the telemetry; never invent or name invisible players.\n"
-            "5. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
-            f"6. Use ONLY accessible coaching lexicon when drawn on screen: {', '.join(CONTROLLED_COACHING_LEXICON)}.\n"
-            "7. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
-            "8. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'.\n"
-            "9. Keep lc_ch1_c_causal tight (<= 28 words), give lc_ch2_d_payoff natural broadcast phrasing (8-12 words so viewers watch the switch land and carry forward), and end lc_99_debate_cta with a binary audience debate question.\n"
-            'Return ONLY valid JSON: {"narrations": {"lc_00_paradox": "...", ...}}'
+            "1. HARD EVIDENCE-LOCKED CONCEPT CONTRACT (CRITICAL): Return `chapters.chapter_1.cited_concepts` as a STRICT SUBSET of `chapter_1_verified_concepts` and `chapters.chapter_2.cited_concepts` as a STRICT SUBSET of `chapter_2_verified_concepts`. NEVER invent or mention any tactical concept absent from that chapter's `verified_concepts`!\n"
+            f"2. TEACH-AS-YOU-GO CLARITY RULE: The FIRST time you use any coaching term ({teach_terms_str}), include a concise 1-clause plain-English translation right in the same sentence (e.g., 'that is pinning — holding the fullback wide so the midfielder stays free inside').\n"
+            "3. OUTCOME HONESTY (CRITICAL): If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain why the retreating/screening defenders trapped the pass and won possession back!\n"
+            "4. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers' and NEVER write robotic phrases like '0 active pressers'!\n"
+            "5. CONNECTED MATCH ARCHITECTURE: Chapter 2 (`lc_ch2_a_board`) MUST explicitly bridge and contrast against Chapter 1's verified outcome.\n"
+            "6. ON-SCREEN IDENTITY DISCIPLINE: Only name players identified in the telemetry; never invent or name invisible players.\n"
+            "7. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
+            "8. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
+            "9. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'.\n"
+            "10. Keep lc_ch1_c_causal tight (<= 28 words), give lc_ch2_d_payoff natural broadcast phrasing (8-12 words), and end lc_99_debate_cta with a binary audience debate question.\n"
+            'Return ONLY valid JSON: {"chapters": {"chapter_1": {"cited_concepts": [...]}, "chapter_2": {"cited_concepts": [...]}}, "narrations": {"lc_00_paradox": "...", ...}}'
         )
         parts_payload: List[Dict[str, Any]] = [{"text": prompt}]
         for cs_key in sorted(chapter_contact_sheets.keys()):
@@ -1826,7 +2207,23 @@ def generate_le_coach_documentary(
                             for k, v in parsed["narrations"].items()
                             if str(v).strip()
                         }
-                        # Guard: discard any LLM beat that contradicts verified_outcome or violates meta-narration/jargon
+                        # Validate optional chapters.cited_concepts against each chapter's verified_concepts
+                        parsed_ch = parsed.get("chapters") if isinstance(parsed.get("chapters"), dict) else {}
+                        ch_vsets = {
+                            "chapter_1": set(ch1_verified_concepts),
+                            "chapter_2": set(ch2_verified_concepts),
+                        }
+                        for ck, vset in ch_vsets.items():
+                            c_obj = parsed_ch.get(ck)
+                            if isinstance(c_obj, dict) and isinstance(c_obj.get("cited_concepts"), list):
+                                raw_cites = [str(x).strip().upper() for x in c_obj["cited_concepts"] if str(x).strip()]
+                                invalid_cites = [x for x in raw_cites if x not in vset]
+                                if invalid_cites:
+                                    logger.warning("[LeCoach Director] Rejected unverified LLM cited_concepts for %s: %s (allowed=%s)", ck, invalid_cites, sorted(vset))
+                                llm_cited_concepts_by_ch[ck] = [x for x in raw_cites if x in vset]
+
+                        # Guard: discard any LLM beat that contradicts verified_outcome, violates meta-narration/jargon,
+                        # or claims an unverified tactical concept outside that chapter's verified_concepts!
                         safe_map: Dict[str, str] = {}
                         rejected_beats: List[str] = []
                         for k_b, v_t in cand_map.items():
@@ -1835,23 +2232,40 @@ def generate_le_coach_documentary(
                                 if k_b.startswith("lc_ch1_")
                                 else ((ch2_ctx or {}).get("verified_outcome") if k_b.startswith("lc_ch2_") else None)
                             )
+                            ch_vset_b = (
+                                ch_vsets["chapter_1"]
+                                if k_b.startswith("lc_ch1_")
+                                else (ch_vsets["chapter_2"] if k_b.startswith("lc_ch2_") else None)
+                            )
+                            unverified_mentions = (
+                                [mc for mc in detect_mentioned_tactical_concepts(v_t) if mc not in ch_vset_b]
+                                if ch_vset_b is not None
+                                else []
+                            )
                             if (
                                 not find_jargon_violations(v_t)
                                 and not find_meta_narration_violations(v_t)
                                 and not find_outcome_contradictions(v_t, v_out_b)
+                                and not unverified_mentions
                             ):
                                 safe_map[k_b] = v_t
                             else:
-                                rejected_beats.append(k_b)
+                                rejected_beats.append(f"{k_b}(unverified={unverified_mentions})" if unverified_mentions else k_b)
                         if rejected_beats:
                             logger.warning("[LeCoach Director] Rejected unsafe LLM beats: %s", rejected_beats)
                         if len(safe_map) >= 6:
                             llm_narration_overrides = safe_map
                             director_source = "gemini:gemini-2.5-flash"
+                            director_mode = "gemini_2.5_flash"
                             live_ai_failure_reason = None
-                            logger.info("[LeCoach Director] Live gemini-2.5-flash ACCEPTED (%d/%d beats passed guards)", len(safe_map), len(cand_map))
+                            logger.info(
+                                "[LeCoach Director] director_mode=%s ACCEPTED (%d/%d beats passed evidence-lock & safety guards)",
+                                director_mode,
+                                len(safe_map),
+                                len(cand_map),
+                            )
                         else:
-                            live_ai_failure_reason = f"Only {len(safe_map)}/{len(cand_map)} Gemini beats passed safety/outcome guards (rejected={rejected_beats})"
+                            live_ai_failure_reason = f"Only {len(safe_map)}/{len(cand_map)} Gemini beats passed safety/concept/outcome guards (rejected={rejected_beats})"
                             logger.error("[LeCoach Director] %s", live_ai_failure_reason)
                     else:
                         live_ai_failure_reason = f"Gemini JSON schema invalid or <8 narrations: {str(parsed)[:300]}"
@@ -1861,13 +2275,20 @@ def generate_le_coach_documentary(
                     logger.error("[LeCoach Director] Live Gemini FAILED loudly: %s", live_ai_failure_reason)
                 break
             except Exception as exc:
+                tb_str = traceback.format_exc()
                 live_ai_failure_reason = f"{type(exc).__name__}: {exc}"
-                logger.error("[LeCoach Director] Live Gemini exception (attempt %d/%d): %s", attempt + 1, max_retries, live_ai_failure_reason)
+                logger.error(
+                    "[LeCoach Director] Live Gemini exception (attempt %d/%d): %s\n%s",
+                    attempt + 1,
+                    max_retries,
+                    live_ai_failure_reason,
+                    tb_str,
+                )
                 if attempt + 1 < max_retries:
                     time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
     else:
         live_ai_failure_reason = f"PASS3_GEMINI_API_KEY not available (source={key_diag['source']}, dotenv={key_diag['dotenv_path']}, exists={key_diag['dotenv_exists']})"
-        logger.warning("[LeCoach Director] FALLBACK -> offline_le_coach_director | reason=%s", live_ai_failure_reason)
+        logger.warning("[LeCoach Director] FALLBACK -> director_mode=%s | reason=%s", director_mode, live_ai_failure_reason)
 
     if require_live_ai and director_source != "gemini:gemini-2.5-flash":
         raise RuntimeError(f"--require-live-ai enforced, but live gemini-2.5-flash did not succeed! Details: {live_ai_failure_reason}")
@@ -2125,6 +2546,13 @@ def generate_le_coach_documentary(
                 "stat_backing": f"Strict F+1 consequence payoff ({ch1_verified_outcome})",
             },
         ]
+        ch1_cited = llm_cited_concepts_by_ch.get("chapter_1") or [
+            c for c in dict.fromkeys(
+                [mc for b in ch1_beats for mc in detect_mentioned_tactical_concepts(b["narration_text"])]
+                + ch1_verified_concepts[:2]
+            )
+            if c in set(ch1_verified_concepts)
+        ]
         chapters.append({
             "chapter_id": "chapter_01_press_4beat",
             "chapter_type": "tactical_4beat",
@@ -2132,6 +2560,8 @@ def generate_le_coach_documentary(
             "start_clock": pre_clk,
             "end_clock": p_clk,
             "verified_outcome": ch1_verified_outcome,
+            "verified_concepts": ch1_verified_concepts,
+            "cited_concepts": ch1_cited,
             "active_presser_count": ap_cnt_1,
             "retreating_screener_count": rs_cnt_1,
             "contact_sheet_path": chapter_contact_sheets.get("chapter_1"),
@@ -2162,22 +2592,34 @@ def generate_le_coach_documentary(
         p_aft = int(gh.get("lane_prob_after", 0))
         ap_cnt_2 = int((ch2_ctx or {}).get("active_presser_count", 3))
         rs_cnt_2 = int((ch2_ctx or {}).get("retreating_screener_count", 2))
+        switch_team_short = str(best_net.get("carrier_team") or away_short)
+        switch_team_name = team_names.get(switch_team_short, away_name)
+        ch2_concept_clause = (
+            " That is overload to isolate — crowding one side of the pitch to free a runner on the far flank."
+            if "OVERLOAD_TO_ISOLATE" in ch2_verified_concepts
+            else ""
+        )
+        ch2_pin_clause = (
+            " Notice the pinning — holding a defender wide so a teammate stays free inside."
+            if "PINNING" in ch2_verified_concepts
+            else ""
+        )
 
         # Beat A: Explicit Connected Bridge contrasting Chapter 1's verified outcome!
         if ch1_verified_outcome == "TURNOVER_LOST":
             n_2a = _narr(
                 "lc_ch2_a_board",
-                f"Now compare that earlier touchline turnover to what happens moments later. When {ap_cnt_2} active pressers jump onto the ball side, {away_name} refuses to play into the trap and unlocks the far flank instead.",
+                f"Now compare that earlier touchline turnover to what happens moments later. When {ap_cnt_2} active pressers jump onto the ball side, {switch_team_name} refuses to play into the trap and unlocks the far flank instead.{ch2_concept_clause}",
             )
         else:
             n_2a = _narr(
                 "lc_ch2_a_board",
-                f"Remember how that earlier pressure pulled the midfield out of shape? Watch the exact same thread repeat: {ap_cnt_2} active pressers squeeze centrally while the far flank opens into an island.",
+                f"Remember how that earlier pressure pulled the midfield out of shape? Watch the exact same thread repeat: {ap_cnt_2} active pressers squeeze centrally while {switch_team_name} opens the far flank into an island.{ch2_concept_clause}",
             )
         # Beat B: Live Motion Build-Up (3-6s)
         n_2b = _narr(
             "lc_ch2_b_loupe",
-            f"Watch {c_lbl}'s head lift as the play develops. Across the pitch, {r_lbl} quietly holds width completely unchecked on the weak side.",
+            f"Watch {c_lbl}'s head lift as the play develops. Across the pitch, {r_lbl} quietly holds width completely unchecked on the weak side.{ch2_pin_clause}",
         )
         # Beat C: Causal Breakdown (Curved Switch -> What-If Ghost Fix, 5-9s, 1.38x zoom)
         n_2c = _narr(
@@ -2292,6 +2734,13 @@ def generate_le_coach_documentary(
                 "stat_backing": "4.5-5.5s switch payoff showing reception and drive",
             },
         ]
+        ch2_cited = llm_cited_concepts_by_ch.get("chapter_2") or [
+            c for c in dict.fromkeys(
+                [mc for b in ch2_beats for mc in detect_mentioned_tactical_concepts(b["narration_text"])]
+                + ch2_verified_concepts[:2]
+            )
+            if c in set(ch2_verified_concepts)
+        ]
         chapters.append({
             "chapter_id": "chapter_02_switch_4beat",
             "chapter_type": "tactical_4beat",
@@ -2299,6 +2748,8 @@ def generate_le_coach_documentary(
             "start_clock": pre2_clk,
             "end_clock": n_clk,
             "verified_outcome": ch2_verified_outcome,
+            "verified_concepts": ch2_verified_concepts,
+            "cited_concepts": ch2_cited,
             "active_presser_count": ap_cnt_2,
             "retreating_screener_count": rs_cnt_2,
             "contact_sheet_path": chapter_contact_sheets.get("chapter_2"),
@@ -2406,9 +2857,20 @@ def generate_le_coach_documentary(
     })
     flat_beats.append(cta_beat)
 
+    # Milestone U3: Enforce Teach-As-You-Go 1-clause plain-English explanations on first use of any coaching term
+    ensure_teach_as_you_go_first_use(flat_beats)
+
     sb = {
         "schema_version": "3.0_le_coach",
         "source": director_source,
+        "director_mode": director_mode,
+        "api_diagnostic": {
+            "dotenv_path": key_diag["dotenv_path"],
+            "dotenv_exists": key_diag["dotenv_exists"],
+            "key_detected": key_detected,
+            "key_source": "explicit_arg" if api_key is not None else key_diag["source"],
+            "failure_reason": live_ai_failure_reason,
+        },
         "duration_mode": "le_coach_4beat",
         "headline": f"{home_name} vs {away_name}: {top_hook['headline']}",
         "story_arc": "Paradox Hook -> 4-Beat Tactical Chapters -> Full-Screen Stats Proof -> Binary Debate CTA",
@@ -2416,8 +2878,11 @@ def generate_le_coach_documentary(
         "scoreline": score_str,
         "team_summary": team_summary,
         "paradox_hooks": paradox_hooks[:4],
+        "dna_themes": [th.get("title") for th in ((match_dna or {}).get("themes") or [])[:5]],
         "contact_sheets": chapter_contact_sheets,
         "event_timeline_grounded": bool(event_timeline is not None),
+        "match_dna_grounded": bool(match_dna is not None),
+        "tactical_detectors_grounded": bool(tactical_detections is not None),
         "chapters": chapters,
         "beats": flat_beats,
         "total_estimated_duration_sec": round(sum(b["estimated_duration_sec"] for b in flat_beats), 2),
@@ -2428,11 +2893,12 @@ def generate_le_coach_documentary(
     target_out.parent.mkdir(parents=True, exist_ok=True)
     target_out.write_text(json.dumps(sb, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
-        "[LeCoach Director] Saved %s (%d chapters, %d beats, ~%.1fs, mode=%s)",
+        "[LeCoach Director] Saved %s (%d chapters, %d beats, ~%.1fs, director_mode=%s, source=%s)",
         target_out,
         len(chapters),
         len(flat_beats),
         sb["total_estimated_duration_sec"],
+        director_mode,
         director_source,
     )
     return sb

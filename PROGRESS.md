@@ -600,3 +600,16 @@
   - Generated `output/screen_rec_171709_v13_prod/match_tactical_dna.json` (`mode=full_match_90m`, `score=1 : 2`, `8` climax windows led by all 3 real goals + key saves, `5` cohesive themes with fused `man_marking_pairs=16`, `between_the_lines=101`, and chronologically valid post-sub clips).
   - Added `tests/test_match_tactical_dna.py` (`3/3` OK): zero-hardcoding audit, real 90-min + bounded clip (`660–743s`) verification, and an independent **second-match synthetic fixture** (`Arsenal FC 3-0 Inter Milan`) confirming exact consequence priority, zero dead-throw-in leakage, `15–25s` causal tracing, and `3–5` zero-leakage themes.
   - Full 15-suite active regression: **`102/102` OK** (and `24/24` re-verified after detector-key & post-sub clip polish).
+
+## Milestone U3: Evidence-Locked "Teach-As-You-Go" Live AI Analyst
+- **Hard Evidence-Locked Concept Contract (`vision_pipeline/tactical_director.py` -> `extract_chapter_verified_concepts`, `validate_concept_grounding`, `detect_mentioned_tactical_concepts`)**:
+  - Auto-loads `match_tactical_dna.json` + `universal_tactical_detections.json` (5-Detector Fact Sheet) alongside `tactical_event_timeline.json`, `rich_match_dossier.json`, and 3-frame chapter contact sheets.
+  - Feeds each chapter's exact `verified_concepts` list into `gemini-2.5-flash` (`.env` `PASS3_GEMINI_API_KEY`) and enforces `cited_concepts <= verified_concepts` plus narration-level concept grounding (stripping/rejecting any hallucinated concept claim absent from `verified_concepts`).
+- **"Teach-As-You-Go" Clarity Rule (`TEACH_AS_YOU_GO_GLOSSARY`, `validate_teach_as_you_go`, `ensure_teach_as_you_go_first_use`)**:
+  - Enforces a concise 1-clause plain-English translation on the **first use** of all 9 core coaching terms (`cover shadow`, `pinning`, `half-space`, `between the lines`, `third-man run`, `rest defense`, `overload to isolate`, `line-breaking pass`, `man-marking`) without repeating definitions on subsequent mentions; wired directly into `validate_le_coach_documentary()`.
+- **Loud Diagnostics & Universal Offline Analyst (`director_mode`: `gemini_2.5_flash` vs `offline_tactical_analyst`)**:
+  - Explicitly logs `.env` path, `PASS3_GEMINI_API_KEY_detected` (`True/False`), `director_mode`, and full `traceback.format_exc()` on API exceptions (zero silent fallback).
+  - Upgraded the offline backup to dynamically synthesize from `verified_concepts` + `match_tactical_dna.json` using the actual attacking/switching team names (`0` El Clasico hardcoding, `0` `"0 active pressers"` strings).
+- **Verification**:
+  - Added `tests/test_u3_evidence_locked_analyst.py` (`5/5` OK): concept-grounding rejection tests, all-9-term first-use Teach-As-You-Go validation, live Gemini mock hallucination stripping + traceback logging, real El Clasico DNA+detector grounding, and an independent **second-match synthetic fixture** (`Arsenal FC 3-0 Inter Milan`) confirming `0` El Clasico leakage.
+  - Full 16-suite active regression: **`107/107` OK** (`224.8s`).
