@@ -51,6 +51,7 @@ from vision_pipeline.director_remotion_builder import (
 )
 from vision_pipeline.match_story_finder import export_rich_match_dossier, scan_uncut_wide_shot
 from vision_pipeline.tactical_director import generate_le_coach_documentary, synthesize_storyboard_audio
+from vision_pipeline.tactical_event_timeline import export_tactical_event_timeline
 from vision_pipeline.tactical_math_engine import enforce_non_overlapping_clip_windows, enrich_tactical_timeline
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
 
@@ -449,15 +450,22 @@ def run_daily_match_factory(
                 cmd.extend(["--ball-json", str(ball_json_path)])
             subprocess.run(cmd, check=True)
         enrich_tactical_timeline(timeline_p, out_path=enriched_p)
-        state = save_checkpoint(out_dir, state, "tracking_and_math", {"enriched": str(enriched_p)})
+        et_p = out_dir / "tactical_event_timeline.json"
+        if timeline_p.is_file():
+            export_tactical_event_timeline(timeline_p, out_path=et_p)
+        state = save_checkpoint(out_dir, state, "tracking_and_math", {"enriched": str(enriched_p), "event_timeline": str(et_p)})
 
     # STAGE 4: LE COACH 4-Beat Director + Phonetic Kokoro TTS + Tactical SFX Bank (L3 + L4)
+    et_p = out_dir / "tactical_event_timeline.json"
+    if not et_p.is_file() and timeline_p.is_file():
+        export_tactical_event_timeline(timeline_p, out_path=et_p)
     if "director_and_audio" not in done or not storyboard_p.is_file():
         storyboard = generate_le_coach_documentary(
             rich_dossier_path=rich_dossier_p,
             enriched_path=enriched_p,
             out_path=storyboard_p,
             force_regenerate=force,
+            event_timeline_path=et_p if et_p.is_file() else None,
         )
         ensure_tactical_sfx_bank(sfx_dir)
         if not skip_tts:

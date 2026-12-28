@@ -30,6 +30,7 @@ from vision_pipeline.tactical_director import (
     find_jargon_violations,
     is_player_mentioned_in_narration,
 )
+from vision_pipeline.tactical_detectors import filter_referees_strict
 from vision_pipeline.tactical_math_engine import (
     classify_hsv_kit_outlier_referees,
     compute_formation_and_subunit_geometry,
@@ -2257,24 +2258,30 @@ def build_director_v2_remotion_payload(
                         (float(c_nd_p["xPct"]) * 0.01, float(c_nd_p["yPct"]) * 0.01),
                         (float(op0_p["xPct"]) * 0.01, float(op0_p["yPct"]) * 0.01),
                     )
+                ref_pts_px: List[Tuple[float, float]] = []
                 ref_pts_norm: List[Tuple[float, float]] = []
                 if dense_idx is not None and freeze_frame_idx is not None:
                     for df_r in (0, -1, 1):
                         rlist = dense_idx.ref_frames_by_idx.get(int(freeze_frame_idx) + df_r) or []
                         if rlist:
-                            ref_pts_norm = [(rx / float(src_w), ry / float(src_h)) for rx, ry in rlist]
+                            ref_pts_px = [(float(rx), float(ry)) for rx, ry in rlist]
+                            ref_pts_norm = [(rx / float(src_w), ry / float(src_h)) for rx, ry in ref_pts_px]
                             break
 
-                # Decode exact freeze frame F BGR for live HSV kit-outlier referee filtering!
+                # Decode exact freeze frame F BGR for live >25° HSV kit-outlier + ref-occlusion filtering (Milestone U1)!
                 fz_frame_bgr = (
                     _load_bgr_frame_at_idx(raw_video_path, int(freeze_frame_idx))
                     if (freeze_frame_idx is not None and raw_video_path.is_file())
                     else None
                 )
-                snapped_clean = [
-                    sp for sp in classify_hsv_kit_outlier_referees(snapped_players, frame_bgr=fz_frame_bgr)
-                    if not sp.get("is_hsv_ref_outlier")
-                ]
+                snapped_clean, _excl_refs = filter_referees_strict(
+                    snapped_players,
+                    frame_bgr=fz_frame_bgr,
+                    hue_outlier_deg=25.0,
+                    cyan_frac_thresh=0.25,
+                    ref_positions_px=ref_pts_px,
+                    min_ref_proximity_px=55.0,
+                )
                 fg = compute_formation_and_subunit_geometry(
                     snapped_clean,
                     attack_dirs,
@@ -2703,7 +2710,11 @@ def build_director_v2_remotion_payload(
                     str(focus.get("verified_outcome") or "").upper() == "TURNOVER_LOST"
                     or int(focus.get("active_presser_count", 1) or 0) == 0
                 )
-                if is_screening_trap and snapped_players:
+                scr_pool = snapped_players if snapped_players else [
+                    p for p in (kf.get("players") or [])
+                    if not is_referee_role(p.get("team"), p.get("role"))
+                ]
+                if is_screening_trap and scr_pool:
                     c_p_scr = _resolve_snapped_player(
                         int(focus["carrier_track_id"]) if focus.get("carrier_track_id") is not None else None,
                         fallback_name=focus.get("carrier_label"),
@@ -2713,8 +2724,28 @@ def build_director_v2_remotion_payload(
                     rev_sch = list(beat.get("reveal_schedule") or [])
                     b_af = int(rev_sch[1]["appear_at_frame"]) if len(rev_sch) >= 2 else 18
                     a_af = int(rev_sch[2]["appear_at_frame"]) if len(rev_sch) >= 3 else 60
+                    scr_ref_px: List[Tuple[float, float]] = []
+                    if dense_idx is not None and freeze_frame_idx is not None:
+                        for df_r in (0, -1, 1):
+                            rl_r = dense_idx.ref_frames_by_idx.get(int(freeze_frame_idx) + df_r) or []
+                            if rl_r:
+                                scr_ref_px = [(float(rx), float(ry)) for rx, ry in rl_r]
+                                break
+                    scr_bgr = (
+                        _load_bgr_frame_at_idx(raw_video_path, int(freeze_frame_idx))
+                        if (freeze_frame_idx is not None and raw_video_path.is_file())
+                        else None
+                    )
+                    scr_clean, _ = filter_referees_strict(
+                        scr_pool,
+                        frame_bgr=scr_bgr,
+                        hue_outlier_deg=25.0,
+                        cyan_frac_thresh=0.25,
+                        ref_positions_px=scr_ref_px,
+                        min_ref_proximity_px=55.0,
+                    )
                     screening_barriers_out, trap_ars = build_screening_trap_geometry(
-                        snapped_players=snapped_players,
+                        snapped_players=scr_clean,
                         carrier_player=c_p_scr,
                         pressing_team=pt_scr,
                         src_w=src_w,
