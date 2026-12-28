@@ -1212,10 +1212,1051 @@ def export_match_dossier(
     )
 
 
+# ---------------------------------------------------------------------------
+# Milestone U2: Climax-First 90-Minute Match DNA & Recurring Theme Clusterer
+# ---------------------------------------------------------------------------
+
+CLIMAX_CONSEQUENCE_WEIGHTS: Dict[str, float] = {
+    "GOAL": 100.0,
+    "SHOT_ON_TARGET_OR_SAVE": 75.0,
+    "BIG_CHANCE_OR_CUTBACK": 65.0,
+    "POST_SUB_TURNING_POINT": 60.0,
+    "HIGH_TURNOVER_FINAL_THIRD": 55.0,
+    "RECURRING_ZONE_TURNOVER_OR_OVERLOAD": 45.0,
+    "TACTICAL_SEQUENCE_FALLBACK": 15.0,
+}
+
+
+def _pitch_zone_3x3(x: float, y: float) -> Tuple[int, int]:
+    """Coarse 3x3 pitch zone `(col 0..2, row 0..2)` in WhoScored `[0..100]` coordinates."""
+    cx = max(0, min(2, int(max(0.0, min(99.9, float(x))) / 33.34)))
+    ry = max(0, min(2, int(max(0.0, min(99.9, float(y))) / 33.34)))
+    return cx, ry
+
+
+def _is_whoscored_cutback(ev: Dict[str, Any]) -> bool:
+    """True when a WhoScored pass pulls back from the byline flank toward the penalty spot."""
+    if str((ev.get("type") or {}).get("displayName", "")) != "Pass":
+        return False
+    x, y, ex, ey = ev.get("x"), ev.get("y"), ev.get("endX"), ev.get("endY")
+    if None in (x, y, ex, ey):
+        return False
+    xf, yf, exf, eyf = float(x), float(y), float(ex), float(ey)
+    return (
+        xf >= 86.0
+        and (yf <= 22.0 or yf >= 78.0)
+        and (78.0 <= exf <= 95.0)
+        and (exf < xf - 1.0)
+        and (24.0 <= eyf <= 76.0)
+    )
+
+
+def _index_tactical_detection_events(
+    tactical_detections: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Flattens `tactical_detectors.py` output into timestamped concept records (`t_sec`, `concept`)."""
+    if not isinstance(tactical_detections, dict):
+        return []
+    out: List[Dict[str, Any]] = []
+    det_blocks = [
+        (("detector_2_rotations_drops_and_pinning", "detector_2_rotations_drops_pinning"), ("pivot_drops", "positional_permutations", "pinnings")),
+        (("detector_3_lanes_superiorities_and_line_breaks", "detector_3_lanes_superiorities_line_breaks"), ("between_the_lines", "line_breaking_passes", "numerical_superiorities", "overload_to_isolates")),
+        (("detector_4_pressing_triggers_shadows_and_third_man", "detector_4_pressing_triggers_shadows_third_man"), ("pressing_triggers", "cover_shadows", "third_man_runs")),
+        (("detector_5_transitions_rest_defense_and_box", "detector_5_transitions_rest_defense_box"), ("rest_defenses", "high_line_offside_traps", "second_ball_battles", "cut_backs")),
+    ]
+    for block_keys, list_keys in det_blocks:
+        blk = next((tactical_detections.get(k) for k in block_keys if isinstance(tactical_detections.get(k), dict)), None)
+        if not isinstance(blk, dict):
+            continue
+        for lk in list_keys:
+            for item in (blk.get(lk) or []):
+                if not isinstance(item, dict) or item.get("t_sec") is None:
+                    continue
+                out.append({
+                    "t_sec": float(item["t_sec"]),
+                    "concept": str(item.get("type") or lk.upper()),
+                    "team": str(item.get("team") or item.get("defending_team") or ""),
+                    "raw": item,
+                })
+    out.sort(key=lambda r: r["t_sec"])
+    return out
+
+
+def _trace_backward_causal_chain(
+    events: Sequence[Dict[str, Any]],
+    t_climax: float,
+    period_val: int,
+    team_shorts: Dict[int, str],
+    profiles_map: Dict[str, Dict[str, Any]],
+    clip_lo: float,
+    clip_hi: float,
+    min_lookback_sec: float = 15.0,
+    max_lookback_sec: float = 25.0,
+) -> Dict[str, Any]:
+    """
+    Traces backward `15-25s` from `t_climax` to reconstruct `t_setup -> t_decision -> t_climax`
+    and the continuous causal touch chain leading to the climax.
+    """
+    earliest_allowed = max(float(clip_lo), float(t_climax) - float(max_lookback_sec))
+    preferred_setup = max(float(clip_lo), float(t_climax) - float(min_lookback_sec))
+    window_evs = [
+        ev for ev in events
+        if int((ev.get("period") or {}).get("value") or 1) == int(period_val)
+        and earliest_allowed <= _ev_sec(ev) <= min(float(clip_hi), float(t_climax) + 1.0)
+        and ev.get("isTouch")
+        and ev.get("playerId") is not None
+        and int(ev.get("teamId") or -1) in team_shorts
+    ]
+    window_evs.sort(key=lambda e: (_ev_sec(e), int(e.get("eventId") or 0)))
+
+    # Walk backward from the climax while play is continuous (allow <= 12s gap)
+    causal_evs: List[Dict[str, Any]] = []
+    if window_evs:
+        causal_evs = [window_evs[-1]]
+        for ev in reversed(window_evs[:-1]):
+            gap = _ev_sec(causal_evs[0]) - _ev_sec(ev)
+            if gap > 12.0 and (_ev_sec(window_evs[-1]) - _ev_sec(causal_evs[0])) >= 8.0:
+                break
+            causal_evs.insert(0, ev)
+
+    if causal_evs:
+        raw_setup = _ev_sec(causal_evs[0])
+        # Clamp t_setup inside [t_climax - 25s, t_climax - 15s] whenever match/clip bounds allow
+        if (float(t_climax) - float(clip_lo)) >= float(min_lookback_sec):
+            t_setup = min(preferred_setup, max(earliest_allowed, raw_setup))
+        else:
+            t_setup = max(float(clip_lo), min(raw_setup, float(t_climax) - 4.0))
+    else:
+        t_setup = preferred_setup if (float(t_climax) - float(clip_lo)) >= float(min_lookback_sec) else float(clip_lo)
+
+    # Pick the pivotal decision moment strictly between t_setup and t_climax
+    decision_cands = [
+        ev for ev in causal_evs
+        if (t_setup + 1.5) <= _ev_sec(ev) <= (float(t_climax) - 1.0)
+    ]
+    def _decision_priority(ev: Dict[str, Any]) -> Tuple[float, float]:
+        ev_type = str((ev.get("type") or {}).get("displayName", ""))
+        outcome = str((ev.get("outcomeType") or {}).get("displayName", ""))
+        quals = _ev_quals(ev)
+        pri = 1.0
+        if "KeyPass" in quals or "Throughball" in quals or _is_whoscored_cutback(ev):
+            pri = 5.0
+        elif ev_type in ("BallRecovery", "Interception", "Dispossessed") or (ev_type == "Tackle" and outcome == "Successful"):
+            pri = 4.5
+        elif ev_type == "Pass" and ev.get("y") is not None and ev.get("endY") is not None and abs(float(ev["endY"]) - float(ev["y"])) >= 28.0:
+            pri = 4.0
+        elif ev_type == "Pass" and _is_progressive_pass(ev, quals, outcome):
+            pri = 3.5
+        elif ev_type == "Pass" and "Longball" in quals:
+            pri = 3.0
+        # Prefer closer to the decision window (~4-8s before climax)
+        proximity = -abs((float(t_climax) - _ev_sec(ev)) - 5.5)
+        return pri, proximity
+
+    if decision_cands:
+        dec_ev = max(decision_cands, key=_decision_priority)
+        t_decision = _ev_sec(dec_ev)
+        decision_event_type = str((dec_ev.get("type") or {}).get("displayName", ""))
+    else:
+        t_decision = round(t_setup + 0.62 * max(1.0, float(t_climax) - t_setup), 1)
+        decision_event_type = "BuildupTransition"
+
+    chain_summary: List[Dict[str, Any]] = []
+    touch_counts: Dict[int, int] = defaultdict(int)
+    for ev in causal_evs[-10:]:
+        pid = int(ev["playerId"])
+        touch_counts[pid] += 1
+        chain_summary.append({
+            "t_sec": round(_ev_sec(ev), 1),
+            "clock": _fmt_clock(_ev_sec(ev)),
+            "team": team_shorts.get(int(ev["teamId"]), "?"),
+            "player_id": pid,
+            "player_name": profiles_map.get(str(pid), {}).get("name", f"Player {pid}"),
+            "type": str((ev.get("type") or {}).get("displayName", "")),
+            "outcome": str((ev.get("outcomeType") or {}).get("displayName", "")),
+        })
+
+    return {
+        "t_setup": round(float(t_setup), 1),
+        "t_decision": round(float(t_decision), 1),
+        "t_climax": round(float(t_climax), 1),
+        "setup_clock": _fmt_clock(t_setup),
+        "decision_clock": _fmt_clock(t_decision),
+        "climax_clock": _fmt_clock(t_climax),
+        "duration_sec": round(max(0.0, float(t_climax) - float(t_setup)), 1),
+        "decision_event_type": decision_event_type,
+        "causal_chain": chain_summary,
+        "touch_counts": dict(touch_counts),
+    }
+
+
+def score_climax_windows(
+    ws_json_path: Path | Dict[str, Any],
+    profiles: Optional[Dict[str, Any]] = None,
+    substitutions: Optional[List[Dict[str, Any]]] = None,
+    tactical_detections: Optional[Dict[str, Any]] = None,
+    clip_start_sec: Optional[float] = None,
+    clip_end_sec: Optional[float] = None,
+    video_path: Optional[Path | str] = None,
+    video_start_sec: float = 0.0,
+    max_windows: int = 8,
+    min_turf_ratio: float = 0.35,
+) -> List[Dict[str, Any]]:
+    """
+    Milestone U2 Climax-First Window Scorer:
+    Scores every WhoScored event sequence by football consequence:
+      - Goals (`+100`)
+      - Shots on Target / GK Saves (`+75`)
+      - Big Chances / Cut-Backs (`+65`)
+      - Post-Substitution Turning Points (`+60` with pre-sub vs post-sub stats comparison)
+      - High Turnovers in Final Third (`+55`)
+      - Recurring Zone Turnovers / Overloads (`+45`)
+    Traces backward `15-25s` from `t_climax` to capture `t_setup -> t_decision -> t_climax`,
+    supports both full 90-minute matches and bounded clip windows with identical scoring logic,
+    and snaps cleanly onto continuous uncut shots when `video_path` is provided.
+    """
+    raw = (
+        json.loads(Path(ws_json_path).read_text(encoding="utf-8"))
+        if not isinstance(ws_json_path, dict)
+        else ws_json_path
+    )
+    prof_bundle = profiles if profiles is not None else compute_match_player_profiles(raw)
+    profiles_map = prof_bundle["players"]
+    subs_list = substitutions if substitutions is not None else extract_substitutions_with_impact(raw, prof_bundle)
+    team_meta_by_id = {
+        int(prof_bundle["home_team"]["team_id"]): prof_bundle["home_team"],
+        int(prof_bundle["away_team"]["team_id"]): prof_bundle["away_team"],
+    }
+    team_shorts = {tid: tm["short"] for tid, tm in team_meta_by_id.items()}
+
+    events = [
+        ev for ev in (raw.get("events") or [])
+        if isinstance(ev, dict) and int((ev.get("period") or {}).get("value") or 1) != 16
+    ]
+    events.sort(key=lambda e: (_ev_sec(e), int(e.get("eventId") or 0)))
+
+    match_max_t = max((_ev_sec(e) for e in events), default=5400.0)
+    bounded = clip_start_sec is not None and clip_end_sec is not None
+    clip_lo = float(clip_start_sec) if bounded else 0.0
+    clip_hi = float(clip_end_sec) if bounded else match_max_t
+
+    def _in_bounds(t_s: float) -> bool:
+        return clip_lo <= float(t_s) <= clip_hi
+
+    # Pre-index GK Save OppositeRelatedEvent links for exact Shots on Target truth
+    gk_saved_shot_ref_ids: set[int] = set()
+    for ev in events:
+        if str((ev.get("type") or {}).get("displayName", "")) == "Save":
+            qmap = {
+                str((q.get("type") or {}).get("displayName", "")): q.get("value")
+                for q in (ev.get("qualifiers") or [])
+                if isinstance(q, dict)
+            }
+            pid_s = int(ev["playerId"]) if ev.get("playerId") is not None else -1
+            pos_s = str(profiles_map.get(str(pid_s), {}).get("position", "")).upper()
+            if pos_s == "GK" or "KeeperSaveInTheBox" in qmap or "KeeperSaveObox" in qmap or "Hands" in qmap:
+                if qmap.get("OppositeRelatedEvent") is not None:
+                    try:
+                        gk_saved_shot_ref_ids.add(int(qmap["OppositeRelatedEvent"]))
+                    except Exception:
+                        pass
+
+    # Pre-count turnover frequency per (teamId, 3x3 zone) across the full match
+    zone_turnover_counts: Dict[Tuple[int, Tuple[int, int]], int] = defaultdict(int)
+    for ev in events:
+        tid_r = ev.get("teamId")
+        if tid_r is None or int(tid_r) not in team_shorts:
+            continue
+        ev_type = str((ev.get("type") or {}).get("displayName", ""))
+        outcome = str((ev.get("outcomeType") or {}).get("displayName", ""))
+        if ev.get("x") is None or ev.get("y") is None:
+            continue
+        is_tov = ev_type == "Dispossessed" or (ev_type in ("Pass", "TakeOn", "BallTouch") and outcome == "Unsuccessful")
+        if is_tov:
+            zone_turnover_counts[(int(tid_r), _pitch_zone_3x3(float(ev["x"]), float(ev["y"])))] += 1
+
+    det_events = _index_tactical_detection_events(tactical_detections)
+
+    # Collect raw consequence candidates
+    raw_cands: List[Dict[str, Any]] = []
+
+    for idx_ev, ev in enumerate(events):
+        t_s = _ev_sec(ev)
+        if not _in_bounds(t_s):
+            continue
+        tid_r = ev.get("teamId")
+        if tid_r is None or int(tid_r) not in team_shorts:
+            continue
+        tid = int(tid_r)
+        tshort = team_shorts[tid]
+        tname = team_meta_by_id[tid]["name"]
+        pid = int(ev["playerId"]) if ev.get("playerId") is not None else None
+        pname = profiles_map.get(str(pid), {}).get("name", f"Player {pid}") if pid is not None else tname
+        ev_type = str((ev.get("type") or {}).get("displayName", ""))
+        outcome = str((ev.get("outcomeType") or {}).get("displayName", ""))
+        quals = _ev_quals(ev)
+        period_val = int((ev.get("period") or {}).get("value") or 1)
+        x = float(ev["x"]) if ev.get("x") is not None else None
+        y = float(ev["y"]) if ev.get("y") is not None else None
+        ex = float(ev["endX"]) if ev.get("endX") is not None else None
+        ey = float(ev["endY"]) if ev.get("endY") is not None else None
+
+        consequence_type: Optional[str] = None
+        concepts: List[str] = []
+        headline_desc = ""
+        extra_meta: Dict[str, Any] = {}
+
+        if ev_type == "Goal":
+            consequence_type = "GOAL"
+            concepts.append("GOAL")
+            headline_desc = f"{pname} ({tname}) goal at {_fmt_clock(t_s)}"
+        elif ev_type == "ShotOnPost":
+            consequence_type = "SHOT_ON_TARGET_OR_SAVE"
+            concepts.append("SHOT_ON_POST")
+            headline_desc = f"{pname} ({tname}) strikes the woodwork at {_fmt_clock(t_s)}"
+        elif ev_type == "SavedShot":
+            ev_id_i = int(ev.get("eventId") or -1)
+            bx_val = None
+            for q in (ev.get("qualifiers") or []):
+                if isinstance(q, dict) and str((q.get("type") or {}).get("displayName", "")) == "BlockedX":
+                    try:
+                        bx_val = float(q.get("value"))
+                    except Exception:
+                        bx_val = None
+            is_sot = ev_id_i in gk_saved_shot_ref_ids or (not gk_saved_shot_ref_ids and (bx_val is None or bx_val >= 94.0))
+            if is_sot:
+                consequence_type = "SHOT_ON_TARGET_OR_SAVE"
+                concepts.append("SHOT_ON_TARGET")
+                headline_desc = f"{pname} ({tname}) forces a goalkeeper save at {_fmt_clock(t_s)}"
+            elif x is not None and x >= 85.0:
+                consequence_type = "BIG_CHANCE_OR_CUTBACK"
+                concepts.append("BIG_CHANCE")
+                headline_desc = f"{pname} ({tname}) dangerous close-range chance at {_fmt_clock(t_s)}"
+        elif ev_type == "Save":
+            pos_s = str(profiles_map.get(str(pid), {}).get("position", "")).upper() if pid is not None else ""
+            if pos_s == "GK" or "KeeperSaveInTheBox" in quals or "KeeperSaveObox" in quals or "Hands" in quals:
+                consequence_type = "SHOT_ON_TARGET_OR_SAVE"
+                concepts.append("GK_SAVE")
+                headline_desc = f"{pname} ({tname}) key goalkeeper save at {_fmt_clock(t_s)}"
+        elif _is_whoscored_cutback(ev):
+            consequence_type = "BIG_CHANCE_OR_CUTBACK"
+            concepts.extend(["CUT_BACK", "BIG_CHANCE"])
+            headline_desc = f"{pname} ({tname}) cut-back into the box at {_fmt_clock(t_s)}"
+        elif "BigChance" in quals or "IntentionalGoalAssist" in quals or ("KeyPass" in quals and ex is not None and ey is not None and ex >= 83.0 and 21.0 <= ey <= 79.0):
+            consequence_type = "BIG_CHANCE_OR_CUTBACK"
+            concepts.append("BIG_CHANCE")
+            headline_desc = f"{pname} ({tname}) big-chance creation at {_fmt_clock(t_s)}"
+        elif ev_type == "MissedShots" and x is not None and y is not None and x >= 85.0 and 24.0 <= y <= 76.0:
+            consequence_type = "BIG_CHANCE_OR_CUTBACK"
+            concepts.append("BIG_CHANCE")
+            headline_desc = f"{pname} ({tname}) close-range box chance at {_fmt_clock(t_s)}"
+        elif (
+            (ev_type in ("BallRecovery", "Interception") or (ev_type == "Tackle" and outcome == "Successful"))
+            and x is not None and x >= 66.7
+        ):
+            consequence_type = "HIGH_TURNOVER_FINAL_THIRD"
+            concepts.append("HIGH_TURNOVER_FINAL_THIRD")
+            headline_desc = f"{pname} ({tname}) high final-third recovery at {_fmt_clock(t_s)}"
+        elif (
+            (ev_type == "Dispossessed" or (ev_type in ("Pass", "TakeOn") and outcome == "Unsuccessful"))
+            and x is not None and x <= 33.3
+        ):
+            consequence_type = "HIGH_TURNOVER_FINAL_THIRD"
+            concepts.append("HIGH_TURNOVER_FINAL_THIRD")
+            headline_desc = f"{pname} ({tname}) high turnover conceded in own third at {_fmt_clock(t_s)}"
+        elif ev_type == "Pass" and outcome == "Successful" and y is not None and ey is not None and abs(ey - y) >= 30.0:
+            consequence_type = "RECURRING_ZONE_TURNOVER_OR_OVERLOAD"
+            concepts.append("OVERLOAD_SWITCH")
+            headline_desc = f"{pname} ({tname}) wide flank switch at {_fmt_clock(t_s)}"
+        elif (
+            (ev_type == "Dispossessed" or (ev_type in ("Pass", "TakeOn", "BallTouch") and outcome == "Unsuccessful"))
+            and x is not None and y is not None
+            and zone_turnover_counts[(tid, _pitch_zone_3x3(x, y))] >= 2
+            and not (quals & _RESTART_QUALS)
+        ):
+            z_cnt = zone_turnover_counts[(tid, _pitch_zone_3x3(x, y))]
+            consequence_type = "RECURRING_ZONE_TURNOVER_OR_OVERLOAD"
+            concepts.append("RECURRING_ZONE_TURNOVER")
+            headline_desc = f"{tname} recurring zone turnover (#{z_cnt}) at {_fmt_clock(t_s)}"
+            extra_meta["zone_turnover_count"] = z_cnt
+
+        if consequence_type is None:
+            continue
+
+        base_score = float(CLIMAX_CONSEQUENCE_WEIGHTS[consequence_type])
+        # Bonus if high turnover / overload immediately triggers a progressive pass or shot within 15s
+        followup_bonus = 0.0
+        if consequence_type in ("HIGH_TURNOVER_FINAL_THIRD", "RECURRING_ZONE_TURNOVER_OR_OVERLOAD"):
+            for nxt in events[idx_ev + 1: min(len(events), idx_ev + 18)]:
+                dt_n = _ev_sec(nxt) - t_s
+                if dt_n > 15.0:
+                    break
+                nt = str((nxt.get("type") or {}).get("displayName", ""))
+                if nt in _SHOT_TYPES:
+                    followup_bonus = 8.0
+                    concepts.append("TRANSITION_SHOT")
+                    break
+                if nt == "Pass" and _is_progressive_pass(nxt, _ev_quals(nxt), str((nxt.get("outcomeType") or {}).get("displayName", ""))):
+                    followup_bonus = max(followup_bonus, 3.0)
+
+        raw_cands.append({
+            "consequence_type": consequence_type,
+            "base_score": base_score,
+            "followup_bonus": followup_bonus,
+            "t_climax": round(t_s, 1),
+            "period": period_val,
+            "team_id": tid,
+            "team_short": tshort,
+            "team_name": tname,
+            "climax_player_id": pid,
+            "climax_player_name": pname,
+            "climax_event_type": ev_type,
+            "headline": headline_desc,
+            "concepts": concepts,
+            "extra_meta": extra_meta,
+        })
+
+    # Add Post-Substitution Turning Points (+60) with full pre-sub vs post-sub stats comparison
+    for sub in subs_list:
+        sub_t = float(sub["t_sec"])
+        pre_m = float(sub["pre_sub_team_stats"]["minutes_span"])
+        post_m = float(sub["post_sub_team_stats"]["minutes_span"])
+        # Filter out stoppage-time cameos in full 90-min matches (keep meaningful >=8m spans, or any span in short synthetic fixtures)
+        is_full_match_span = match_max_t >= 3600.0
+        if is_full_match_span and (pre_m < 8.0 or post_m < 8.0):
+            continue
+        # Anchor to first impactful team event within 5 minutes after substitution (or sub_t + 20s)
+        sub_tid = int(sub["team_id"])
+        anchor_ev = next(
+            (
+                ev for ev in events
+                if int(ev.get("teamId") or -1) == sub_tid
+                and sub_t <= _ev_sec(ev) <= (sub_t + 300.0)
+                and (
+                    str((ev.get("type") or {}).get("displayName", "")) in _SHOT_TYPES
+                    or "KeyPass" in _ev_quals(ev)
+                    or (
+                        str((ev.get("type") or {}).get("displayName", "")) == "Pass"
+                        and _is_progressive_pass(ev, _ev_quals(ev), str((ev.get("outcomeType") or {}).get("displayName", "")))
+                    )
+                )
+            ),
+            None,
+        )
+        t_sub_climax = _ev_sec(anchor_ev) if anchor_ev is not None else min(clip_hi, sub_t + 20.0)
+        if not (_in_bounds(sub_t) or _in_bounds(t_sub_climax)):
+            continue
+        t_sub_climax = max(clip_lo, min(clip_hi, t_sub_climax))
+        impact_mag = abs(float(sub["delta_shots_per_15m"])) * 2.0 + abs(float(sub["delta_progressive_per_15m"]))
+        period_val = 2 if sub["minute"] >= 45 else 1
+        raw_cands.append({
+            "consequence_type": "POST_SUB_TURNING_POINT",
+            "base_score": float(CLIMAX_CONSEQUENCE_WEIGHTS["POST_SUB_TURNING_POINT"]),
+            "followup_bonus": round(min(9.0, impact_mag), 2),
+            "t_climax": round(t_sub_climax, 1),
+            "period": period_val,
+            "team_id": sub_tid,
+            "team_short": sub["team_short"],
+            "team_name": sub["team_name"],
+            "climax_player_id": sub.get("player_on_id"),
+            "climax_player_name": sub["player_on_name"],
+            "climax_event_type": "SubstitutionImpact",
+            "headline": (
+                f"{sub['team_name']} {sub['minute']}' sub shift ({sub['player_on_name']} for {sub['player_off_name']}): "
+                f"{sub['delta_progressive_per_15m']:+.1f} prog passes/15m, {sub['delta_shots_per_15m']:+.1f} shots/15m"
+            ),
+            "concepts": ["POST_SUB_TURNING_POINT", "HALFTIME_ADJUSTMENT" if sub.get("is_halftime") else "IN_GAME_ADJUSTMENT"],
+            "extra_meta": {
+                "substitution": sub,
+                "pre_sub_team_stats": sub["pre_sub_team_stats"],
+                "post_sub_team_stats": sub["post_sub_team_stats"],
+                "delta_shots_per_15m": sub["delta_shots_per_15m"],
+                "delta_progressive_per_15m": sub["delta_progressive_per_15m"],
+                "delta_pass_accuracy_pct": sub["delta_pass_accuracy_pct"],
+            },
+        })
+
+    # Inject high-value tactical_detectors.py timestamps (overload_to_isolates, line_breaking_passes, third_man_runs, cut_backs)
+    for de in det_events:
+        t_d = float(de["t_sec"])
+        if not _in_bounds(t_d):
+            continue
+        c_tag = de["concept"]
+        if c_tag == "CUT_BACK":
+            c_type = "BIG_CHANCE_OR_CUTBACK"
+        elif c_tag in ("OVERLOAD_TO_ISOLATE", "LINE_BREAKING_PASS", "THIRD_MAN_RUN", "PRESSING_TRIGGER"):
+            c_type = "RECURRING_ZONE_TURNOVER_OR_OVERLOAD"
+        else:
+            continue
+        tm_s = de["team"] or prof_bundle["home_team"]["short"]
+        tm_match = next((tm for tm in team_meta_by_id.values() if tm["short"] == tm_s), prof_bundle["home_team"])
+        raw_cands.append({
+            "consequence_type": c_type,
+            "base_score": float(CLIMAX_CONSEQUENCE_WEIGHTS[c_type]),
+            "followup_bonus": 4.0,
+            "t_climax": round(t_d, 1),
+            "period": 1 if t_d < 2700.0 else 2,
+            "team_id": int(tm_match["team_id"]),
+            "team_short": tm_match["short"],
+            "team_name": tm_match["name"],
+            "climax_player_id": None,
+            "climax_player_name": tm_match["name"],
+            "climax_event_type": c_tag,
+            "headline": f"{tm_match['name']} {c_tag.replace('_', ' ').title()} at {_fmt_clock(t_d)}",
+            "concepts": [c_tag],
+            "extra_meta": {"detector_event": de["raw"]},
+        })
+
+    # Fallback ONLY if a tiny bounded clip has zero climax events at all
+    if not raw_cands:
+        in_ev = [e for e in events if _in_bounds(_ev_sec(e)) and e.get("isTouch") and int(e.get("teamId") or -1) in team_shorts]
+        if in_ev:
+            ev_last = in_ev[-1]
+            tid = int(ev_last["teamId"])
+            raw_cands.append({
+                "consequence_type": "TACTICAL_SEQUENCE_FALLBACK",
+                "base_score": float(CLIMAX_CONSEQUENCE_WEIGHTS["TACTICAL_SEQUENCE_FALLBACK"]),
+                "followup_bonus": 0.0,
+                "t_climax": round(_ev_sec(ev_last), 1),
+                "period": int((ev_last.get("period") or {}).get("value") or 1),
+                "team_id": tid,
+                "team_short": team_shorts[tid],
+                "team_name": team_meta_by_id[tid]["name"],
+                "climax_player_id": int(ev_last["playerId"]) if ev_last.get("playerId") is not None else None,
+                "climax_player_name": profiles_map.get(str(ev_last.get("playerId")), {}).get("name", team_meta_by_id[tid]["name"]),
+                "climax_event_type": str((ev_last.get("type") or {}).get("displayName", "")),
+                "headline": f"{team_meta_by_id[tid]['name']} possession sequence at {_fmt_clock(_ev_sec(ev_last))}",
+                "concepts": ["POSSESSION_SEQUENCE"],
+                "extra_meta": {},
+            })
+
+    # Sort highest consequence first, then deduplicate within 14s while absorbing secondary concept tags
+    raw_cands.sort(key=lambda c: (c["base_score"] + c["followup_bonus"], c["base_score"], -c["t_climax"]), reverse=True)
+    deduped: List[Dict[str, Any]] = []
+    for cand in raw_cands:
+        merged_into = next(
+            (ex for ex in deduped if ex["period"] == cand["period"] and abs(ex["t_climax"] - cand["t_climax"]) <= 14.0),
+            None,
+        )
+        if merged_into is not None:
+            for tag in cand["concepts"]:
+                if tag not in merged_into["concepts"]:
+                    merged_into["concepts"].append(tag)
+            if cand["consequence_type"] == "POST_SUB_TURNING_POINT" and "substitution" not in merged_into["extra_meta"]:
+                merged_into["extra_meta"].update(cand["extra_meta"])
+            continue
+        deduped.append(cand)
+
+    # Trace backward 15-25s causal chain + attach overlapping detector concepts + optional uncut shot snap
+    vid_dur: Optional[float] = None
+    if video_path is not None and Path(video_path).is_file():
+        cap = cv2.VideoCapture(str(video_path))
+        if cap.isOpened():
+            v_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            vid_dur = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / max(1.0, v_fps)
+        cap.release()
+
+    windows_out: List[Dict[str, Any]] = []
+    for cand in deduped:
+        traced = _trace_backward_causal_chain(
+            events=events,
+            t_climax=cand["t_climax"],
+            period_val=cand["period"],
+            team_shorts=team_shorts,
+            profiles_map=profiles_map,
+            clip_lo=clip_lo,
+            clip_hi=clip_hi,
+        )
+        t_setup = traced["t_setup"]
+        t_climax = traced["t_climax"]
+
+        verified_concepts = list(dict.fromkeys(cand["concepts"]))
+        det_hits = [
+            de for de in det_events
+            if (t_setup - 2.0) <= float(de["t_sec"]) <= (t_climax + 2.0)
+        ]
+        for dh in det_hits:
+            if dh["concept"] not in verified_concepts:
+                verified_concepts.append(dh["concept"])
+
+        det_bonus = 8.0 if det_hits else 0.0
+        chain_bonus = 5.0 if len(traced["causal_chain"]) >= 3 else 0.0
+        total_score = round(cand["base_score"] + cand["followup_bonus"] + det_bonus + chain_bonus, 2)
+
+        # Featured players inside the causal chain
+        tcounts = dict(traced["touch_counts"])
+        if cand.get("climax_player_id") is not None:
+            cpid = int(cand["climax_player_id"])
+            tcounts[cpid] = tcounts.get(cpid, 0) + 3
+        feat_pids = [pid for pid, _ in sorted(tcounts.items(), key=lambda kv: -kv[1])[:4] if str(pid) in profiles_map]
+        featured_players = [
+            {
+                "player_id": int(pid),
+                "name": profiles_map[str(pid)]["name"],
+                "team_short": profiles_map[str(pid)]["team_short"],
+                "shirt_no": profiles_map[str(pid)]["shirt_no"],
+                "pass_accuracy_pct": profiles_map[str(pid)]["pass_accuracy_pct"],
+                "long_ball_summary": profiles_map[str(pid)]["long_ball_summary"],
+                "turnovers": profiles_map[str(pid)]["turnovers"],
+                "pressing_recoveries": profiles_map[str(pid)]["pressing_recoveries"],
+                "goals": profiles_map[str(pid)]["goals"],
+                "shots": profiles_map[str(pid)]["shots"],
+                "gk_saves": profiles_map[str(pid)]["gk_saves"],
+            }
+            for pid in feat_pids
+        ]
+        receipts = _build_receipt_clips(feat_pids, profiles_map, t_setup, t_climax, max_receipts=2)
+
+        shot_check = None
+        if vid_dur is not None and video_path is not None:
+            v0 = float(video_start_sec)
+            v1 = v0 + vid_dur
+            if t_climax >= v0 and t_setup <= v1:
+                rel0 = max(0.0, t_setup - v0)
+                rel1 = min(vid_dur, t_climax - v0)
+                if rel1 > rel0 + 1.0:
+                    shot_check = scan_uncut_wide_shot(video_path, rel0, rel1, min_turf_ratio=min_turf_ratio)
+                    if shot_check.get("trimmed_start_sec") is not None and shot_check.get("trimmed_end_sec") is not None:
+                        snapped_setup = round(v0 + float(shot_check["trimmed_start_sec"]), 1)
+                        snapped_climax = round(v0 + float(shot_check["trimmed_end_sec"]), 1)
+                        if snapped_climax > snapped_setup + 4.0:
+                            t_setup = snapped_setup
+                            t_climax = snapped_climax
+
+        win_obj: Dict[str, Any] = {
+            "consequence_type": cand["consequence_type"],
+            "base_score": cand["base_score"],
+            "total_score": total_score,
+            "period": cand["period"],
+            "team_short": cand["team_short"],
+            "team_name": cand["team_name"],
+            "climax_player_id": cand["climax_player_id"],
+            "climax_player_name": cand["climax_player_name"],
+            "climax_event_type": cand["climax_event_type"],
+            "headline": cand["headline"],
+            "t_setup": round(t_setup, 1),
+            "t_decision": traced["t_decision"],
+            "t_climax": round(t_climax, 1),
+            "setup_clock": _fmt_clock(t_setup),
+            "decision_clock": traced["decision_clock"],
+            "climax_clock": _fmt_clock(t_climax),
+            "clock_range": f"{_fmt_clock(t_setup)}-{_fmt_clock(t_climax)}",
+            "duration_sec": round(max(0.0, t_climax - t_setup), 1),
+            "decision_event_type": traced["decision_event_type"],
+            "verified_concepts": verified_concepts,
+            "causal_chain": traced["causal_chain"],
+            "featured_players": featured_players,
+            "receipt_clips": receipts,
+            "shot_check": shot_check,
+        }
+        if cand["extra_meta"]:
+            win_obj["consequence_details"] = cand["extra_meta"]
+        windows_out.append(win_obj)
+
+    windows_out.sort(key=lambda w: (w["total_score"], w["base_score"], -w["t_climax"]), reverse=True)
+    selected = windows_out[: max(1, int(max_windows))]
+    for rank_i, w in enumerate(selected, 1):
+        w["rank"] = rank_i
+        w["window_id"] = f"climax_{rank_i:02d}_{w['consequence_type'].lower()}"
+    return selected
+
+
+def cluster_recurring_tactical_themes(
+    climax_windows: Sequence[Dict[str, Any]],
+    team_summary: Dict[str, Dict[str, Any]],
+    profiles_bundle: Dict[str, Any],
+    substitutions: Sequence[Dict[str, Any]],
+    tactical_detections: Optional[Dict[str, Any]] = None,
+    min_themes: int = 3,
+    max_themes: int = 5,
+) -> List[Dict[str, Any]]:
+    """
+    Milestone U2 Recurring Tactical Theme Clusterer:
+    Groups climax-first windows + `tactical_detectors.py` detections + WhoScored team/sub
+    stats into 3-5 cohesive, zero-hardcoding match themes, each carrying exact supporting
+    clips, `verified_concepts`, and `whoscored_proof_stats`.
+    """
+    h = team_summary["home"]
+    a = team_summary["away"]
+    det = tactical_detections if isinstance(tactical_detections, dict) else {}
+    d1 = det.get("detector_1_marking_and_compactness") or det.get("detector_1_marking_compactness") or {}
+    d2 = det.get("detector_2_rotations_drops_and_pinning") or det.get("detector_2_rotations_drops_pinning") or {}
+    d3 = det.get("detector_3_lanes_superiorities_and_line_breaks") or det.get("detector_3_lanes_superiorities_line_breaks") or {}
+    d4 = det.get("detector_4_pressing_triggers_shadows_and_third_man") or det.get("detector_4_pressing_triggers_shadows_third_man") or {}
+    d5 = det.get("detector_5_transitions_rest_defense_and_box") or det.get("detector_5_transitions_rest_defense_box") or {}
+
+    def _clip_ref(w: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "window_id": w["window_id"],
+            "consequence_type": w["consequence_type"],
+            "score": w["total_score"],
+            "t_setup": w["t_setup"],
+            "t_decision": w["t_decision"],
+            "t_climax": w["t_climax"],
+            "clock_range": w["clock_range"],
+            "headline": w["headline"],
+        }
+
+    # Build the 5 universal tactical theme families dynamically from match data
+    candidate_themes: List[Dict[str, Any]] = []
+
+    # Theme 1: Vertical Threat, High Line & Finishing / GK Efficiency
+    fin_clips = [
+        w for w in climax_windows
+        if w["consequence_type"] in ("GOAL", "SHOT_ON_TARGET_OR_SAVE", "BIG_CHANCE_OR_CUTBACK")
+        or any(c in w["verified_concepts"] for c in ("GOAL", "SHOT_ON_TARGET", "GK_SAVE", "HIGH_LINE_OFFSIDE_TRAP", "THIRD_MAN_RUN"))
+    ]
+    fin_concepts = list(dict.fromkeys(
+        [c for w in fin_clips for c in w["verified_concepts"]]
+        + (["HIGH_LINE_OFFSIDE_TRAP"] if d5.get("high_line_offside_traps") else [])
+        + (["THIRD_MAN_RUN"] if d4.get("third_man_runs") else [])
+        + (["SECOND_BALL_BATTLE"] if d5.get("second_ball_battles") else [])
+    ))
+    if not fin_concepts and (h["shots"] + a["shots"] > 0):
+        fin_concepts = ["SHOT_EFFICIENCY"]
+    fin_leader = h if (h["goals"], h["shots_on_target"]) >= (a["goals"], a["shots_on_target"]) else a
+    fin_opp = a if fin_leader is h else h
+    fin_score = sum(w["total_score"] for w in fin_clips[:3]) + len(d5.get("high_line_offside_traps") or []) * 4.0 + len(d4.get("third_man_runs") or []) * 8.0
+    candidate_themes.append({
+        "theme_id": "theme_vertical_finishing_and_high_line",
+        "theme_family": "vertical_runs_and_finishing_efficiency",
+        "title": f"{fin_leader['team_name']} Finishing Edge vs. {fin_opp['team_name']} Box Resistance",
+        "summary": (
+            f"{h['team_name']} ({h['goals']} goals, {h['shots']} shots, {h['shots_on_target']} on target) vs. "
+            f"{a['team_name']} ({a['goals']} goals, {a['shots']} shots, {a['shots_on_target']} on target) "
+            f"with {h['gk_saves'] + a['gk_saves']} combined goalkeeper saves."
+        ),
+        "priority_score": round(fin_score, 2),
+        "supporting_clips": [_clip_ref(w) for w in fin_clips[:4]],
+        "verified_concepts": fin_concepts,
+        "whoscored_proof_stats": {
+            "home_team": h["team_name"],
+            "away_team": a["team_name"],
+            "scoreline": f"{h['goals']}-{a['goals']}",
+            "home_shots_on_target": f"{h['shots_on_target']}/{h['shots']}",
+            "away_shots_on_target": f"{a['shots_on_target']}/{a['shots']}",
+            "home_gk_saves": h["gk_saves"],
+            "away_gk_saves": a["gk_saves"],
+            "high_line_events": len(d5.get("high_line_offside_traps") or []),
+            "third_man_runs": len(d4.get("third_man_runs") or []),
+        },
+        "_has_evidence": bool(fin_clips or (h["goals"] + a["goals"] + h["shots_on_target"] + a["shots_on_target"]) > 0),
+    })
+
+    # Theme 2: High Press Triggers & Final-Third Turnovers
+    press_clips = [
+        w for w in climax_windows
+        if w["consequence_type"] == "HIGH_TURNOVER_FINAL_THIRD"
+        or any(c in w["verified_concepts"] for c in ("HIGH_TURNOVER_FINAL_THIRD", "PRESSING_TRIGGER", "COVER_SHADOW", "REST_DEFENSE"))
+    ]
+    press_concepts = list(dict.fromkeys(
+        [c for w in press_clips for c in w["verified_concepts"]]
+        + (["PRESSING_TRIGGER"] if d4.get("pressing_triggers") else [])
+        + (["COVER_SHADOW"] if d4.get("cover_shadows") else [])
+        + (["REST_DEFENSE"] if d5.get("rest_defenses") else [])
+    ))
+    if not press_concepts:
+        press_concepts = ["PRESSING_RECOVERIES"]
+    press_leader, press_opp = (h, a) if h["pressing_recoveries"] >= a["pressing_recoveries"] else (a, h)
+    press_score = sum(w["total_score"] for w in press_clips[:3]) + len(d4.get("pressing_triggers") or []) * 10.0 + len(d5.get("rest_defenses") or []) * 4.0 + (20.0 if press_leader["pressing_recoveries"] > 0 else 0.0)
+    candidate_themes.append({
+        "theme_id": "theme_high_press_and_turnovers",
+        "theme_family": "high_press_and_turnovers",
+        "title": f"{press_leader['team_name']} Pressing Traps & Final-Third Turnovers",
+        "summary": (
+            f"{press_leader['team_name']} recorded {press_leader['pressing_recoveries']} pressing recoveries "
+            f"against {press_opp['team_name']}'s {press_opp['turnovers']} turnovers and "
+            f"{press_opp['long_ball_loss_pct']:.0f}% long-ball loss rate."
+        ),
+        "priority_score": round(press_score, 2),
+        "supporting_clips": [_clip_ref(w) for w in press_clips[:4]],
+        "verified_concepts": press_concepts,
+        "whoscored_proof_stats": {
+            "press_leader": press_leader["team_name"],
+            "leader_pressing_recoveries": press_leader["pressing_recoveries"],
+            "opponent_pressing_recoveries": press_opp["pressing_recoveries"],
+            "opponent_turnovers": press_opp["turnovers"],
+            "opponent_long_ball_loss_pct": press_opp["long_ball_loss_pct"],
+            "pressing_triggers_detected": len(d4.get("pressing_triggers") or []),
+            "rest_defense_transitions": len(d5.get("rest_defenses") or []),
+        },
+        "_has_evidence": bool(press_clips or d4.get("pressing_triggers") or (h["pressing_recoveries"] + a["pressing_recoveries"]) > 0),
+    })
+
+    # Theme 3: Overload-to-Isolate Flank Switches & Cut-Backs
+    flank_clips = [
+        w for w in climax_windows
+        if w["consequence_type"] in ("RECURRING_ZONE_TURNOVER_OR_OVERLOAD", "BIG_CHANCE_OR_CUTBACK")
+        or any(c in w["verified_concepts"] for c in ("OVERLOAD_TO_ISOLATE", "OVERLOAD_SWITCH", "CUT_BACK", "PINNING", "POSITIONAL_PERMUTATION"))
+    ]
+    flank_concepts = list(dict.fromkeys(
+        [c for w in flank_clips for c in w["verified_concepts"]]
+        + (["OVERLOAD_TO_ISOLATE"] if d3.get("overload_to_isolates") else [])
+        + (["PINNING"] if d2.get("pinnings") else [])
+        + (["POSITIONAL_PERMUTATION"] if d2.get("positional_permutations") else [])
+        + (["CUT_BACK"] if d5.get("cut_backs") else [])
+    ))
+    if not flank_concepts:
+        flank_concepts = ["FLANK_PROGRESSION"]
+    flank_leader = h if h["progressive_passes"] >= a["progressive_passes"] else a
+    flank_score = (
+        sum(w["total_score"] for w in flank_clips[:3])
+        + len(d3.get("overload_to_isolates") or []) * 5.0
+        + len(d2.get("pinnings") or []) * 2.0
+        + len(d5.get("cut_backs") or []) * 12.0
+        + (15.0 if (h["progressive_passes"] + a["progressive_passes"]) > 0 else 0.0)
+    )
+    candidate_themes.append({
+        "theme_id": "theme_overload_to_isolate_flanks",
+        "theme_family": "flank_overloads_and_switches",
+        "title": f"{flank_leader['team_name']} Overload-to-Isolate Switches & Wide Rotations",
+        "summary": (
+            f"{flank_leader['team_name']} drove {flank_leader['progressive_passes']} progressive passes "
+            f"({flank_leader['possession_pct']:.0f}% possession) targeting wide switches and weak-side isolations."
+        ),
+        "priority_score": round(flank_score, 2),
+        "supporting_clips": [_clip_ref(w) for w in flank_clips[:4]],
+        "verified_concepts": flank_concepts,
+        "whoscored_proof_stats": {
+            "leader_team": flank_leader["team_name"],
+            "home_progressive_passes": h["progressive_passes"],
+            "away_progressive_passes": a["progressive_passes"],
+            "overload_to_isolates_detected": len(d3.get("overload_to_isolates") or []),
+            "pinnings_detected": len(d2.get("pinnings") or []),
+            "permutations_detected": len(d2.get("positional_permutations") or []),
+            "cut_backs_detected": len(d5.get("cut_backs") or []),
+        },
+        "_has_evidence": bool(flank_clips or d3.get("overload_to_isolates") or d2.get("pinnings") or (h["progressive_passes"] + a["progressive_passes"]) > 0),
+    })
+
+    # Theme 4: Midfield Marking Battle & Line-Breaking Progression
+    mid_clips = [
+        w for w in climax_windows
+        if any(c in w["verified_concepts"] for c in ("MAN_MARKING", "BETWEEN_THE_LINES", "LINE_BREAKING_PASS", "PIVOT_DROP", "NUMERICAL_SUPERIORITY", "RECURRING_ZONE_TURNOVER"))
+    ]
+    d1_teams = d1.get("teams") or {}
+    has_man_mark = any(v.get("defensive_scheme") == "MAN_MARKING" for v in d1_teams.values())
+    mid_concepts = list(dict.fromkeys(
+        [c for w in mid_clips for c in w["verified_concepts"]]
+        + (["MAN_MARKING"] if has_man_mark or d1.get("man_marking_pairs") else ["ZONAL_BLOCK"] if d1_teams else [])
+        + (["BETWEEN_THE_LINES"] if d3.get("between_the_lines") else [])
+        + (["LINE_BREAKING_PASS"] if d3.get("line_breaking_passes") else [])
+        + (["PIVOT_DROP"] if d2.get("pivot_drops") else [])
+        + (["NUMERICAL_SUPERIORITY"] if d3.get("numerical_superiorities") else [])
+    ))
+    if not mid_concepts:
+        mid_concepts = ["MIDFIELD_CONTROL"]
+    ctrl_leader = h if h["pass_accuracy_pct"] >= a["pass_accuracy_pct"] else a
+    mid_score = (
+        sum(w["total_score"] for w in mid_clips[:3])
+        + len(d1.get("man_marking_pairs") or []) * 4.0
+        + len(d3.get("line_breaking_passes") or []) * 12.0
+        + len(d3.get("between_the_lines") or []) * 0.5
+        + len(d2.get("pivot_drops") or []) * 4.0
+        + (18.0 if (h["passes_attempted"] + a["passes_attempted"]) > 0 else 0.0)
+    )
+    candidate_themes.append({
+        "theme_id": "theme_midfield_marking_and_line_breaks",
+        "theme_family": "midfield_marking_and_line_breaks",
+        "title": f"{'Man-Marking' if has_man_mark else 'Central'} Midfield Battle & Line-Breaking Progression",
+        "summary": (
+            f"{ctrl_leader['team_name']} led pass accuracy at {ctrl_leader['pass_accuracy_pct']:.1f}% "
+            f"({h['team_name']} {h['possession_pct']:.0f}% vs. {a['team_name']} {a['possession_pct']:.0f}% possession) "
+            f"while probing central pockets between the lines."
+        ),
+        "priority_score": round(mid_score, 2),
+        "supporting_clips": [_clip_ref(w) for w in (mid_clips[:4] if mid_clips else climax_windows[:2])],
+        "verified_concepts": mid_concepts,
+        "whoscored_proof_stats": {
+            "home_pass_accuracy_pct": h["pass_accuracy_pct"],
+            "away_pass_accuracy_pct": a["pass_accuracy_pct"],
+            "home_possession_pct": h["possession_pct"],
+            "away_possession_pct": a["possession_pct"],
+            "man_marking_pairs": len(d1.get("man_marking_pairs") or []),
+            "between_the_lines_events": len(d3.get("between_the_lines") or []),
+            "line_breaking_passes": len(d3.get("line_breaking_passes") or []),
+            "pivot_drops": len(d2.get("pivot_drops") or []),
+        },
+        "_has_evidence": bool(mid_clips or d1.get("man_marking_pairs") or d3.get("between_the_lines") or (h["passes_attempted"] + a["passes_attempted"]) > 0),
+    })
+
+    # Theme 5: Coaching Substitution Turning Point
+    sub_clips = [w for w in climax_windows if w["consequence_type"] == "POST_SUB_TURNING_POINT"]
+    meaningful_subs = [
+        s for s in substitutions
+        if float(s["pre_sub_team_stats"]["minutes_span"]) >= 8.0 and float(s["post_sub_team_stats"]["minutes_span"]) >= 8.0
+    ] or list(substitutions)
+    if meaningful_subs:
+        best_sub = max(
+            meaningful_subs,
+            key=lambda s: abs(float(s["delta_shots_per_15m"])) * 2.0 + abs(float(s["delta_progressive_per_15m"])),
+        )
+        post_sub_climax_clips = [
+            _clip_ref(w) for w in climax_windows
+            if w["consequence_type"] == "POST_SUB_TURNING_POINT" or float(w["t_climax"]) >= float(best_sub["t_sec"])
+        ]
+        if not post_sub_climax_clips:
+            sub_t = float(best_sub["t_sec"])
+            post_sub_climax_clips = [{
+                "window_id": f"climax_sub_{best_sub['minute']}m",
+                "consequence_type": "POST_SUB_TURNING_POINT",
+                "score": float(CLIMAX_CONSEQUENCE_WEIGHTS["POST_SUB_TURNING_POINT"]),
+                "t_setup": round(max(0.0, sub_t), 1),
+                "t_decision": round(sub_t + 10.0, 1),
+                "t_climax": round(sub_t + 20.0, 1),
+                "clock_range": f"{_fmt_clock(sub_t)}-{_fmt_clock(sub_t + 20.0)}",
+                "headline": (
+                    f"{best_sub['team_name']} {best_sub['minute']}' sub shift "
+                    f"({best_sub['player_on_name']} for {best_sub['player_off_name']})"
+                ),
+            }]
+        sub_score = (
+            sum(w["total_score"] for w in sub_clips[:2])
+            + 35.0
+            + abs(float(best_sub["delta_shots_per_15m"])) * 10.0
+            + abs(float(best_sub["delta_progressive_per_15m"])) * 5.0
+        )
+        candidate_themes.append({
+            "theme_id": f"theme_coaching_sub_turning_point_{best_sub['minute']}m",
+            "theme_family": "coaching_sub_turning_point",
+            "title": f"{best_sub['team_name']}'s {best_sub['minute']}' Coaching Sub Shift ({best_sub['player_on_name']} On)",
+            "summary": (
+                f"Bringing on {best_sub['player_on_name']} for {best_sub['player_off_name']} at {best_sub['clock']} "
+                f"shifted {best_sub['team_name']}'s progressive passes by {best_sub['delta_progressive_per_15m']:+.1f}/15m "
+                f"and shots by {best_sub['delta_shots_per_15m']:+.1f}/15m."
+            ),
+            "priority_score": round(sub_score, 2),
+            "supporting_clips": post_sub_climax_clips[:3],
+            "verified_concepts": ["POST_SUB_TURNING_POINT", "HALFTIME_ADJUSTMENT" if best_sub.get("is_halftime") else "IN_GAME_ADJUSTMENT"],
+            "whoscored_proof_stats": {
+                "minute": best_sub["minute"],
+                "team_name": best_sub["team_name"],
+                "player_on": best_sub["player_on_name"],
+                "player_off": best_sub["player_off_name"],
+                "pre_sub_team_stats": best_sub["pre_sub_team_stats"],
+                "post_sub_team_stats": best_sub["post_sub_team_stats"],
+                "delta_shots_per_15m": best_sub["delta_shots_per_15m"],
+                "delta_progressive_per_15m": best_sub["delta_progressive_per_15m"],
+                "delta_pass_accuracy_pct": best_sub["delta_pass_accuracy_pct"],
+            },
+            "_has_evidence": True,
+        })
+
+    # Keep evidenced themes sorted by priority; guarantee 3..5 cohesive themes when available
+    evidenced = [t for t in candidate_themes if t.pop("_has_evidence", False)]
+    evidenced.sort(key=lambda t: t["priority_score"], reverse=True)
+    # Ensure every selected theme has at least 1 supporting clip if climax_windows exist
+    for idx_t, t in enumerate(evidenced):
+        if not t["supporting_clips"] and climax_windows:
+            t["supporting_clips"] = [_clip_ref(climax_windows[idx_t % len(climax_windows)])]
+
+    n_keep = max(int(min_themes), min(int(max_themes), len(evidenced)))
+    selected = evidenced[:n_keep]
+    for rank_i, t in enumerate(selected, 1):
+        t["rank"] = rank_i
+    return selected
+
+
+def export_match_tactical_dna(
+    ws_json_path: Path | Dict[str, Any],
+    out_path: Optional[Path] = None,
+    tactical_detections_path: Optional[Path | Dict[str, Any]] = None,
+    video_path: Optional[Path] = None,
+    clip_start_sec: Optional[float] = None,
+    clip_end_sec: Optional[float] = None,
+    video_start_sec: float = 0.0,
+    max_windows: int = 8,
+    min_turf_ratio: float = 0.35,
+) -> Dict[str, Any]:
+    """
+    Milestone U2 Orchestrator:
+    Builds `match_tactical_dna.json` combining Climax-First Window Scoring (Goals +100,
+    Saves/SOT +75, Big Chances/Cut-Backs +65, Post-Sub Shifts +60, High Turnovers +55,
+    Recurring Zone Turnovers/Overloads +45) with backward 15-25s causal chain tracing and
+    3-5 Cohesive Recurring Tactical Themes. Works seamlessly on full 90-minute matches AND
+    bounded clip windows (`clip_start_sec`, `clip_end_sec`).
+    """
+    raw = (
+        json.loads(Path(ws_json_path).read_text(encoding="utf-8"))
+        if not isinstance(ws_json_path, dict)
+        else ws_json_path
+    )
+    det_data = (
+        json.loads(Path(tactical_detections_path).read_text(encoding="utf-8"))
+        if tactical_detections_path is not None and not isinstance(tactical_detections_path, dict) and Path(tactical_detections_path).is_file()
+        else (tactical_detections_path if isinstance(tactical_detections_path, dict) else None)
+    )
+    profiles = compute_match_player_profiles(raw)
+    team_summary = compute_team_comparison_summary(profiles)
+    substitutions = extract_substitutions_with_impact(raw, profiles)
+    paradox_hooks = detect_paradoxes_and_turning_points(raw, team_summary, profiles, substitutions=substitutions)
+
+    bounded = clip_start_sec is not None and clip_end_sec is not None
+    climax_windows = score_climax_windows(
+        ws_json_path=raw,
+        profiles=profiles,
+        substitutions=substitutions,
+        tactical_detections=det_data,
+        clip_start_sec=clip_start_sec,
+        clip_end_sec=clip_end_sec,
+        video_path=video_path,
+        video_start_sec=float(clip_start_sec if (bounded and video_start_sec == 0.0) else video_start_sec),
+        max_windows=max_windows,
+        min_turf_ratio=min_turf_ratio,
+    )
+    themes = cluster_recurring_tactical_themes(
+        climax_windows=climax_windows,
+        team_summary=team_summary,
+        profiles_bundle=profiles,
+        substitutions=substitutions,
+        tactical_detections=det_data,
+        min_themes=3,
+        max_themes=5,
+    )
+
+    dna: Dict[str, Any] = {
+        "schema_version": "1.0_climax_dna",
+        "mode": "bounded_clip" if bounded else "full_match_90m",
+        "metadata": {
+            "whoscored_json": str(ws_json_path) if not isinstance(ws_json_path, dict) else "in_memory",
+            "video_path": str(video_path) if video_path else None,
+            "clip_window_sec": [float(clip_start_sec), float(clip_end_sec)] if bounded else None,
+            "score": str(raw.get("score") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
+            "ht_score": str(raw.get("htScore") or f"{team_summary['home']['halftime_goals']} : {team_summary['away']['halftime_goals']}"),
+            "ft_score": str(raw.get("ftScore") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
+            "home_team": profiles["home_team"],
+            "away_team": profiles["away_team"],
+            "total_events_parsed": profiles["total_events_parsed"],
+            "players_count": profiles["players_count"],
+        },
+        "team_summary": team_summary,
+        "paradox_hooks": paradox_hooks,
+        "substitutions": substitutions,
+        "climax_windows": climax_windows,
+        "themes": themes,
+        "tactical_detections_summary": det_data.get("summary_counts") if isinstance(det_data, dict) else None,
+    }
+    if out_path is not None:
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(dna, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.info(
+            "[Match Tactical DNA] Saved %s | mode=%s | score=%s | climaxes=%d | themes=%d",
+            out_p,
+            dna["mode"],
+            dna["metadata"]["ft_score"],
+            len(climax_windows),
+            len(themes),
+        )
+    return dna
+
+
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Mine 90-min WhoScored JSON into match_dossier.json")
+    ap = argparse.ArgumentParser(description="Mine 90-min WhoScored JSON into match_dossier.json and/or match_tactical_dna.json")
     ap.add_argument("--whoscored", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--dna-out", default=None, help="Optional path to write Milestone U2 match_tactical_dna.json")
+    ap.add_argument("--tactical-detections", default=None, help="Optional path to universal_tactical_detections.json")
     ap.add_argument("--video", default=None)
     ap.add_argument("--clip-start-sec", type=float, default=None)
     ap.add_argument("--clip-end-sec", type=float, default=None)
@@ -1229,3 +2270,13 @@ if __name__ == "__main__":
         clip_end_sec=args.clip_end_sec,
         max_stories=args.max_stories,
     )
+    if args.dna_out:
+        export_match_tactical_dna(
+            ws_json_path=Path(args.whoscored),
+            out_path=Path(args.dna_out),
+            tactical_detections_path=Path(args.tactical_detections) if args.tactical_detections else None,
+            video_path=Path(args.video) if args.video else None,
+            clip_start_sec=args.clip_start_sec,
+            clip_end_sec=args.clip_end_sec,
+            max_windows=args.max_stories,
+        )

@@ -589,3 +589,14 @@
 - **Verification**:
   - `analyze_match_tactics()` ran on real El Clasico `tactical_timeline.json` in **`160.8 ms`** (`0` tokens) -> `output/screen_rec_171709_v13_prod/universal_tactical_detections.json`.
   - Added `tests/test_tactical_detectors.py` (`8/8` OK, including raw BGR frame `1939` + `1107` zero-ref-pin checks and zero-hardcoding check); `tests/test_daily_match_factory.py` (`1/1` OK); all 14 suites **`99/99` OK**.
+
+## Milestone U2: Climax-First 90-Minute Match DNA & Recurring Theme Clusterer
+- **Climax-First Window Scorer (`vision_pipeline/match_story_finder.py` -> `score_climax_windows`, `export_match_tactical_dna` -> `match_tactical_dna.json`)**:
+  - Scores full 90-minute WhoScored sequences and bounded clip windows (`--clip-start-sec`, `--clip-end-sec`) with identical universal zero-hardcoding consequence weights: **Goals (`+100`)**, **Shots on Target / GK Saves (`+75`, via `OppositeRelatedEvent`)**, **Big Chances / Cut-Backs (`+65`)**, **Post-Substitution Turning Points (`+60` with pre-sub vs. post-sub team stats)**, **High Turnovers in Final Third (`+55`)**, and **Recurring Zone Turnovers / Overloads (`+45`)**, cleanly suppressing dead midfield throw-ins.
+  - Reconstructs each climax's backward **`15–25s`** causal chain (`t_setup -> t_decision -> t_climax`), fuses overlapping `tactical_detectors.py` concepts into `verified_concepts`, and snaps windows onto continuous uncut wide shots via `SceneCutGuard` (`scan_uncut_wide_shot`) when video is provided.
+- **Recurring Tactical Theme Clusterer (`cluster_recurring_tactical_themes`)**:
+  - Dynamically groups climax clips + `tactical_detectors.py` detections (`detector_1..5`) + WhoScored team & substitution proof stats into **3–5 cohesive match themes** (`vertical_runs_and_finishing_efficiency`, `high_press_and_turnovers`, `flank_overloads_and_switches`, `midfield_marking_and_line_breaks`, `coaching_sub_turning_point`), each carrying chronologically aligned `supporting_clips`, `verified_concepts`, and `whoscored_proof_stats`.
+- **Verification**:
+  - Generated `output/screen_rec_171709_v13_prod/match_tactical_dna.json` (`mode=full_match_90m`, `score=1 : 2`, `8` climax windows led by all 3 real goals + key saves, `5` cohesive themes with fused `man_marking_pairs=16`, `between_the_lines=101`, and chronologically valid post-sub clips).
+  - Added `tests/test_match_tactical_dna.py` (`3/3` OK): zero-hardcoding audit, real 90-min + bounded clip (`660–743s`) verification, and an independent **second-match synthetic fixture** (`Arsenal FC 3-0 Inter Milan`) confirming exact consequence priority, zero dead-throw-in leakage, `15–25s` causal tracing, and `3–5` zero-leakage themes.
+  - Full 15-suite active regression: **`102/102` OK** (and `24/24` re-verified after detector-key & post-sub clip polish).
