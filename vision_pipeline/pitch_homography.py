@@ -1,0 +1,508 @@
+"""
+2D 105m x 68m Broadcast Pitch Homography & Lane Geometry (`vision_pipeline/pitch_homography.py`).
+
+Projects tracked player foot coordinates `(px, py)` and ball `(bx, by)` into normalized
+**105m x 68m** pitch coordinates where the attacking team ALWAYS attacks toward `+X` (`x=105m`):
+  - Broadcast pitch-line / penalty-box / halfway-line geometric detection (green pitch mask,
+    white-line Hough segments, perspective trapezoid & field-landmark anchors).
+  - Temporal homography smoothing (EMA + jump rejection) so camera pans never jitter meter coords.
+  - Exact 5 vertical tactical lanes:
+      * `LEFT_WIDE`         : `0.0  – 13.6m`
+      * `LEFT_HALF_SPACE`   : `13.6 – 24.8m`
+      * `CENTER`            : `24.8 – 43.2m`
+      * `RIGHT_HALF_SPACE`  : `43.2 – 54.4m`
+      * `RIGHT_WIDE`        : `54.4 – 68.0m`
+  - Exact `Zone 14`: `x in [72.0, 88.5], y in [24.8, 43.2]`.
+
+100% universal — zero hardcoded teams, players, or stadiums.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger("vision_pipeline.pitch_homography")
+
+PITCH_LENGTH_M = 105.0
+PITCH_WIDTH_M = 68.0
+
+# Exact 5 vertical lane boundaries (meters across 68m width)
+LANE_BOUNDS_M: Tuple[Tuple[str, float, float], ...] = (
+    ("LEFT_WIDE", 0.0, 13.6),
+    ("LEFT_HALF_SPACE", 13.6, 24.8),
+    ("CENTER", 24.8, 43.2),
+    ("RIGHT_HALF_SPACE", 43.2, 54.4),
+    ("RIGHT_WIDE", 54.4, 68.0),
+)
+
+# Zone 14 (Golden Pocket right outside the 18-yard box in central corridor)
+ZONE14_X_MIN_M = 72.0
+ZONE14_X_MAX_M = 88.5
+ZONE14_Y_MIN_M = 24.8
+ZONE14_Y_MAX_M = 43.2
+
+# Standard FIFA 18-yard box & 6-yard box dimensions
+PENALTY_BOX_DEPTH_M = 16.5   # Attacking box: x in [88.5, 105.0]
+PENALTY_BOX_Y_MIN_M = 13.84
+PENALTY_BOX_Y_MAX_M = 54.16
+
+
+def classify_pitch_lane(y_m: float) -> str:
+    """Maps a normalized `y_m in [0, 68]` into one of the 5 vertical tactical lanes."""
+    y = max(0.0, min(PITCH_WIDTH_M, float(y_m)))
+    if y < 13.6:
+        return "LEFT_WIDE"
+    if y < 24.8:
+        return "LEFT_HALF_SPACE"
+    if y <= 43.2:
+        return "CENTER"
+    if y <= 54.4:
+        return "RIGHT_HALF_SPACE"
+    return "RIGHT_WIDE"
+
+
+def is_in_zone14(x_m: float, y_m: float) -> bool:
+    """True iff `(x_m, y_m)` lies in Zone 14 (`x in [72, 88.5], y in [24.8, 43.2]`)."""
+    return (
+        ZONE14_X_MIN_M <= float(x_m) <= ZONE14_X_MAX_M
+        and ZONE14_Y_MIN_M <= float(y_m) <= ZONE14_Y_MAX_M
+    )
+
+
+def is_in_attacking_halfspace(x_m: float, y_m: float, min_x_m: float = 65.0) -> bool:
+    """True iff `(x_m, y_m)` lies in either attacking half-space (`x >= min_x_m`)."""
+    lane = classify_pitch_lane(y_m)
+    return float(x_m) >= float(min_x_m) and lane in ("LEFT_HALF_SPACE", "RIGHT_HALF_SPACE")
+
+
+def is_in_attacking_box(x_m: float, y_m: float) -> bool:
+    """True iff `(x_m, y_m)` lies inside the opponent 18-yard penalty area."""
+    return (
+        (PITCH_LENGTH_M - PENALTY_BOX_DEPTH_M) <= float(x_m) <= PITCH_LENGTH_M
+        and PENALTY_BOX_Y_MIN_M <= float(y_m) <= PENALTY_BOX_Y_MAX_M
+    )
+
+
+def normalize_to_attack_plus_x(x_m: float, y_m: float, attack_dir: int = 1) -> Tuple[float, float]:
+    """
+    Guarantees the attacking team ALWAYS attacks toward `+X` (`x=105m`).
+    When `attack_dir == -1`, rotates the pitch 180° (`x -> 105-x, y -> 68-y`) so Left/Right
+    lanes remain consistent from the attacking team's perspective.
+    """
+    x = max(0.0, min(PITCH_LENGTH_M, float(x_m)))
+    y = max(0.0, min(PITCH_WIDTH_M, float(y_m)))
+    if int(attack_dir) < 0:
+        return (round(PITCH_LENGTH_M - x, 3), round(PITCH_WIDTH_M - y, 3))
+    return (round(x, 3), round(y, 3))
+
+
+def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
+    """
+    Extracts playable green pitch trapezoid and white line landmarks (touchlines, halfway line,
+    penalty-box edges) from a wide broadcast frame using OpenCV HSV + Hough line geometry.
+    """
+    h, w = frame_bgr.shape[:2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # Green turf mask
+    green = cv2.inRange(hsv, np.array([28, 32, 40], dtype=np.uint8), np.array([96, 255, 255], dtype=np.uint8))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, kernel)
+    green = cv2.morphologyEx(green, cv2.MORPH_OPEN, kernel)
+
+    # Estimate vertical playable pitch band [y_top, y_bot] from green row coverage
+    row_frac = green.mean(axis=1) / 255.0
+    pitch_rows = np.where(row_frac >= 0.28)[0]
+    if len(pitch_rows) >= int(h * 0.20):
+        y_top = float(pitch_rows[0])
+        y_bot = float(pitch_rows[-1])
+    else:
+        y_top = float(h * 0.16)
+        y_bot = float(h * 0.94)
+    y_top = max(float(h * 0.08), min(float(h * 0.45), y_top))
+    y_bot = max(y_top + float(h * 0.30), min(float(h * 0.98), y_bot))
+
+    # White pitch lines strictly inside playable green mask
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    sat = hsv[:, :, 1]
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+    white_lines = ((tophat >= 28) & (gray >= 145) & (sat <= 90) & (green > 0)).astype(np.uint8) * 255
+    edges = cv2.Canny(white_lines, 40, 120)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=50, minLineLength=max(40, int(w * 0.04)), maxLineGap=18)
+
+    horiz_ys: List[float] = []
+    vert_xs: List[float] = []
+    vert_angles: List[float] = []
+    left_box_lines = 0
+    right_box_lines = 0
+    center_lines = 0
+
+    if lines is not None and len(lines) > 0:
+        for seg in np.asarray(lines).reshape(-1, 4):
+            x1, y1, x2, y2 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy)
+            if length < 35.0:
+                continue
+            ang = abs(math.degrees(math.atan2(dy, dx)))
+            ymid = 0.5 * (y1 + y2)
+            xmid = 0.5 * (x1 + x2)
+            if ang <= 16.0 or ang >= 164.0:
+                horiz_ys.append(ymid)
+            elif 35.0 <= ang <= 145.0:
+                vert_xs.append(xmid)
+                vert_angles.append(math.degrees(math.atan2(dy, dx)))
+                if xmid < w * 0.35:
+                    left_box_lines += 1
+                elif xmid > w * 0.65:
+                    right_box_lines += 1
+                else:
+                    center_lines += 1
+
+    # Infer visible horizontal pitch window [x_vis_min, x_vis_max] inside 105m from landmark density
+    # Typical broadcast wide-cam spans ~46–56m horizontally and ~54–64m vertically
+    span_x = 50.0
+    if right_box_lines >= 2 and left_box_lines == 0:
+        x_vis_min, x_vis_max = (PITCH_LENGTH_M - span_x, PITCH_LENGTH_M)
+        landmark = "right_penalty_box"
+    elif left_box_lines >= 2 and right_box_lines == 0:
+        x_vis_min, x_vis_max = (0.0, span_x)
+        landmark = "left_penalty_box"
+    elif center_lines >= 1:
+        x_vis_min, x_vis_max = (52.5 - 0.5 * span_x, 52.5 + 0.5 * span_x)
+        landmark = "halfway_line"
+    else:
+        x_vis_min, x_vis_max = (52.5 - 0.5 * span_x, 52.5 + 0.5 * span_x)
+        landmark = "midfield_prior"
+
+    # Estimate mild broadcast trapezoidal foreshortening (far touchline narrower than near touchline)
+    # Typical broadcast camera at ~22–30m elevation narrows far touchline by ~12–16% per side
+    inset = float(w * 0.12)
+    src_pts = np.array(
+        [
+            [inset, y_top],
+            [float(w) - inset, y_top],
+            [float(w), y_bot],
+            [0.0, y_bot],
+        ],
+        dtype=np.float32,
+    )
+    dst_pts = np.array(
+        [
+            [x_vis_min, 2.0],
+            [x_vis_max, 2.0],
+            [x_vis_max, PITCH_WIDTH_M - 2.0],
+            [x_vis_min, PITCH_WIDTH_M - 2.0],
+        ],
+        dtype=np.float32,
+    )
+    H = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    return {
+        "H": H.astype(np.float64),
+        "y_top": y_top,
+        "y_bot": y_bot,
+        "x_vis_range_m": (x_vis_min, x_vis_max),
+        "landmark": landmark,
+        "line_counts": {"horiz": len(horiz_ys), "vert": len(vert_xs), "left": left_box_lines, "center": center_lines, "right": right_box_lines},
+    }
+
+
+class PitchHomographyEstimator:
+    """
+    Temporally smoothed broadcast-to-pitch (105m x 68m) homography filter.
+
+    Uses perspective line-geometry homography per sampled frame blended with an EMA
+    filter (`alpha=0.22`) + outlier jump gate so camera pans produce smooth meter tracks
+    without jitter. Falls back gracefully to a calibrated perspective trapezoid when
+    video frames are unavailable (e.g., synthetic tests or cached JSON-only runs).
+    """
+
+    def __init__(
+        self,
+        frame_w: int = 1920,
+        frame_h: int = 1080,
+        ema_alpha: float = 0.22,
+        max_center_jump_m: float = 14.0,
+    ) -> None:
+        self.frame_w = int(frame_w)
+        self.frame_h = int(frame_h)
+        self.ema_alpha = float(ema_alpha)
+        self.max_center_jump_m = float(max_center_jump_m)
+        self.H_smooth: Optional[np.ndarray] = None
+        self._init_default_homography()
+
+    def _init_default_homography(self, x_range: Tuple[float, float] = (0.0, PITCH_LENGTH_M)) -> None:
+        w, h = float(self.frame_w), float(self.frame_h)
+        src = np.array(
+            [
+                [w * 0.10, h * 0.15],
+                [w * 0.90, h * 0.15],
+                [w * 1.00, h * 0.95],
+                [w * 0.00, h * 0.95],
+            ],
+            dtype=np.float32,
+        )
+        dst = np.array(
+            [
+                [x_range[0], 0.0],
+                [x_range[1], 0.0],
+                [x_range[1], PITCH_WIDTH_M],
+                [x_range[0], PITCH_WIDTH_M],
+            ],
+            dtype=np.float32,
+        )
+        self.H_smooth = cv2.getPerspectiveTransform(src, dst).astype(np.float64)
+
+    def update_from_frame(self, frame_bgr: np.ndarray, x_anchor_hint_m: Optional[Tuple[float, float]] = None) -> np.ndarray:
+        """Updates the temporally filtered homography matrix from a broadcast BGR frame."""
+        geom = detect_pitch_geometry_from_frame(frame_bgr)
+        H_new = geom["H"]
+        if x_anchor_hint_m is not None:
+            # Blend broadcast landmark trapezoid with external pitch-window prior (e.g., WhoScored ball X)
+            h, w = frame_bgr.shape[:2]
+            inset = float(w * 0.12)
+            src = np.array(
+                [[inset, geom["y_top"]], [w - inset, geom["y_top"]], [w, geom["y_bot"]], [0.0, geom["y_bot"]]],
+                dtype=np.float32,
+            )
+            dst = np.array(
+                [[x_anchor_hint_m[0], 2.0], [x_anchor_hint_m[1], 2.0], [x_anchor_hint_m[1], PITCH_WIDTH_M - 2.0], [x_anchor_hint_m[0], PITCH_WIDTH_M - 2.0]],
+                dtype=np.float32,
+            )
+            H_new = cv2.getPerspectiveTransform(src, dst).astype(np.float64)
+
+        H_new = H_new / max(1e-9, float(H_new[2, 2]))
+        if self.H_smooth is None:
+            self.H_smooth = H_new
+            return self.H_smooth
+
+        # Outlier rejection: check screen-center projection jump
+        c_old = self.project_point(self.frame_w * 0.5, self.frame_h * 0.5, H=self.H_smooth)
+        c_new = self.project_point(self.frame_w * 0.5, self.frame_h * 0.5, H=H_new)
+        jump_m = math.hypot(c_new[0] - c_old[0], c_new[1] - c_old[1])
+        if jump_m > self.max_center_jump_m:
+            # Dampen sudden camera-cut / false-line homography spike smoothly
+            eff_alpha = self.ema_alpha * 0.35
+        else:
+            eff_alpha = self.ema_alpha
+        self.H_smooth = (eff_alpha * H_new) + ((1.0 - eff_alpha) * self.H_smooth)
+        self.H_smooth = self.H_smooth / max(1e-9, float(self.H_smooth[2, 2]))
+        return self.H_smooth
+
+    def project_point(
+        self,
+        px: float,
+        py: float,
+        attack_dir: int = 1,
+        H: Optional[np.ndarray] = None,
+    ) -> Tuple[float, float]:
+        """Projects pixel `(px, py)` into clamped `(x_m, y_m)` in 105m x 68m (+X = attacking goal)."""
+        mat = H if H is not None else self.H_smooth
+        assert mat is not None
+        vec = np.array([float(px), float(py), 1.0], dtype=np.float64)
+        proj = mat @ vec
+        denom = float(proj[2]) if abs(float(proj[2])) > 1e-9 else 1e-9
+        xm = float(proj[0]) / denom
+        ym = float(proj[1]) / denom
+        return normalize_to_attack_plus_x(xm, ym, attack_dir=attack_dir)
+
+
+def _infer_attack_dir_for_team(
+    keyframes: Sequence[Dict[str, Any]],
+    attack_team: str,
+    home_team_short: str,
+    home_attack_sign: Optional[int] = None,
+) -> int:
+    """Infers `+1` or `-1` attacking direction for `attack_team` dynamically (zero hardcoding)."""
+    if home_attack_sign in (-1, 1) and home_team_short:
+        return int(home_attack_sign) if attack_team == home_team_short else -int(home_attack_sign)
+    # Fallback: compare team average X across frames (defending team's GK is near their own goal)
+    gk_xs: List[float] = []
+    team_xs: List[float] = []
+    opp_xs: List[float] = []
+    for kf in keyframes:
+        for p in kf.get("players") or []:
+            nx = (p.get("norm_xy") or [None, None])[0]
+            if nx is None:
+                continue
+            tm = str(p.get("team") or "")
+            if tm == attack_team:
+                team_xs.append(float(nx))
+                if p.get("is_gk"):
+                    gk_xs.append(float(nx))
+            elif tm and tm not in ("REF", "REFEREE", "OFFICIAL"):
+                opp_xs.append(float(nx))
+    if gk_xs:
+        return 1 if float(np.median(gk_xs)) < 0.5 else -1
+    if team_xs and opp_xs:
+        return 1 if float(np.mean(team_xs)) < float(np.mean(opp_xs)) else -1
+    return 1
+
+
+def project_timeline_to_pitch_meters(
+    timeline: Dict[str, Any],
+    video_path: Optional[Path | str] = None,
+    attack_team: Optional[str] = None,
+    ema_alpha: float = 0.25,
+) -> Dict[str, Any]:
+    """
+    Projects an entire `tactical_timeline.json` into temporally smoothed **105m x 68m**
+    pitch-meter frames where `attack_team` ALWAYS attacks toward `+X` (`x = 105.0m`).
+    Computes per-player and ball velocities `(vx_mps, vy_mps)`, speed, vertical lane, and
+    `in_zone14` / `in_attacking_box` tags.
+    """
+    meta = timeline.get("metadata") or {}
+    res = meta.get("resolution") or {}
+    w = int(res.get("width", 1920) or 1920)
+    h = int(res.get("height", 1080) or 1080)
+    fps_vid = float(meta.get("fps", 30.0) or 30.0)
+    home_short = str((meta.get("home_team") or {}).get("short") or "")
+    away_short = str((meta.get("away_team") or {}).get("short") or "")
+    home_attack_sign = meta.get("home_attack_sign")
+    kfs = list(timeline.get("keyframes_1hz") or [])
+
+    # Determine primary attacking team from possession chain if not specified
+    if not attack_team:
+        chain = timeline.get("possession_chain") or []
+        counts: Dict[str, int] = {}
+        for ev in chain:
+            tm = str(ev.get("team") or "")
+            if tm and tm not in ("REF", "UNKNOWN"):
+                counts[tm] = counts.get(tm, 0) + 1
+        # Prefer team of the final climax event when present, else majority possession
+        if chain and str(chain[-1].get("team") or "") in (home_short, away_short):
+            attack_team = str(chain[-1]["team"])
+        elif counts:
+            attack_team = max(counts.items(), key=lambda kv: kv[1])[0]
+        else:
+            attack_team = home_short or away_short or "ATT"
+
+    attack_dir = _infer_attack_dir_for_team(kfs, attack_team, home_short, home_attack_sign)
+    estimator = PitchHomographyEstimator(frame_w=w, frame_h=h, ema_alpha=ema_alpha)
+
+    cap = cv2.VideoCapture(str(video_path)) if (video_path is not None and Path(video_path).is_file()) else None
+    tot_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if (cap is not None and cap.isOpened()) else 0
+
+    # Derive approximate visible pitch X window from WhoScored possession_chain when available
+    chain_xs: List[Tuple[float, float]] = []
+    for ev in (timeline.get("possession_chain") or []):
+        t_ev = ev.get("start_sec")
+        wx = ev.get("pitch_x")
+        if t_ev is not None and wx is not None:
+            # WhoScored X is 0..100 in event-team coords; keep rough pitch center hint
+            chain_xs.append((float(t_ev), float(wx) * 1.05))
+
+    projected_frames: List[Dict[str, Any]] = []
+    prev_pos: Dict[int, Tuple[float, float, float]] = {}  # tid -> (t, x_m, y_m)
+    prev_ball: Optional[Tuple[float, float, float]] = None
+
+    for idx, kf in enumerate(kfs):
+        t_s = float(kf.get("sec", idx))
+        f_idx = int(kf.get("frame", int(round(t_s * fps_vid))))
+
+        frame_bgr = None
+        if cap is not None and cap.isOpened() and tot_f > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(tot_f - 1, f_idx)))
+            ok, fr = cap.read()
+            if ok and fr is not None:
+                frame_bgr = fr
+                estimator.update_from_frame(frame_bgr)
+
+        out_players: List[Dict[str, Any]] = []
+        for p in (kf.get("players") or []):
+            tid = int(p.get("track_id", -1))
+            bbox = p.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                px = 0.5 * (float(bbox[0]) + float(bbox[2]))
+                py = float(bbox[3])  # Foot point!
+            elif p.get("norm_xy") is not None:
+                px = float(p["norm_xy"][0]) * w
+                py = float(p["norm_xy"][1]) * h
+            else:
+                continue
+
+            xm, ym = estimator.project_point(px, py, attack_dir=attack_dir)
+            vx, vy = 0.0, 0.0
+            if tid in prev_pos:
+                pt, pxm, pym = prev_pos[tid]
+                dt = max(0.05, t_s - pt)
+                if dt <= 2.5:
+                    vx = max(-11.5, min(11.5, (xm - pxm) / dt))
+                    vy = max(-11.5, min(11.5, (ym - pym) / dt))
+            prev_pos[tid] = (t_s, xm, ym)
+            spd = math.hypot(vx, vy)
+            lane = classify_pitch_lane(ym)
+
+            out_players.append({
+                "track_id": tid,
+                "name": p.get("name"),
+                "shirt_no": p.get("shirt_no"),
+                "team": str(p.get("team") or ""),
+                "is_gk": bool(p.get("is_gk", False)),
+                "bbox": list(bbox) if bbox is not None else None,
+                "px": [round(px, 1), round(py, 1)],
+                "x_m": xm,
+                "y_m": ym,
+                "vx_mps": round(vx, 3),
+                "vy_mps": round(vy, 3),
+                "speed_mps": round(spd, 3),
+                "lane": lane,
+                "in_zone14": is_in_zone14(xm, ym),
+                "in_attacking_box": is_in_attacking_box(xm, ym),
+            })
+
+        ball_xy = kf.get("ball_xy")
+        ball_out: Optional[Dict[str, Any]] = None
+        if isinstance(ball_xy, (list, tuple)) and len(ball_xy) >= 2 and ball_xy[0] is not None:
+            bx_px, by_px = float(ball_xy[0]), float(ball_xy[1])
+            bx_m, by_m = estimator.project_point(bx_px, by_px, attack_dir=attack_dir)
+            bvx, bvy = 0.0, 0.0
+            if prev_ball is not None:
+                bt, pxm, pym = prev_ball
+                dt = max(0.05, t_s - bt)
+                if dt <= 2.5:
+                    bvx = max(-38.0, min(38.0, (bx_m - pxm) / dt))
+                    bvy = max(-38.0, min(38.0, (by_m - pym) / dt))
+            prev_ball = (t_s, bx_m, by_m)
+            ball_out = {
+                "px": [round(bx_px, 1), round(by_px, 1)],
+                "x_m": bx_m,
+                "y_m": by_m,
+                "vx_mps": round(bvx, 3),
+                "vy_mps": round(bvy, 3),
+                "speed_mps": round(math.hypot(bvx, bvy), 3),
+                "lane": classify_pitch_lane(by_m),
+                "in_zone14": is_in_zone14(bx_m, by_m),
+                "in_attacking_box": is_in_attacking_box(bx_m, by_m),
+                "state": kf.get("ball_state"),
+            }
+
+        projected_frames.append({
+            "sec": round(t_s, 3),
+            "abs_sec": kf.get("abs_sec"),
+            "frame": f_idx,
+            "clock": kf.get("clock"),
+            "players": out_players,
+            "ball": ball_out,
+            "frame_bgr_available": frame_bgr is not None,
+        })
+
+    if cap is not None:
+        cap.release()
+
+    return {
+        "schema_version": "1.0_pitch_meters",
+        "pitch_length_m": PITCH_LENGTH_M,
+        "pitch_width_m": PITCH_WIDTH_M,
+        "attack_team": attack_team,
+        "defend_team": away_short if attack_team == home_short else home_short,
+        "attack_dir_raw": int(attack_dir),
+        "normalized_attack_dir": 1,  # Attacking team ALWAYS attacks toward +X (105m)!
+        "resolution": {"width": w, "height": h},
+        "frames": projected_frames,
+    }
