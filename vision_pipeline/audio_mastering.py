@@ -154,18 +154,68 @@ def _synth_rewind_tick(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
     return _normalize_to_dbfs_rms(raw, target_rms_db=-16.0)
 
 
+def _synth_draw_tick(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
+    """Crisp broadcast telestrator pen/vector draw tick (0.14s, -15 dB RMS) synced to arrow/line draw-on."""
+    dur = 0.14
+    n = int(round(dur * sample_rate))
+    t = np.linspace(0.0, dur, n, endpoint=False)
+    env = np.exp(-((t - 0.025) / 0.016) ** 2)
+    tone = 0.65 * np.sin(2.0 * np.pi * 1420.0 * t) + 0.35 * np.sin(2.0 * np.pi * 2130.0 * t)
+    raw = tone * env
+    return _normalize_to_dbfs_rms(raw, target_rms_db=-15.0)
+
+
+def _synth_tension_riser(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
+    """Subtle cinematic low-mid tension riser (0.90s, -16 dB RMS) leading into the decisive assist/finish."""
+    dur = 0.90
+    n = int(round(dur * sample_rate))
+    t = np.linspace(0.0, dur, n, endpoint=False)
+    rng = np.random.default_rng(2088)
+    noise = rng.standard_normal(n)
+    b, a = butter(4, [240.0 / (0.5 * sample_rate), 1800.0 / (0.5 * sample_rate)], btype="band")
+    bp_noise = filtfilt(b, a, noise)
+    f_inst = 95.0 + 185.0 * (t / dur) ** 1.6
+    ph = 2.0 * np.pi * np.cumsum(f_inst) / sample_rate
+    tone = 0.55 * np.sin(ph) + 0.25 * np.sin(2.0 * ph)
+    # Rising ramp with smooth release right at the crest
+    env = ((t / dur) ** 1.8) * np.clip((dur - t) / 0.05, 0.0, 1.0)
+    raw = (0.75 * bp_noise + tone) * env
+    return _normalize_to_dbfs_rms(raw, target_rms_db=-16.0)
+
+
+def _synth_goal_impact(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
+    """Deep cinematic sub-bass impact hit + crisp transient (0.55s, -13 dB RMS) on the goal finish."""
+    dur = 0.55
+    n = int(round(dur * sample_rate))
+    t = np.linspace(0.0, dur, n, endpoint=False)
+    # Pitch-dropping sub punch (120 Hz -> 38 Hz)
+    f_sub = 38.0 + 82.0 * np.exp(-t / 0.08)
+    ph = 2.0 * np.pi * np.cumsum(f_sub) / sample_rate
+    sub = np.sin(ph) * np.exp(-t / 0.16)
+    # Crisp air click transient in first 25ms
+    rng = np.random.default_rng(3099)
+    click = rng.standard_normal(n) * np.exp(-t / 0.018)
+    b, a = butter(3, 1400.0 / (0.5 * sample_rate), btype="low")
+    click_lp = filtfilt(b, a, click)
+    raw = (0.85 * sub + 0.45 * click_lp) * np.clip(t / 0.004, 0.0, 1.0)
+    return _normalize_to_dbfs_rms(raw, target_rms_db=-13.0)
+
+
 def ensure_tactical_sfx_bank(
     sfx_dir: Path | str = DEFAULT_SFX_DIR,
     sample_rate: int = BROADCAST_SAMPLE_RATE,
     force_regenerate: bool = False,
 ) -> Dict[str, Path]:
-    """Synthesizes and caches all 3 programmatic broadcast SFX WAVs in `output/sfx/`."""
+    """Synthesizes and caches all 6 programmatic broadcast SFX WAVs in `output/sfx/`."""
     out_dir = Path(sfx_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     specs = {
         "freeze_whoosh": (out_dir / "freeze_whoosh.wav", _synth_freeze_whoosh),
         "spotlight_swell": (out_dir / "spotlight_swell.wav", _synth_spotlight_swell),
         "rewind_tick": (out_dir / "rewind_tick.wav", _synth_rewind_tick),
+        "draw_tick": (out_dir / "draw_tick.wav", _synth_draw_tick),
+        "tension_riser": (out_dir / "tension_riser.wav", _synth_tension_riser),
+        "goal_impact": (out_dir / "goal_impact.wav", _synth_goal_impact),
     }
     paths: Dict[str, Path] = {}
     for key, (wav_p, fn) in specs.items():
@@ -213,6 +263,25 @@ def build_sfx_cue_schedule(payload: Dict[str, Any], fps: float = 30.0) -> List[D
             af = int(dd["spotlightLoupe"]["targets"][0].get("appearAtFrame", 0) or 0)
             cues.append({"sfx_key": "spotlight_swell", "time_ms": int(round((t0_sec + af / max(1.0, fps)) * 1000.0)), "beat_id": bid})
 
+        # 4) Crisp telestrator draw tick synced to staggered arrows / defensive-line connectors
+        sg = dd.get("structureGeometry") or {}
+        if isinstance(sg, dict):
+            draw_frames: List[int] = []
+            for arr in (sg.get("arrows") or []):
+                draw_frames.append(int(arr.get("appearAtFrame", 12) or 12))
+            for pk in (sg.get("hatchedPockets") or []):
+                draw_frames.append(int(pk.get("appearAtFrame", 8) or 8))
+            for df in sorted(set(draw_frames))[:2]:
+                cues.append({"sfx_key": "draw_tick", "time_ms": int(round((t0_sec + pre_s + df / max(1.0, fps)) * 1000.0)), "beat_id": bid})
+
+    # 5) Subtle tension riser + sub-bass goal impact hit at exact rendered goal timestamp
+    goal_ts = (payload.get("metadata") or {}).get("goal_rendered_video_ts_s")
+    if goal_ts is not None:
+        g_ms = int(round(float(goal_ts) * 1000.0))
+        if g_ms >= 950:
+            cues.append({"sfx_key": "tension_riser", "time_ms": g_ms - 900, "beat_id": "goal_riser"})
+        cues.append({"sfx_key": "goal_impact", "time_ms": max(0, g_ms), "beat_id": "goal_impact"})
+
     # Sort chronologically and drop near-duplicate cues of the same sound within 150ms
     cues.sort(key=lambda c: (c["time_ms"], c["sfx_key"]))
     dedup: List[Dict[str, Any]] = []
@@ -228,10 +297,21 @@ def _build_ffmpeg_sfx_loudnorm_filter(
     target_lufs: float = -14.0,
     true_peak_db: float = -1.5,
     lra: float = 11.0,
+    voice_atempo: float = 1.0,
 ) -> str:
     """Builds an FFmpeg filter_complex string mixing timed SFX onto input 0:a and applying -14 LUFS loudnorm."""
+    tempo_chain = ""
+    if voice_atempo > 1.02:
+        # Chain atempo filters cleanly if > 1.5 (each filter supports 0.5..2.0)
+        rem = min(1.85, float(voice_atempo))
+        t_parts: List[str] = []
+        while rem > 1.45:
+            t_parts.append("atempo=1.45")
+            rem /= 1.45
+        t_parts.append(f"atempo={rem:.4f}")
+        tempo_chain = "," + ",".join(t_parts)
     parts: List[str] = [
-        f"[0:a]aresample={BROADCAST_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
+        f"[0:a]aresample={BROADCAST_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo{tempo_chain}[voice]"
     ]
     mix_labels = ["[voice]"]
     for idx, (_path, delay_ms) in enumerate(sfx_inputs, 1):
@@ -266,6 +346,7 @@ def master_audio_wav(
     target_lufs: float = -14.0,
     true_peak_db: float = -1.5,
     lra: float = 11.0,
+    target_max_duration_sec: Optional[float] = None,
 ) -> Path:
     """Layers optional timed SFX cues onto a WAV and masters to -14 LUFS, 48kHz stereo PCM WAV."""
     ffmpeg = shutil.which("ffmpeg")
@@ -275,6 +356,16 @@ def master_audio_wav(
     out_p = Path(out_wav)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
+    voice_atempo = 1.0
+    if target_max_duration_sec is not None and float(target_max_duration_sec) > 0.5:
+        try:
+            pr_in = probe_audio_stream(voice_p)
+            in_dur = float(pr_in.get("duration_sec") or 0.0)
+            if in_dur > float(target_max_duration_sec):
+                voice_atempo = min(1.85, in_dur / float(target_max_duration_sec))
+        except Exception:
+            voice_atempo = 1.0
+
     sfx_bank = ensure_tactical_sfx_bank(sfx_dir)
     sfx_inputs: List[Tuple[Path, int]] = []
     for cue in (sfx_cues or []):
@@ -282,7 +373,13 @@ def master_audio_wav(
         if sp and sp.is_file():
             sfx_inputs.append((sp, int(cue.get("time_ms", 0))))
 
-    fc = _build_ffmpeg_sfx_loudnorm_filter(sfx_inputs, target_lufs=target_lufs, true_peak_db=true_peak_db, lra=lra)
+    fc = _build_ffmpeg_sfx_loudnorm_filter(
+        sfx_inputs,
+        target_lufs=target_lufs,
+        true_peak_db=true_peak_db,
+        lra=lra,
+        voice_atempo=voice_atempo,
+    )
     cmd = [ffmpeg, "-y", "-i", str(voice_p)]
     for sp, _ in sfx_inputs:
         cmd.extend(["-i", str(sp)])

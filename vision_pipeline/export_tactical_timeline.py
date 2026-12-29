@@ -690,6 +690,24 @@ def export_tactical_timeline(
         for item in possession_chain
     ]
 
+    # Export dense per-track trajectories (>=15Hz native tracker cadence) so Remotion foot rings
+    # stay locked onto players during rapid broadcast whip-pans (eliminates 1Hz interpolation lag!).
+    dense_tracks: Dict[str, List[List[float]]] = {}
+    for stid, hist in st_h.items():
+        role = str(tid_roles.get(int(stid), "REF"))
+        if role == "REF":
+            continue
+        pts: List[List[float]] = []
+        for f_idx, bbox, _kb in hist:
+            if int(f_idx) >= cut_frame:
+                continue
+            t_rel = round(float(f_idx) / max(1.0, float(fps)), 3)
+            fx = round(0.5 * (float(bbox[0]) + float(bbox[2])), 1)
+            fy = round(float(bbox[3]), 1)
+            pts.append([t_rel, fx, fy])
+        if pts:
+            dense_tracks[str(int(stid))] = pts
+
     timeline = {
         "metadata": {
             "fps": round(fps, 3),
@@ -715,6 +733,7 @@ def export_tactical_timeline(
         },
         "possession_chain": clean_chain,
         "keyframes_1hz": keyframes_1hz,
+        "dense_tracks": dense_tracks,
         "telestration_cues": telestration_cues,
     }
 

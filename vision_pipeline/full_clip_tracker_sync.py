@@ -49,6 +49,8 @@ from vision_pipeline.player_tracker_boxmot import (
 from vision_pipeline.team_kit_classifier import (
     assign_gk_team_roles,
     extract_isolated_torso_obs,
+    infer_home_attack_sign_from_events,
+    promote_contiguous_gk_fragments,
     split_cross_team_flips_and_assign_roles,
 )
 
@@ -107,8 +109,13 @@ def load_whoscored_context(ws_json_path: Path, clip_start_sec: float, clip_end_s
         active_players = []
         for p in t.get("players", []):
             is_starter = bool(p.get("isFirstEleven"))
-            sub_in = p.get("subbedInExpandedMinutes")
-            sub_out = p.get("subbedOutExpandedMinutes")
+            # WhoScored uses singular `subbedInExpandedMinute` / `subbedOutExpandedMinute`
+            sub_in = p.get("subbedInExpandedMinute")
+            if sub_in is None:
+                sub_in = p.get("subbedInExpandedMinutes")
+            sub_out = p.get("subbedOutExpandedMinute")
+            if sub_out is None:
+                sub_out = p.get("subbedOutExpandedMinutes")
             active = (is_starter and (sub_out is None or clip_min < int(sub_out))) or (
                 sub_in is not None and clip_min >= int(sub_in) and (sub_out is None or clip_min < int(sub_out))
             )
@@ -2125,8 +2132,26 @@ def run_full_pipeline(
                 unambiguous_votes.append((w["team_short"], near_players[0]["kit_bucket"]))
 
     kit_to_team, kit_confidence = infer_team_kit_mapping(unambiguous_votes, home_short, away_short)
+
+    # Promote spatially/temporally contiguous GK box fragments (prevents a split GK track
+    # like BAR green GK T56 from being misclassified as an outfield attacker in Pass 2B!)
+    promoted_gk_tids = promote_contiguous_gk_fragments(
+        stitched_kit=stitched_kit,
+        stitched_history=stitched_history,
+        fps=fps,
+        w_img=w_img,
+    )
+    if promoted_gk_tids:
+        prom_set = set(promoted_gk_tids)
+        for f_k, bodies_k in frame_bodies.items():
+            for b_k in bodies_k:
+                if int(b_k["tid"]) in prom_set:
+                    b_k["kit_bucket"] = "GK"
+        logger.info("[Pass 2B GK Guard] Promoted contiguous GK fragment track(s) to GK: %s", promoted_gk_tids)
+
     tid_team_short: Dict[int, str] = {
-        stid: kit_to_team.get(kb, kb) for stid, kb in stitched_kit.items()
+        stid: ("GK" if kb == "GK" else kit_to_team.get(kb, kb))
+        for stid, kb in stitched_kit.items()
     }
 
     # Pre-index player contact anchors (foot, head, hands) for directional radial kinematics
@@ -2231,6 +2256,9 @@ def run_full_pipeline(
                     if not (is_gk_kit or (in_pen_box and tid_team_short.get(tid) == w["team_short"])):
                         continue
                 else:
+                    # Hard-block GK tracks from EVER receiving outfield player locks!
+                    if kb == "GK" or str(tid_team_short.get(tid, "")).startswith("GK"):
+                        continue
                     if tid_team_short.get(tid) != w["team_short"]:
                         continue
 
@@ -2383,6 +2411,15 @@ def run_full_pipeline(
             out_lists.append(filtered[:30])
         return out_lists
 
+    ws_prior_sign = infer_home_attack_sign_from_events(
+        events_in_clip=events_in_clip,
+        ball_cache=ball_cache,
+        home_short=home_short,
+        away_short=away_short,
+        clip_start_sec=clip_start_sec,
+        fps=fps,
+        w_img=w_img,
+    )
     best_dp_tuple = None
     for cand_sign in (+1, -1):
         cand_lists = _build_dir_filtered_candidates(cand_sign)
@@ -2396,9 +2433,12 @@ def run_full_pipeline(
             skip_cost=68.0,
             return_cost=True,
         )
+        # Penalize sign contradicting WhoScored pitch-X vs broadcast screen-X half votes (critical for 2nd-half swaps!)
+        sign_prior_pen = 240.0 if (ws_prior_sign != 0 and cand_sign != ws_prior_sign) else 0.0
+        eff_cost = float(total_cost) + sign_prior_pen
         n_locked = sum(1 for x in ch if x is not None)
-        if best_dp_tuple is None or (total_cost, -n_locked) < (best_dp_tuple[0], -best_dp_tuple[1]):
-            best_dp_tuple = (total_cost, n_locked, cand_sign, ch, off_g)
+        if best_dp_tuple is None or (eff_cost, -n_locked) < (best_dp_tuple[0], -best_dp_tuple[1]):
+            best_dp_tuple = (eff_cost, n_locked, cand_sign, ch, off_g)
 
     assert best_dp_tuple is not None
     _, _, home_attack_sign, aligned_choices, baseline_offset_sec = best_dp_tuple
@@ -2412,6 +2452,10 @@ def run_full_pipeline(
         away_short=away_short,
         home_attack_sign=home_attack_sign,
         w_img=w_img,
+        events_in_clip=events_in_clip,
+        ball_cache=ball_cache,
+        clip_start_sec=clip_start_sec,
+        fps=fps,
     )
     gk_tracks_list = [
         {"tid": int(tid_k), "role": role_k}

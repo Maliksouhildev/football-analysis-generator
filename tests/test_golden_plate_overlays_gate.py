@@ -178,7 +178,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                     self.assertGreater(len(res["structureGeometry"][expected_key]), 0)
                     self.assertIn("structure_geometry", res["visualLayers"])
                     self.assertIsNotNone(res["lightBeams"])
-                    self.assertEqual(len(res["lightBeams"]["beams"]), 1)
+                    self.assertGreaterEqual(len(res["lightBeams"]["beams"]), 1)
                     self.assertIn("light_beam", res["visualLayers"])
                 else:
                     # Live moving beats render ONLY per-frame tracked player rings/pills (no static floating arrows!)

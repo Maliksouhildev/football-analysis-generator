@@ -46,6 +46,7 @@ from vision_pipeline.player_tracker_boxmot import (
 )
 from vision_pipeline.team_kit_classifier import (
     assign_gk_team_roles,
+    promote_contiguous_gk_fragments,
     split_cross_team_flips_and_assign_roles,
 )
 
@@ -1015,6 +1016,13 @@ def _reconstruct_v12_tracks(
 
     kit_mapping = report.get("kit_mapping", {"LIGHT": away_short, "DARK": home_short, "REF": "REF", "GK": "GK"})
     home_attack_sign = int(report.get("home_attack_sign", 1))
+    eff_fps = float(c.get("fps") or report.get("fps") or 50.0)
+    promote_contiguous_gk_fragments(
+        stitched_kit=st_kit,
+        stitched_history=st_h,
+        fps=eff_fps,
+        w_img=w_img,
+    )
     tid_roles = assign_gk_team_roles(
         stitched_kit=st_kit,
         stitched_history=st_h,

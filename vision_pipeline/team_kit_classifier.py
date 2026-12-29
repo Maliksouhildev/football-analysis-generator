@@ -314,6 +314,121 @@ def split_cross_team_flips_and_assign_roles(
     return new_history, dict(new_hists), dict(new_embs), track_kit_bucket, flip_splits
 
 
+def infer_home_attack_sign_from_events(
+    events_in_clip: Optional[List[Dict[str, Any]]],
+    ball_cache: Optional[Dict[int, Optional[Dict[str, Any]]]],
+    home_short: str,
+    away_short: str,
+    clip_start_sec: float = 0.0,
+    fps: float = 50.0,
+    w_img: int = 1920,
+) -> int:
+    """
+    Infers `home_attack_sign` (+1 = home attacks right, -1 = home attacks left, 0 = unknown)
+    by comparing WhoScored pitch-X (where x>60 is ALWAYS the event team's attacking half)
+    against actual broadcast screen-X of the ball around each event.
+    Works reliably for both 1st half and 2nd half (where teams swap goals!).
+    """
+    if not events_in_clip or not ball_cache:
+        return 0
+    votes: List[int] = []
+    sorted_bf = sorted(f for f, b in ball_cache.items() if b is not None and not b.get("predicted_only"))
+    if not sorted_bf:
+        return 0
+
+    for w in events_in_clip:
+        wx = w.get("x")
+        t_ws = w.get("t_sec")
+        t_short = str(w.get("team_short") or "")
+        if wx is None or t_ws is None or t_short not in (home_short, away_short):
+            continue
+        wx_f = float(wx)
+        if abs(wx_f - 50.0) < 12.0:
+            continue
+        target_f = int(round((float(t_ws) - float(clip_start_sec)) * float(fps)))
+        # Collect detected ball screen-X within +-1.2s of event
+        near_xs = [
+            float(ball_cache[f]["center"][0])
+            for f in sorted_bf
+            if abs(f - target_f) <= int(round(1.2 * fps))
+        ]
+        if not near_xs:
+            continue
+        med_bx = float(np.median(near_xs))
+        if abs(med_bx - 0.5 * w_img) < 0.06 * w_img:
+            continue
+        # WhoScored x > 50 means event team is in opponent half; if ball is on right half of screen,
+        # event team attacks RIGHT (+1). If x < 50 and ball is on right half, event team attacks LEFT (-1).
+        screen_right = 1 if med_bx > 0.5 * w_img else -1
+        ev_in_att_half = 1 if wx_f > 50.0 else -1
+        ev_team_attack_sign = screen_right * ev_in_att_half
+        home_vote = ev_team_attack_sign if t_short == home_short else -ev_team_attack_sign
+        weight = 3 if str(w.get("type") or "") in ("Goal", "Shot", "SavedShot", "MissedShots") else 1
+        votes.extend([home_vote] * weight)
+
+    if not votes:
+        return 0
+    s = sum(votes)
+    if s == 0:
+        return 0
+    return 1 if s > 0 else -1
+
+
+def promote_contiguous_gk_fragments(
+    stitched_kit: Dict[int, str],
+    stitched_history: Dict[int, List[Tuple[int, List[float], str]]],
+    fps: float = 50.0,
+    w_img: int = 1920,
+    max_gap_sec: float = 2.0,
+    max_dist_px: float = 210.0,
+) -> List[int]:
+    """
+    Promotes short fragmented goalkeeper tracks (e.g., a GK re-ID split inside the 6-yard box
+    misclassified as an outfield kit) back to `"GK"` when they start spatially & temporally
+    contiguous with a confirmed GK track on the same goal-mouth side of the pitch.
+    Returns list of promoted track IDs.
+    """
+    promoted: List[int] = []
+    max_gap_f = int(round(max_gap_sec * max(1.0, fps)))
+
+    gk_endpoints: List[Tuple[int, int, float, float, bool]] = []
+    for stid, kb in list(stitched_kit.items()):
+        if kb != "GK":
+            continue
+        hist = stitched_history.get(stid) or []
+        if not hist:
+            continue
+        f_end, b_end, _ = hist[-1]
+        cx_end = 0.5 * (float(b_end[0]) + float(b_end[2]))
+        cy_end = 0.5 * (float(b_end[1]) + float(b_end[3]))
+        gk_endpoints.append((stid, int(f_end), cx_end, cy_end, cx_end >= 0.5 * w_img))
+
+    if not gk_endpoints:
+        return promoted
+
+    for stid, kb in list(stitched_kit.items()):
+        if kb in ("GK", "REF"):
+            continue
+        hist = stitched_history.get(stid) or []
+        if not hist:
+            continue
+        f_start, b_start, _ = hist[0]
+        cx_start = 0.5 * (float(b_start[0]) + float(b_start[2]))
+        cy_start = 0.5 * (float(b_start[1]) + float(b_start[3]))
+        med_cx = float(np.median([0.5 * (float(b[0]) + float(b[2])) for _, b, _ in hist]))
+        for _gk_tid, gk_f_end, gk_cx, gk_cy, gk_is_right in gk_endpoints:
+            gap_f = int(f_start) - gk_f_end
+            if -int(round(0.6 * fps)) <= gap_f <= max_gap_f:
+                dist = float(np.hypot(cx_start - gk_cx, cy_start - gk_cy))
+                same_goal_side = (med_cx >= 0.65 * w_img) if gk_is_right else (med_cx <= 0.35 * w_img)
+                if dist <= max_dist_px and same_goal_side:
+                    stitched_kit[stid] = "GK"
+                    stitched_history[stid] = [(f, b, "GK") for f, b, _ in hist]
+                    promoted.append(int(stid))
+                    break
+    return promoted
+
+
 def assign_gk_team_roles(
     stitched_kit: Dict[int, str],
     stitched_history: Dict[int, List[Tuple[int, List[float], str]]],
@@ -322,26 +437,67 @@ def assign_gk_team_roles(
     away_short: str,
     home_attack_sign: int,
     w_img: int = 1920,
+    events_in_clip: Optional[List[Dict[str, Any]]] = None,
+    ball_cache: Optional[Dict[int, Optional[Dict[str, Any]]]] = None,
+    clip_start_sec: float = 0.0,
+    fps: float = 50.0,
 ) -> Dict[int, str]:
     """
     Maps every track ID to one immutable role:
       - Outfield LIGHT/DARK -> `home_short` or `away_short`
       - Referee -> `REF`
-      - Goalkeeper -> `GK_<home_short>` or `GK_<away_short>` (by defending half & attack_sign),
-        NEVER merged into outfield `BAR`/`REA`!
+      - Goalkeeper -> `GK_<home_short>` or `GK_<away_short>` (by defending half & attack_sign,
+        cross-checked against WhoScored event pitch-X vs broadcast screen-X and defender proximity
+        so 2nd-half side swaps NEVER invert GK team labels!), NEVER merged into outfield `BAR`/`REA`!
     """
+    # Cross-check attacking sign against actual WhoScored events + ball screen-X when available
+    ev_sign = infer_home_attack_sign_from_events(
+        events_in_clip=events_in_clip,
+        ball_cache=ball_cache,
+        home_short=home_short,
+        away_short=away_short,
+        clip_start_sec=clip_start_sec,
+        fps=fps,
+        w_img=w_img,
+    )
+    eff_attack_sign = ev_sign if ev_sign != 0 else int(home_attack_sign)
+
     tid_role: Dict[int, str] = {}
     for stid, kb in stitched_kit.items():
         if kb == "GK":
             hist = stitched_history.get(stid, [])
-            if hist and home_attack_sign != 0:
+            if hist and eff_attack_sign != 0:
                 med_cx = float(np.median([(b[0] + b[2]) / 2.0 for _, b, _ in hist]))
-                # If home attacks right (+1), home defends left (x < w/2) and away defends right (x >= w/2)
-                if home_attack_sign > 0:
+                # If home attacks right (+1), home defends left (x < w/2) and away defends right (x >= w/2).
+                # If home attacks left (-1, e.g. 2nd half), home defends right (x >= w/2) and away defends left.
+                if eff_attack_sign > 0:
                     gk_team = home_short if med_cx < (0.5 * w_img) else away_short
                 else:
                     gk_team = away_short if med_cx < (0.5 * w_img) else home_short
                 tid_role[stid] = f"GK_{gk_team}"
+            elif hist:
+                # Fallback when attack_sign == 0: infer defending team from which outfield team's
+                # players sit closest to the GK on the frames where the GK is visible.
+                gk_frames = {int(f) for f, _, _ in hist}
+                med_cx = float(np.median([(b[0] + b[2]) / 2.0 for _, b, _ in hist]))
+                dists_by_team: Dict[str, List[float]] = {home_short: [], away_short: []}
+                for otid, okb in stitched_kit.items():
+                    if okb in ("GK", "REF"):
+                        continue
+                    oteam = kit_to_team.get(okb, okb)
+                    if oteam not in dists_by_team:
+                        continue
+                    for of, ob, _ in stitched_history.get(otid, []):
+                        if int(of) in gk_frames:
+                            ocx = 0.5 * (float(ob[0]) + float(ob[2]))
+                            dists_by_team[oteam].append(abs(ocx - med_cx))
+                if dists_by_team[home_short] and dists_by_team[away_short]:
+                    h_d = float(np.percentile(dists_by_team[home_short], 25))
+                    a_d = float(np.percentile(dists_by_team[away_short], 25))
+                    gk_team = home_short if h_d <= a_d else away_short
+                    tid_role[stid] = f"GK_{gk_team}"
+                else:
+                    tid_role[stid] = "GK"
             else:
                 tid_role[stid] = "GK"
         else:

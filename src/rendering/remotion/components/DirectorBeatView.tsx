@@ -134,7 +134,7 @@ const modeBadgeText = (mode: string, isWhatIf: boolean = false): { text: string;
   if (mode === 'freeze') return { text: 'TACTICAL FREEZE', color: '#38BDF8' };
   if (mode === 'slowmo_0.4x') return { text: 'PASSING NETWORK', color: '#10B981' };
   if (mode === 'speed_1.4x') return { text: '1.2× BUILD-UP', color: '#F59E0B' };
-  return { text: '1.0× MATCH RECEIPT', color: '#A78BFA' };
+  return { text: 'LIVE PLAY', color: '#38BDF8' };
 };
 
 const safeShirt = (n?: number | string | null): string | null => {
@@ -363,13 +363,28 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </Sequence>
         )}
 
-        {/* Phase B (+ What-If Rewind): Sharpest Laplacian freeze frame F (strictly <= 4.5s) */}
+        {/* Phase B (+ What-If Rewind): Sharpest Laplacian freeze frame F (strictly <= 7.5s) */}
         {hasFreezePhase && data.freezeFrameUrl && frame >= preRollF && frame < freezeEndF && (
           <AbsoluteFill>
             <Img
               src={data.freezeFrameUrl}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
+            {/* Clean broadcast pitch-dim scrim UNDERNEATH telestrator overlays so arrows/rings pop! */}
+            {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && (() => {
+              const fx = data.zoomTarget?.xPct ?? spotPos?.[0] ?? 50;
+              const fy = data.zoomTarget?.yPct ?? spotPos?.[1] ?? 50;
+              const dim = Math.min(0.62, Math.max(0.18, Number(data.backdropDimOpacity)));
+              return (
+                <AbsoluteFill
+                  style={{
+                    pointerEvents: 'none',
+                    opacity: freezeOverlayOpacity,
+                    background: `radial-gradient(ellipse 46% 52% at ${fx}% ${fy}%, rgba(4,9,18,${(dim * 0.35).toFixed(3)}) 0%, rgba(4,9,18,${dim.toFixed(3)}) 68%, rgba(2,6,14,${Math.min(0.76, dim * 1.35).toFixed(3)}) 100%)`,
+                  }}
+                />
+              );
+            })()}
           </AbsoluteFill>
         )}
 
@@ -717,7 +732,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 const sNo = safeShirt(tag.shirtNo);
                 const ax = Math.max(115, Math.min(width - 115, (xp / 100) * width));
                 const rawPillY = (yp / 100) * height - 54;
-                const pillY = Math.max(82, Math.min(height * 0.68, rawPillY));
+                const pillY = Math.max(82, Math.min(height * 0.78, rawPillY));
                 return (
                   <div
                     key={`spk-pill-${tag.trackId}-${idx}`}
@@ -834,8 +849,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
         />
       )}
 
-      {/* Optional dimmed tactical backdrop for legacy outro stat cards (skip when full-screen L2 card renders) */}
-      {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && !data.statsProofCard && !data.paradoxHookIntro && (
+      {/* Optional dimmed tactical backdrop for legacy non-freeze outro stat cards (skip on freeze & full-screen L2 cards) */}
+      {Boolean(data.backdropDimOpacity && data.backdropDimOpacity > 0) && !hasFreezePhase && !data.statsProofCard && !data.paradoxHookIntro && (
         <AbsoluteFill
           style={{
             pointerEvents: 'none',

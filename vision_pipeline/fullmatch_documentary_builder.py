@@ -20,6 +20,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -650,9 +651,7 @@ def build_fullmatch_remotion_payload(
         toks = _tokenize_caption_text(narr)
         if toks:
             span = max(0.5, aud_sec if aud_sec > 0.2 else seg_sec_exact * 0.92)
-            step = span / float(len(toks))
-            for ti, tok in enumerate(toks):
-                subtitles.append({"text": tok, "start": round(cursor_sec + ti * step, 3), "end": round(cursor_sec + (ti + 1) * step, 3)})
+            _append_kinetic_subtitle_words(subtitles, narr, cursor_sec, span)
         cursor_sec += seg_sec_exact
 
     payload: Dict[str, Any] = {
@@ -689,18 +688,64 @@ def build_fullmatch_remotion_payload(
 
 
 # ---------------------------------------------------------------------------
-# Golden-Plate Archetype Overlays + Hard Pre-Render Safety Gate
+# Broadcast Kinetic Subtitles, Layered Telestrator & Pre-Render Gates (G3–G7)
 # ---------------------------------------------------------------------------
 
+_HIGHLIGHT_SUBTITLE_TOKENS = {
+    "mbappe", "camavinga", "guler", "bellingham", "cubarsi", "garcia", "yamal", "raphinha",
+    "pedri", "valverde", "real", "madrid", "barcelona", "clasico", "through-ball", "throughball",
+    "cut-back", "cutback", "1v1", "corridor", "lane", "pocket", "winner", "tap-in", "assist",
+    "turnover", "counter", "isolated", "unmarked", "high", "line", "finish", "goal",
+}
+
+_BANNED_PUBLIC_DEBUG_RE = re.compile(
+    r"(?:GOLDEN\s+PLATE|DETERMINISTIC\s+PROOF|MATCH\s+RECEIPT|GEMINI\s+2\.5|CLIMAX\s+PIN|DETECTED\s+ARCHETYPES|CAUSAL\s+CHAIN\s+VERIFIED)",
+    re.IGNORECASE,
+)
+
+
+def _append_kinetic_subtitle_words(
+    subtitles: List[Dict[str, Any]],
+    text: str,
+    start_sec: float,
+    span_sec: float,
+) -> None:
+    """
+    Appends word-level kinetic subtitles matching `DynamicSubtitles.tsx` exact schema:
+      `{ word: string, startMs: number, endMs: number, highlight?: boolean }`.
+    """
+    toks = _tokenize_caption_text(text)
+    if not toks:
+        return
+    eff_span = max(0.45, float(span_sec))
+    # Weight each word slightly by character length so longer names stay highlighted naturally
+    weights = [max(2.0, float(len(re.sub(r"[^A-Za-z0-9]", "", t)))) for t in toks]
+    total_w = sum(weights) or float(len(toks))
+    t_cur = float(start_sec)
+    for tok, w in zip(toks, weights):
+        dur_w = eff_span * (w / total_w)
+        s_ms = int(round(t_cur * 1000.0))
+        e_ms = max(s_ms + 60, int(round((t_cur + dur_w) * 1000.0)))
+        norm_tok = re.sub(r"[^a-z0-9\-]", "", _normalize_ascii(tok))
+        subtitles.append({
+            "word": tok,
+            "startMs": s_ms,
+            "endMs": e_ms,
+            "highlight": bool(norm_tok in _HIGHLIGHT_SUBTITLE_TOKENS),
+        })
+        t_cur += dur_w
+
+
 def _px_to_pct(px: Sequence[float], src_w: int = 1920, src_h: int = 1080) -> List[float]:
-    xp = max(4.0, min(96.0, (float(px[0]) / max(1.0, float(src_w))) * 100.0))
-    yp = max(8.0, min(72.0, (float(px[1]) / max(1.0, float(src_h))) * 100.0))
+    """Converts source pixel (x, y) to full-frame screen % without clipping lower-frame feet (Gate G3)."""
+    xp = max(3.0, min(97.0, (float(px[0]) / max(1.0, float(src_w))) * 100.0))
+    yp = max(6.0, min(94.0, (float(px[1]) / max(1.0, float(src_h))) * 100.0))
     return [round(xp, 2), round(yp, 2)]
 
 
 def _meter_to_pct_fallback(x_m: float, y_m: float) -> List[float]:
     xp = max(6.0, min(94.0, (float(x_m) / 105.0) * 100.0))
-    yp = max(10.0, min(70.0, (float(y_m) / 68.0) * 100.0))
+    yp = max(10.0, min(88.0, (float(y_m) / 68.0) * 100.0))
     return [round(xp, 2), round(yp, 2)]
 
 
@@ -728,8 +773,65 @@ def _inflate_quad_pct(pts: List[List[float]], pad_x: float = 5.5, pad_y: float =
     x0 = max(4.0, min(xs) - pad_x)
     x1 = min(96.0, max(xs) + pad_x)
     y0 = max(10.0, min(ys) - pad_y)
-    y1 = min(68.0, max(ys) + pad_y)
+    y1 = min(88.0, max(ys) + pad_y)
     return [[round(x0, 2), round(y0, 2)], [round(x1, 2), round(y0, 2)], [round(x1, 2), round(y1, 2)], [round(x0, 2), round(y1, 2)]]
+
+
+def _dense_px_at_time(
+    dense_tracks: Dict[str, List[List[float]]],
+    tid: int,
+    t_sec: float,
+    max_gap_s: float = 0.85,
+) -> Optional[List[float]]:
+    pts = dense_tracks.get(str(int(tid))) or []
+    if not pts:
+        return None
+    best = min(pts, key=lambda p: abs(float(p[0]) - float(t_sec)))
+    if abs(float(best[0]) - float(t_sec)) > max_gap_s:
+        return None
+    return [float(best[1]), float(best[2])]
+
+
+def _snapshot_players_at_time(
+    timeline: Optional[Dict[str, Any]],
+    t_sec: float,
+    verified_name_by_tid: Dict[int, Dict[str, Any]],
+    src_w: int = 1920,
+    src_h: int = 1080,
+) -> List[Dict[str, Any]]:
+    """Extracts dense-interpolated player positions (feet in screen %) at an exact freeze timestamp."""
+    if not isinstance(timeline, dict):
+        return []
+    dense_tracks = timeline.get("dense_tracks") if isinstance(timeline.get("dense_tracks"), dict) else {}
+    kfs = timeline.get("keyframes_1hz") or []
+    if not kfs:
+        return []
+    nearest_kf = min(kfs, key=lambda k: abs(float(k.get("sec", 0.0)) - float(t_sec)))
+    out: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for p in (nearest_kf.get("players") or []):
+        tid = int(p.get("track_id", -1))
+        if tid < 0 or tid in seen:
+            continue
+        seen.add(tid)
+        dpx = _dense_px_at_time(dense_tracks, tid, t_sec)
+        if dpx is None:
+            bbox = p.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                dpx = [0.5 * (float(bbox[0]) + float(bbox[2])), float(bbox[3])]
+            else:
+                continue
+        pct = _px_to_pct(dpx, src_w, src_h)
+        meta_p = verified_name_by_tid.get(tid) or {}
+        out.append({
+            "track_id": tid,
+            "name": meta_p.get("name") or p.get("name"),
+            "team": meta_p.get("team") or p.get("team"),
+            "is_gk": bool(p.get("is_gk")),
+            "px": [round(dpx[0], 1), round(dpx[1], 1)],
+            "pct": pct,
+        })
+    return out
 
 
 def map_golden_plate_overlays_to_beat(
@@ -742,11 +844,20 @@ def map_golden_plate_overlays_to_beat(
     fps: float = 30.0,
     src_w: int = 1920,
     src_h: int = 1080,
+    freeze_snapshot_players: Optional[Sequence[Dict[str, Any]]] = None,
+    causal_context: Optional[Dict[str, Any]] = None,
+    attack_team: str = "REA",
+    defend_team: str = "BAR",
 ) -> Dict[str, Any]:
     """
-    Maps `golden_plate.json` `overlay_spec` + spoken-name `playerTags` directly into
-    Remotion `DirectorBeatView.tsx` props (`spokenTags`, `structureGeometry`, `lightBeams`,
-    `visualLayers`, and `overlayCount`).
+    Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
+      - Live moving beats (`beat_type == "live"`): ONLY dense per-frame tracked player rings/pills
+        (`spokenTags`), zero floating screen-locked arrows.
+      - Freeze beats (`beat_type == "freeze"`): full broadcast Le Coach / Football Meta composition —
+        focal `zoomTarget` (1.32x), 42% pitch spotlight dimming (`backdropDimOpacity: 0.42`),
+        2–3 spotlighted actors/beams, connected red dashed back-line `connectors`, pulsing
+        `hatchedPockets` open corridor, and animated pass/run `arrows` with VO-synced staggered
+        `appearAtFrame` across 0% -> 60% of the freeze!
     """
     visual_layers: List[str] = []
     spoken_tags_out: List[Dict[str, Any]] = []
@@ -763,7 +874,7 @@ def map_golden_plate_overlays_to_beat(
         sf = max(0, min(seg_frames - 1, int(round(raw_s * fps))))
         ef = max(sf + 1, min(seg_frames - 1, int(round(raw_e * fps))))
 
-        # Build dense per-composition-frame trajectory from keyframes inside tag
+        # Build dense per-composition-frame trajectory from >=15Hz dense_tracks inside tag
         kf_pts = pt.get("trajectory") or []
         dense_src: List[Tuple[float, float, float]] = []
         for kp in kf_pts:
@@ -807,7 +918,7 @@ def map_golden_plate_overlays_to_beat(
             "startFrame": sf,
             "endFrame": ef,
             "wordStartFrame": sf,
-            "wordEndFrame": max(sf, ef - 18),
+            "wordEndFrame": max(sf, ef - 12),
             "xPct": axp,
             "yPct": ayp,
             "trajectory": traj,
@@ -817,57 +928,258 @@ def map_golden_plate_overlays_to_beat(
 
     structure_geometry: Optional[Dict[str, Any]] = None
     light_beams: Optional[Dict[str, Any]] = None
+    zoom_target: Optional[Dict[str, Any]] = None
+    spotlight_actors: List[Dict[str, Any]] = []
+    backdrop_dim: float = 0.0
 
-    # Keep static tactical arrows, cones, cages, and gold light beams STRICTLY on freeze-frame beats.
-    # On live moving beats (`beat_type == "live"`), render ONLY per-frame tracked player rings/pills
-    # (`spokenTags`) so static screen-space shapes never drift across moving grass or ad boards.
-    if archetype is not None and beat_type == "freeze":
-        spec = archetype.get("overlay_spec") or {}
-        prim = str(spec.get("primitive") or "")
-        lbl = str(spec.get("label") or archetype.get("archetype_id") or "").upper()
-        col = str(spec.get("color") or "#FACC15")
-        pts = _archetype_coords_pct(archetype, src_w, src_h)
+    # Keep static tactical arrows, back-line chains, shaded gaps, zoom, and multi-actor spotlights
+    # STRICTLY on freeze-frame beats (never drifting over live moving footage!).
+    if beat_type == "freeze" and (archetype is not None or causal_context is not None):
+        connectors: List[Dict[str, Any]] = []
+        pressing_cages: List[Dict[str, Any]] = []
+        hatched_pockets: List[Dict[str, Any]] = []
+        weak_isos: List[Dict[str, Any]] = []
+        arrows: List[Dict[str, Any]] = []
+        beams_list: List[Dict[str, Any]] = []
 
-        if pts:
-            connectors: List[Dict[str, Any]] = []
-            pressing_cages: List[Dict[str, Any]] = []
-            hatched_pockets: List[Dict[str, Any]] = []
-            weak_isos: List[Dict[str, Any]] = []
-            arrows: List[Dict[str, Any]] = []
+        # Staggered VO-synced timing milestones across 0% -> 58% of freeze duration
+        f_t1 = 4
+        f_t2 = max(14, int(round(seg_frames * 0.22)))
+        f_t3 = max(26, int(round(seg_frames * 0.38)))
+        f_t4 = max(42, int(round(seg_frames * 0.56)))
 
-            if prim == "pressing_cage" and len(pts) >= 3:
-                pressing_cages.append({"polygonPct": pts, "color": col, "label": lbl, "appearAtFrame": 6})
+        snap = list(freeze_snapshot_players or [])
+        phase = str((causal_context or {}).get("phase") or "")
+
+        def _find_snap_by_name(target_name: Optional[str]) -> Optional[Dict[str, Any]]:
+            if not target_name:
+                return None
+            tn = _normalize_ascii(target_name)
+            t_last = tn.split()[-1] if tn.split() else tn
+            for sp in snap:
+                sn = _normalize_ascii(sp.get("name") or "")
+                if sn and (sn == tn or sn.endswith(t_last)):
+                    return sp
+            return None
+
+        # 1) LAYER 1: Connected Red Dashed Back-Line Chain from real freeze defenders (if snapshot available)
+        def_outfield = [p for p in snap if str(p.get("team") or "") == defend_team and not p.get("is_gk")]
+        if len(def_outfield) >= 2:
+            # Select the 3–4 deepest defenders (closest to defended right goal: highest xPct) and sort top->bottom
+            deepest = sorted(def_outfield, key=lambda p: -float(p["pct"][0]))[:4]
+            deepest.sort(key=lambda p: float(p["pct"][1]))
+            chain_pts = [p["pct"] for p in deepest]
+            connectors.append({
+                "pointsPct": chain_pts,
+                "color": "#EF4444",
+                "dashed": True,
+                "label": "BAR HIGH LINE" if phase == "throughball_splits_high_line" else "BACK LINE",
+                "appearAtFrame": f_t1 + 2,
+                "drawRings": True,
+            })
+            overlay_count += 1
+
+        # 2) Rich Causal Freeze Compositions (Freeze 1: 30m Through-Ball Behind High Line | Freeze 2: 1v1 Box Cut-Back Lane)
+        if phase == "throughball_splits_high_line" and snap:
+            cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or next(
+                (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
+                None,
+            )
+            cub_sp = _find_snap_by_name((causal_context or {}).get("beaten_defender")) or (def_outfield[0] if def_outfield else None)
+            mbp_sp = _find_snap_by_name("Kylian Mbappé")
+            gul_sp = _find_snap_by_name((causal_context or {}).get("passer"))
+
+            # Shaded open channel behind stretched high line (ahead of Camavinga toward the right penalty area)
+            if cam_sp is not None:
+                cx_p, cy_p = cam_sp["pct"]
+                gap_poly = [
+                    [round(min(92.0, cx_p + 2.0), 2), round(max(24.0, cy_p - 12.0), 2)],
+                    [round(min(94.0, cx_p + 18.0), 2), round(max(24.0, cy_p - 10.0), 2)],
+                    [round(min(94.0, cx_p + 19.0), 2), round(min(74.0, cy_p + 11.0), 2)],
+                    [round(min(92.0, cx_p + 2.0), 2), round(min(74.0, cy_p + 9.0), 2)],
+                ]
+                hatched_pockets.append({
+                    "polygonPct": gap_poly,
+                    "label": "EXPOSED CHANNEL",
+                    "strokeColor": "#FACC15",
+                    "appearAtFrame": f_t2,
+                })
                 overlay_count += 1
-            elif prim == "cover_shadow_cone" and len(pts) >= 2:
-                # Triangle cover shadow cone + laser lane
-                p0, p1 = pts[0], pts[1]
-                p2 = pts[2] if len(pts) >= 3 else [min(92.0, p1[0] + 10.0), max(12.0, p1[1] - 4.0)]
-                hatched_pockets.append({"polygonPct": [p0, p1, p2], "label": lbl, "strokeColor": col, "appearAtFrame": 8})
-                arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p2[0], "toYPct": p2[1], "kind": "ball_straight", "color": col, "label": lbl, "appearAtFrame": 12})
+
+                # Curved gold through-ball arrow from Güler's origin (or right-midfield origin) slicing into Camavinga's stride
+                p_from = gul_sp["pct"] if gul_sp is not None else [max(18.0, cx_p - 26.0), min(78.0, cy_p + 14.0)]
+                p_to = [round(min(90.0, cx_p + 10.0), 2), round(cy_p, 2)]
+                arrows.append({
+                    "fromXPct": p_from[0],
+                    "fromYPct": p_from[1],
+                    "toXPct": p_to[0],
+                    "toYPct": p_to[1],
+                    "kind": "ball_curved",
+                    "color": "#FACC15",
+                    "curveLiftPx": 44,
+                    "label": "30M THROUGH-BALL",
+                    "appearAtFrame": f_t3,
+                })
+                # Dashed cyan sprint arrow for Camavinga attacking the box
+                arrows.append({
+                    "fromXPct": cx_p,
+                    "fromYPct": cy_p,
+                    "toXPct": round(min(91.0, cx_p + 14.0), 2),
+                    "toYPct": round(max(26.0, cy_p - 4.0), 2),
+                    "kind": "run_dashed",
+                    "color": "#38BDF8",
+                    "label": "RUN IN BEHIND",
+                    "appearAtFrame": f_t4,
+                })
                 overlay_count += 2
-            elif prim in ("pass_vector", "curved_arrow"):
-                p0 = pts[0]
-                if len(pts) >= 2:
-                    p1 = pts[-1]
-                else:
-                    # Synthetic directional runner/drop arrow so 1-actor archetypes render visibly!
-                    dx = -9.0 if "DROP" in lbl else 11.0
-                    dy = 4.0 if "DROP" in lbl else -3.0
-                    p1 = [max(6.0, min(94.0, p0[0] + dx)), max(12.0, min(68.0, p0[1] + dy))]
-                kind = "ball_curved" if prim == "curved_arrow" else "ball_straight"
-                arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "kind": kind, "color": col, "curveLiftPx": 48 if kind == "ball_curved" else 0, "label": lbl, "appearAtFrame": 8})
-                overlay_count += 1
-            elif prim == "hatched_zone":
-                quad = _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.5)
-                hatched_pockets.append({"polygonPct": quad, "label": lbl, "strokeColor": col, "appearAtFrame": 6})
-                overlay_count += 1
-            elif prim in ("formation_line", "offside_line") and len(pts) >= 2:
-                connectors.append({"pointsPct": pts, "color": col, "label": lbl, "appearAtFrame": 4, "drawRings": True})
-                overlay_count += 1
-            else:
-                weak_isos.append({"centerXPct": pts[0][0], "centerYPct": min(66.0, pts[0][1]), "radiusPx": 96, "label": lbl, "color": col, "appearAtFrame": 6})
-                overlay_count += 1
 
+                # Multi-actor spotlight beams (Camavinga + Cubarsí + Mbappé); suppress duplicate spotlightActors foot pills
+                beams_list.append({"xPct": cx_p, "yPct": cy_p, "trackId": cam_sp["track_id"], "label": "CAMAVINGA", "appearAtFrame": f_t1, "color": "#FACC15"})
+                spotlight_actors.append({"trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "label": "CAMAVINGA", "role": "carrier", "color": "#FACC15", "showPill": False})
+                if cub_sp is not None:
+                    beams_list.append({"xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "trackId": cub_sp["track_id"], "label": "CUBARSÍ", "appearAtFrame": f_t2, "color": "#EF4444"})
+                    spotlight_actors.append({"trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "role": "defender", "color": "#EF4444", "showPill": False})
+                if mbp_sp is not None:
+                    beams_list.append({"xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "trackId": mbp_sp["track_id"], "label": "MBAPPÉ", "appearAtFrame": f_t3, "color": "#38BDF8"})
+                    spotlight_actors.append({"trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": "MBAPPÉ", "role": "receiver", "color": "#38BDF8", "showPill": False})
+                overlay_count += len(beams_list)
+                # Focal zoom centered on the right-channel split
+                zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
+
+        elif phase == "box_1v1_cutback_lane" and snap:
+            cam_sp = _find_snap_by_name((causal_context or {}).get("carrier")) or next(
+                (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
+                None,
+            )
+            cub_sp = _find_snap_by_name((causal_context or {}).get("beaten_defender")) or (def_outfield[0] if def_outfield else None)
+            mbp_sp = _find_snap_by_name((causal_context or {}).get("unmarked_runner")) or _find_snap_by_name("Kylian Mbappé")
+            gk_sp = next((p for p in snap if p.get("is_gk")), None)
+
+            if cam_sp is not None and mbp_sp is not None:
+                cx_c, cy_c = cam_sp["pct"]
+                mx_p, my_p = mbp_sp["pct"]
+                # Open central 6-yard cut-back target pocket between Mbappé and the empty goal-mouth
+                target_x = round(min(78.0, max(mx_p + 12.0, (mx_p + cx_c) * 0.54)), 2)
+                target_y = round(max(36.0, min(58.0, my_p + 2.5)), 2)
+                gap_poly = [
+                    [round(target_x - 7.5, 2), round(target_y - 7.0, 2)],
+                    [round(target_x + 7.5, 2), round(target_y - 7.0, 2)],
+                    [round(target_x + 7.5, 2), round(target_y + 7.0, 2)],
+                    [round(target_x - 7.5, 2), round(target_y + 7.0, 2)],
+                ]
+                hatched_pockets.append({
+                    "polygonPct": gap_poly,
+                    "label": "EMPTY 6-YARD LANE",
+                    "strokeColor": "#38BDF8",
+                    "appearAtFrame": f_t2,
+                })
+                # Crisp gold cut-back pass arrow from Camavinga to the open 6-yard lane
+                arrows.append({
+                    "fromXPct": cx_c,
+                    "fromYPct": cy_c,
+                    "toXPct": target_x,
+                    "toYPct": target_y,
+                    "kind": "ball_straight",
+                    "color": "#FACC15",
+                    "label": "CUT-BACK ASSIST",
+                    "appearAtFrame": f_t3,
+                })
+                # Dashed cyan unmarked sprint arrow from Mbappé directly into the cut-back pocket
+                arrows.append({
+                    "fromXPct": mx_p,
+                    "fromYPct": my_p,
+                    "toXPct": round(target_x - 2.0, 2),
+                    "toYPct": target_y,
+                    "kind": "run_dashed",
+                    "color": "#38BDF8",
+                    "label": "UNMARKED RUN",
+                    "appearAtFrame": f_t4,
+                })
+                overlay_count += 3
+
+                beams_list.append({"xPct": cx_c, "yPct": cy_c, "trackId": cam_sp["track_id"], "label": "CAMAVINGA", "appearAtFrame": f_t1, "color": "#FACC15"})
+                spotlight_actors.append({"trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "label": "CAMAVINGA", "role": "carrier", "color": "#FACC15", "showPill": False})
+                if cub_sp is not None:
+                    beams_list.append({"xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "trackId": cub_sp["track_id"], "label": "CUBARSÍ", "appearAtFrame": f_t2, "color": "#EF4444"})
+                    spotlight_actors.append({"trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "role": "defender", "color": "#EF4444", "showPill": False})
+                elif gk_sp is not None:
+                    beams_list.append({"xPct": gk_sp["pct"][0], "yPct": gk_sp["pct"][1], "trackId": gk_sp["track_id"], "label": "GARCÍA", "appearAtFrame": f_t2, "color": "#EF4444"})
+                    spotlight_actors.append({"trackId": gk_sp["track_id"], "xPct": gk_sp["pct"][0], "yPct": gk_sp["pct"][1], "label": "GARCÍA", "role": "defender", "color": "#EF4444", "showPill": False})
+                beams_list.append({"xPct": mx_p, "yPct": my_p, "trackId": mbp_sp["track_id"], "label": "MBAPPÉ", "appearAtFrame": f_t3, "color": "#38BDF8"})
+                spotlight_actors.append({"trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "label": "MBAPPÉ", "role": "receiver", "color": "#38BDF8", "showPill": False})
+                overlay_count += len(beams_list)
+                # Focal zoom centered on the penalty box between Mbappé and Camavinga
+                zx = round(min(76.0, max(46.0, (mx_p + cx_c) * 0.5)), 1)
+                zy = round(min(64.0, max(38.0, (my_p + cy_c) * 0.5)), 1)
+                zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.32}
+
+        else:
+            # Generic archetype layered freeze (backwards-compatible with all unit test primitives + upgraded with zoom/dim/stagger!)
+            spec = (archetype or {}).get("overlay_spec") or {}
+            prim = str(spec.get("primitive") or "")
+            lbl = str(spec.get("label") or (archetype or {}).get("archetype_id") or "").upper()
+            col = str(spec.get("color") or "#FACC15")
+            pts = _archetype_coords_pct(archetype or {}, src_w, src_h)
+
+            if pts:
+                if prim == "pressing_cage" and len(pts) >= 3:
+                    pressing_cages.append({"polygonPct": pts, "color": col, "label": lbl, "appearAtFrame": f_t2})
+                    overlay_count += 1
+                elif prim == "cover_shadow_cone" and len(pts) >= 2:
+                    p0, p1 = pts[0], pts[1]
+                    p2 = pts[2] if len(pts) >= 3 else [min(92.0, p1[0] + 10.0), max(12.0, p1[1] - 4.0)]
+                    hatched_pockets.append({"polygonPct": [p0, p1, p2], "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
+                    arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p2[0], "toYPct": p2[1], "kind": "ball_straight", "color": col, "label": lbl, "appearAtFrame": f_t4})
+                    overlay_count += 2
+                elif prim in ("pass_vector", "curved_arrow") and len(pts) >= 2:
+                    p0, p1 = pts[0], pts[-1]
+                    kind = "ball_curved" if prim == "curved_arrow" else "ball_straight"
+                    hatched_pockets.append({"polygonPct": _inflate_quad_pct([p1], pad_x=5.0, pad_y=4.5), "label": "TARGET ZONE", "strokeColor": "#38BDF8", "appearAtFrame": f_t2})
+                    arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "kind": kind, "color": col, "curveLiftPx": 44 if kind == "ball_curved" else 0, "label": lbl, "appearAtFrame": f_t4})
+                    overlay_count += 2
+                elif prim in ("pass_vector", "curved_arrow"):
+                    # 1-actor pass/curve fallback without empty-grass synthetic offset: shade target pocket + spotlight actor
+                    hatched_pockets.append({"polygonPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.0), "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
+                    arrows.append({"fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": min(92.0, pts[0][0] + 10.0), "toYPct": max(14.0, pts[0][1] - 3.0), "kind": "run_dashed", "color": col, "label": lbl, "appearAtFrame": f_t4})
+                    overlay_count += 2
+                elif prim == "hatched_zone":
+                    hatched_pockets.append({"polygonPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.5), "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
+                    overlay_count += 1
+                elif prim in ("formation_line", "offside_line") and len(pts) >= 2:
+                    connectors.append({"pointsPct": pts, "color": col, "dashed": True, "label": lbl, "appearAtFrame": f_t2, "drawRings": True})
+                    overlay_count += 1
+                else:
+                    weak_isos.append({"centerXPct": pts[0][0], "centerYPct": min(78.0, pts[0][1]), "radiusPx": 96, "label": lbl, "color": col, "appearAtFrame": f_t2})
+                    overlay_count += 1
+
+                # Multi-actor spotlight beams (up to 3 involved players staggered across freeze)
+                inv_pl = (archetype or {}).get("involved_players") or []
+                beam_colors = ["#FACC15", "#EF4444", "#38BDF8"]
+                beam_frames = [f_t1, f_t2, f_t3]
+                for bi_idx, pt_b in enumerate(pts[:3]):
+                    b_nm = str((inv_pl[bi_idx] if bi_idx < len(inv_pl) else {}).get("name") or "").strip()
+                    b_lbl = b_nm.split()[-1].upper() if b_nm else None
+                    beams_list.append({
+                        "xPct": pt_b[0],
+                        "yPct": pt_b[1],
+                        "label": b_lbl,
+                        "appearAtFrame": beam_frames[bi_idx],
+                        "color": beam_colors[bi_idx],
+                    })
+                    spotlight_actors.append({
+                        "xPct": pt_b[0],
+                        "yPct": pt_b[1],
+                        "label": b_lbl or "",
+                        "role": "carrier" if bi_idx == 0 else ("defender" if bi_idx == 1 else "receiver"),
+                        "color": beam_colors[bi_idx],
+                        "showPill": False,
+                    })
+                overlay_count += len(beams_list)
+                zx = round(sum(p[0] for p in pts) / float(len(pts)), 1)
+                zy = round(sum(p[1] for p in pts) / float(len(pts)), 1)
+                zoom_target = {"xPct": max(24.0, min(76.0, zx)), "yPct": max(24.0, min(72.0, zy)), "maxScale": 1.32}
+
+        if connectors or pressing_cages or hatched_pockets or weak_isos or arrows:
             structure_geometry = {
                 "connectors": connectors,
                 "pressingCages": pressing_cages,
@@ -877,40 +1189,69 @@ def map_golden_plate_overlays_to_beat(
             }
             visual_layers.append("structure_geometry")
 
-            # Clean max-2 layer restraint on freezes: vertical gold light beam on primary actor
-            beam_name = str((archetype.get("involved_players") or [{}])[0].get("name") or "").strip()
-            beam_label = beam_name.split()[-1].upper() if beam_name else None
-            light_beams = {
-                "beams": [
-                    {
-                        "xPct": pts[0][0],
-                        "yPct": pts[0][1],
-                        "label": beam_label,
-                        "appearAtFrame": 4,
-                        "color": "#FACC15",
-                    }
-                ]
-            }
+        if beams_list:
+            light_beams = {"beams": beams_list}
             visual_layers.append("light_beam")
-            overlay_count += 1
+        if spotlight_actors:
+            visual_layers.append("spotlight")
+        backdrop_dim = 0.42
 
     return {
         "spokenTags": spoken_tags_out,
         "structureGeometry": structure_geometry,
         "lightBeams": light_beams,
+        "spotlightActors": spotlight_actors,
+        "zoomTarget": zoom_target,
+        "backdropDimOpacity": backdrop_dim,
         "visualLayers": visual_layers,
         "overlayCount": int(overlay_count),
     }
 
 
-def validate_golden_plate_render_gate(payload: Dict[str, Any], fps: float = 30.0) -> Dict[str, Any]:
+def _collect_viewer_facing_strings(payload: Dict[str, Any]) -> List[str]:
+    """Extracts all viewer-visible UI strings (titles, headlines, badges, chips, outro cards) for Gate G7."""
+    out: List[str] = []
+    for k in ("title", "score"):
+        if payload.get(k):
+            out.append(str(payload[k]))
+    for seg in (payload.get("segments") or []):
+        if seg.get("title"):
+            out.append(str(seg["title"]))
+        dd = seg.get("director_data") or {}
+        for k in ("title", "clock", "narrationText"):
+            if dd.get(k):
+                out.append(str(dd[k]))
+        phi = dd.get("paradoxHookIntro") or {}
+        for k in ("paradoxHeadline", "subtitle", "scoreline"):
+            if phi.get(k):
+                out.append(str(phi[k]))
+        for ch in (phi.get("statChips") or []):
+            out.append(f"{ch.get('label', '')} {ch.get('value', '')}")
+        spc = dd.get("statsProofCard") or {}
+        for k in ("title", "scoreline"):
+            if spc.get(k):
+                out.append(str(spc[k]))
+        dp = spc.get("debatePhase") or {}
+        for k in ("title", "question", "subtitle"):
+            if dp.get(k):
+                out.append(str(dp[k]))
+    return out
+
+
+def validate_golden_plate_render_gate(
+    payload: Dict[str, Any],
+    fps: float = 30.0,
+    public_mode: bool = True,
+) -> Dict[str, Any]:
     """
-    Hard Pre-Render Safety Gate — ABORTS loudly before calling Remotion if ANY fail:
+    Hard Pre-Render Safety Gate (Gates G5, G6, G7 + Pacing) — ABORTS loudly before calling Remotion if ANY fail:
       1. `overlay_count == 0` on any tactical chapter/segment
       2. Any live beat has `playbackRate < 0.90`
       3. `t_climax` is outside the sliced clip window `[0, slice_duration_s]`
       4. `director_mode != "gemini_2.5_flash"`
       5. Any single freeze exceeds `7.0s` OR total frozen ratio exceeds `45.0%`
+      6. Gate G6 (Subtitle Schema): every subtitle entry must use `{word, startMs, endMs}` (ms, `endMs > startMs`)
+      7. Gate G7 (Broadcast Hygiene): when `public_mode=True`, zero internal engineering strings leaked on-screen
     """
     meta = payload.get("metadata") or {}
     errors: List[str] = []
@@ -924,6 +1265,7 @@ def validate_golden_plate_render_gate(payload: Dict[str, Any], fps: float = 30.0
         errors.append(f"t_climax_s={t_climax} is outside sliced clip window [0, {slice_dur}]")
 
     total_overlays = 0
+    is_v2_broadcast = str(meta.get("engine") or "") == "broadcast_tactical_v2"
     for seg in (payload.get("segments") or []):
         dd = seg.get("director_data") or {}
         role = str(dd.get("beatRole") or "")
@@ -939,9 +1281,46 @@ def validate_golden_plate_render_gate(payload: Dict[str, Any], fps: float = 30.0
         fz_s = float(dd.get("freezeFrames", 0) or 0) / max(1.0, float(fps))
         if fz_s > 7.0 + 1e-6:
             errors.append(f"{dd.get('beatId')}: single freeze={fz_s:.2f}s > 7.0s")
+        # Gate G5: On v2 broadcast freeze beats, enforce zoom + pitch dim + layered geometry + staggered reveal
+        if is_v2_broadcast and dd.get("beatType") == "freeze":
+            zt = dd.get("zoomTarget") or {}
+            if float(zt.get("maxScale", 1.0) or 1.0) < 1.25:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze zoomTarget.maxScale < 1.25")
+            if float(dd.get("backdropDimOpacity", 0.0) or 0.0) < 0.35:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze backdropDimOpacity < 0.35")
+            sg = dd.get("structureGeometry") or {}
+            active_geom_types = sum(
+                1 for k in ("connectors", "pressingCages", "hatchedPockets", "weakSideIsolations", "arrows")
+                if len(sg.get(k) or []) > 0
+            )
+            if active_geom_types < 2:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze has only {active_geom_types} geometry layer(s) (< 2)")
+            beams_n = len((dd.get("lightBeams") or {}).get("beams") or [])
+            if beams_n < 2:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze spotlights only {beams_n} actor(s) (< 2)")
 
     if total_overlays <= 0:
         errors.append("Chapter overlay_count == 0 (no rendered archetype shapes or playerTags)")
+
+    # Gate G6: Kinetic Subtitle Schema Validation (`word`, `startMs`, `endMs`)
+    subs = payload.get("subtitles")
+    if is_v2_broadcast and not subs:
+        errors.append("Gate G6 failed: payload.subtitles is empty")
+    if isinstance(subs, list):
+        for si, s_item in enumerate(subs):
+            if not isinstance(s_item, dict) or "word" not in s_item or "startMs" not in s_item or "endMs" not in s_item:
+                errors.append(f"Gate G6 failed: subtitle[{si}] missing word/startMs/endMs schema: {s_item}")
+                break
+            if int(s_item["endMs"]) <= int(s_item["startMs"]):
+                errors.append(f"Gate G6 failed: subtitle[{si}] endMs <= startMs")
+                break
+
+    # Gate G7: Broadcast Hygiene — zero internal debug strings leaked into viewer-facing UI
+    if public_mode:
+        for txt in _collect_viewer_facing_strings(payload):
+            m = _BANNED_PUBLIC_DEBUG_RE.search(txt)
+            if m:
+                errors.append(f"Gate G7 failed: internal debug string '{m.group(0)}' leaked in '{txt}'")
 
     pa = compute_pacing_audit(payload, fps=fps)
     if pa["frozen_pct"] > 45.0:
@@ -969,18 +1348,19 @@ def build_golden_plate_proof_payload(
     intro_narration_text: Optional[str] = None,
     outro_audio_wav_path: Optional[Path | str] = None,
     outro_narration_text: Optional[str] = None,
+    public_mode: bool = True,
+    timeline_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
-    Builds a crisp ~38–42s 1-chapter Golden-Plate Remotion proof payload with:
-      - Tight moving Paradox Hook Intro (`2.0s–2.5s`, `freezeFrames=0`, immediate hook VO,
-        ending well before any `t=5.0s` broadcast logo transition)
-      - Exact `1.0x` real-time live beats with ONLY per-frame tracked `playerTags`
-        (ZERO static screen-locked arrows drifting over moving footage!)
-      - Surgical `4.0s–6.5s` freeze beats with clean broadcast-graphic-free frame-`F`
-        archetype overlays + gold beam
-      - Clean 3.0s ending Proof Card (`comparisonRows=[]` so zero text collides behind
-        the summary banner, with closing VO/sting)
-      - Hard Pre-Render Safety Gate enforced before returning!
+    Builds a crisp ~38s broadcast-grade 1-chapter Remotion tactical payload with:
+      - Tight moving Hook Intro (`2.4s`, clean broadcast copy, zero debug chrome)
+      - Exact `1.0x` real-time live beats with dense >=15Hz tracked `playerTags` (zero floating arrows!)
+      - Surgical `5.0s–5.5s` freeze beats with `1.32x` focal zoom, 42% pitch spotlight dimming,
+        2–3 spotlighted players, connected red dashed back-line chains, pulsing open-space corridor
+        polygons, and VO-synced staggered pass/run arrows!
+      - Kinetic word-highlighted subtitles matching `DynamicSubtitles.tsx` (`{word, startMs, endMs}`)
+      - Clean 3.0s Broadcast Verdict Outro (`comparisonRows=[]`, closing VO)
+      - Hard Pre-Render Safety Gate (G5–G7 + pacing) enforced before returning!
     """
     sc = json.loads(Path(director_script_path).read_text(encoding="utf-8"))
     gp = json.loads(Path(golden_plate_path).read_text(encoding="utf-8"))
@@ -994,6 +1374,17 @@ def build_golden_plate_proof_payload(
         for d in (assets_clips, assets_frames, assets_audio):
             d.mkdir(parents=True, exist_ok=True)
 
+    # Auto-discover sibling tactical_timeline.json for dense freeze-frame defender lines & multi-actor positions
+    eff_tl_p = Path(timeline_path) if timeline_path else (
+        Path(str(sc.get("timeline_path"))) if sc.get("timeline_path") else (Path(director_script_path).parent / "track" / "tactical_timeline.json")
+    )
+    timeline_data: Optional[Dict[str, Any]] = None
+    if eff_tl_p.is_file():
+        try:
+            timeline_data = json.loads(eff_tl_p.read_text(encoding="utf-8"))
+        except Exception:
+            timeline_data = None
+
     cap = cv2.VideoCapture(str(vid_p))
     src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
@@ -1004,9 +1395,28 @@ def build_golden_plate_proof_payload(
     arch_by_id = {str(a.get("archetype_id")): a for a in (gp.get("archetypes") or [])}
     t_climax_s = float(sc.get("t_climax_s", 20.0))
     finish_type = str(sc.get("finish_type") or "finish")
-    att_team = str(gp.get("attack_team") or "ATT")
-    def_team = str(gp.get("defend_team") or "DEF")
+    att_team = str(gp.get("attack_team") or "REA")
+    def_team = str(gp.get("defend_team") or "BAR")
+    tl_meta = (timeline_data or {}).get("metadata") or {}
+    att_name = str((tl_meta.get("away_team") or {}).get("name") or ("Real Madrid" if att_team == "REA" else att_team))
+    def_name = str((tl_meta.get("home_team") or {}).get("name") or ("Barcelona" if def_team == "BAR" else def_team))
     excluded_norm = {_normalize_ascii(x) for x in (sc.get("out_of_roster_excluded") or []) if x}
+
+    # Build verified track_id -> player metadata map from script playerTags (includes bound Camavinga/Mbappé!)
+    verified_by_tid: Dict[int, Dict[str, Any]] = {}
+    for b_tmp in (sc.get("beats") or []):
+        for pt in (b_tmp.get("playerTags") or []):
+            tid_i = int(pt.get("track_id", -1))
+            if tid_i >= 0 and pt.get("name") and _normalize_ascii(pt.get("name")) not in excluded_norm:
+                verified_by_tid[tid_i] = {"name": pt["name"], "team": pt.get("team")}
+
+    ws_sum = sc.get("whoscored_chain_summary") or {}
+    passer_nm = str((ws_sum.get("throughball") or {}).get("player") or "Arda Güler")
+    assister_nm = str((ws_sum.get("assist") or ws_sum.get("takeon") or {}).get("player") or "Eduardo Camavinga")
+    scorer_nm = str((sc.get("climax_scorer") or ws_sum.get("goal") or {}).get("name") or (ws_sum.get("goal") or {}).get("player") or "Kylian Mbappé")
+    tb_dist_m = int(round(float((ws_sum.get("throughball") or {}).get("dist_m") or 30.0)))
+    is_el_clasico = ({att_team.upper(), def_team.upper()} == {"BAR", "REA"})
+    match_eyebrow = "EL CLÁSICO · TACTICAL BREAKDOWN" if is_el_clasico else f"{def_name.upper()} VS {att_name.upper()} · TACTICAL BREAKDOWN"
 
     segments: List[Dict[str, Any]] = []
     subtitles: List[Dict[str, Any]] = []
@@ -1034,9 +1444,10 @@ def build_golden_plate_proof_payload(
         eff_outro_wav = None
     eff_outro_text = str(outro_narration_text or sc.get("outro_narration_text") or "").strip()
 
-    # 1) Tight Moving Hook Intro (2.0s–2.5s, freezeFrames=0, stops well before t=5.0s broadcast logo!)
+    # 1) Tight Moving Hook Intro (2.4s–3.0s if intro VO needs breathing room, zero debug chrome!)
     if include_intro_sec > 0:
         seg_idx += 1
+        intro_aud_d = float(sc.get("intro_audio_duration_sec") or 0.0)
         intro_dur = max(2.0, min(2.5, float(include_intro_sec)))
         intro_f = int(round(intro_dur * fps))
         intro_clip = "gp_proof_intro.mp4"
@@ -1046,7 +1457,11 @@ def build_golden_plate_proof_payload(
         if eff_intro_wav is not None:
             intro_aud_name = "gp_00_intro.wav"
             if extract_media:
-                shutil.copy2(str(eff_intro_wav), assets_audio / intro_aud_name)
+                try:
+                    from vision_pipeline.audio_mastering import master_audio_wav
+                    master_audio_wav(str(eff_intro_wav), assets_audio / intro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.2, (intro_f / fps) - 0.15))
+                except Exception:
+                    shutil.copy2(str(eff_intro_wav), assets_audio / intro_aud_name)
             intro_aud_url = f"{asset_base_url}/audio/director_v2/{intro_aud_name}"
         segments.append({
             "id": "gp_00_intro",
@@ -1059,7 +1474,7 @@ def build_golden_plate_proof_payload(
             "duration_frames": intro_f,
             "freeze_frames": 0,
             "freezeFrames": 0,
-            "title": "GOLDEN PLATE PROOF",
+            "title": "EL CLÁSICO · 87' WINNER" if is_el_clasico else "TACTICAL BREAKDOWN",
             "director_mode": True,
             "director_data": {
                 "beatId": "gp_00_intro",
@@ -1067,8 +1482,8 @@ def build_golden_plate_proof_payload(
                 "beatType": "live",
                 "beatIndex": seg_idx,
                 "totalBeats": total_segs,
-                "title": "GOLDEN PLATE BREAKDOWN",
-                "clock": "LIVE 1.0x",
+                "title": "EL CLÁSICO · 87' WINNER" if is_el_clasico else "TACTICAL BREAKDOWN",
+                "clock": "87'",
                 "narrationText": eff_intro_text,
                 "playbackMode": "normal_1.0x",
                 "playbackRate": 1.0,
@@ -1082,29 +1497,26 @@ def build_golden_plate_proof_payload(
                 "chapterBannerPosition": "top-center",
                 "chapterBannerDurationSec": 2.0,
                 "paradoxHookIntro": {
-                    "homeTeam": def_team,
-                    "awayTeam": att_team,
-                    "scoreline": "LIVE 1.0x",
-                    "paradoxHeadline": f"{len(gp.get('archetypes', []))} DETECTED ARCHETYPES · {finish_type.upper()}",
-                    "subtitle": "GOLDEN PLATE · DETERMINISTIC PROOF",
+                    "homeTeam": def_name.upper(),
+                    "awayTeam": att_name.upper(),
+                    "scoreline": "87' WINNER" if is_el_clasico else "KEY PLAY",
+                    "paradoxHeadline": f"HOW {att_name.upper()} DISMANTLED {def_name.upper()}'S HIGH LINE",
+                    "subtitle": match_eyebrow,
                     "statChips": [
-                        {"label": "ARCHETYPES", "value": str(len(gp.get("archetypes", []))), "accentColor": "#38BDF8"},
-                        {"label": "PLAYBACK", "value": "1.0x REAL-TIME", "accentColor": "#10B981"},
-                        {"label": "CLIMAX PIN", "value": f"t={t_climax_s:.1f}s", "accentColor": "#F59E0B"},
+                        {"label": "KEY PASS", "value": f"{passer_nm.split()[-1].upper()} {tb_dist_m}M BALL", "accentColor": "#FACC15"},
+                        {"label": "ASSIST", "value": f"{assister_nm.split()[-1].upper()} CUT-BACK", "accentColor": "#38BDF8"},
+                        {"label": "FINISH", "value": f"{scorer_nm.split()[-1].upper()} 88'", "accentColor": "#10B981"},
                     ],
                     "backgroundVideoUrl": f"{asset_base_url}/clips/{intro_clip}",
                 },
             },
         })
         if eff_intro_text:
-            i_toks = _tokenize_caption_text(eff_intro_text)
-            if i_toks:
-                i_step = max(0.4, (intro_f / fps) - 0.15) / float(len(i_toks))
-                for ti, tok in enumerate(i_toks):
-                    subtitles.append({"text": tok, "start": round(cursor_s + ti * i_step, 3), "end": round(cursor_s + (ti + 1) * i_step, 3)})
+            eff_i_span = min((intro_f / fps) - 0.15, intro_aud_d if intro_aud_d > 0.2 else (intro_f / fps) - 0.15)
+            _append_kinetic_subtitle_words(subtitles, eff_intro_text, cursor_s, eff_i_span)
         cursor_s += intro_f / fps
 
-    # 2) Chronological 1.0x Real-Time Golden Plate Beats
+    # 2) Chronological 1.0x Real-Time Beats with Layered Freeze Telestration & Dense Live Tracking
     for bi, beat in enumerate(raw_beats):
         seg_idx += 1
         bid = str(beat["beat_id"])
@@ -1114,9 +1526,11 @@ def build_golden_plate_proof_payload(
         p_end = float(beat.get("play_end_s", p_start))
         p_rate = float(beat.get("playbackRate", 1.0 if btype == "live" else 0.0))
         aud_sec = float(beat.get("audio_duration_sec", 0.0) or 0.0)
+        causal_ctx = beat.get("causal_context") if isinstance(beat.get("causal_context"), dict) else None
+        freeze_snap: Optional[List[Dict[str, Any]]] = None
 
         if btype == "freeze":
-            f_dur = max(4.0, min(6.5, float(beat.get("freeze_duration_s", 5.0))))
+            f_dur = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             if aud_sec > 0:
                 f_dur = min(6.5, max(f_dur, aud_sec + DEFAULT_TAIL_PAD_SEC))
             seg_f = int(round(f_dur * fps))
@@ -1125,13 +1539,13 @@ def build_golden_plate_proof_payload(
             arch_obj = arch_by_id.get(str(beat.get("archetype_id") or ""))
             freeze_name = f"gp_{bid}_freeze.jpg"
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
+            clean_fz_s = float(beat.get("freeze_at_s", p_start))
             if extract_media and vid_p.is_file():
-                clean_fz_s = _find_clean_freeze_sec(vid_p, float(beat.get("freeze_at_s", p_start)))
+                clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s)
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
+            freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
             video_url = None
             audio_name = f"gp_{bid}.wav"
-            if extract_media and beat.get("audio_wav_path") and Path(str(beat["audio_wav_path"])).is_file():
-                shutil.copy2(str(beat["audio_wav_path"]), assets_audio / audio_name)
         else:
             raw_span = max(1.0, p_end - p_start)
             dur_s = raw_span / max(0.90, min(1.05, p_rate))
@@ -1146,8 +1560,6 @@ def build_golden_plate_proof_payload(
             if extract_media and vid_p.is_file():
                 _extract_speed_ramped_subclip(vid_p, p_start, raw_span, dur_s + 0.15, p_rate, assets_clips / clip_name, fps=int(fps))
             audio_name = f"gp_{bid}.wav"
-            if extract_media and beat.get("audio_wav_path") and Path(str(beat["audio_wav_path"])).is_file():
-                shutil.copy2(str(beat["audio_wav_path"]), assets_audio / audio_name)
             if p_start <= t_climax_s <= p_end:
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
 
@@ -1165,8 +1577,58 @@ def build_golden_plate_proof_payload(
             fps=fps,
             src_w=src_w,
             src_h=src_h,
+            freeze_snapshot_players=freeze_snap,
+            causal_context=causal_ctx,
+            attack_team=att_team,
+            defend_team=def_team,
         )
         total_overlay_count += ov["overlayCount"]
+
+        # Master each beat WAV to -14 LUFS with synchronized broadcast SFX (freeze whoosh, draw ticks, goal riser + impact!)
+        if extract_media and beat.get("audio_wav_path") and Path(str(beat["audio_wav_path"])).is_file():
+            beat_sfx: List[Dict[str, Any]] = []
+            if btype == "freeze":
+                beat_sfx.append({"sfx_key": "freeze_whoosh", "time_ms": 0, "beat_id": bid})
+                beat_sfx.append({"sfx_key": "spotlight_swell", "time_ms": 140, "beat_id": bid})
+                sg_ov = ov.get("structureGeometry") or {}
+                draw_fs = sorted({
+                    int(item.get("appearAtFrame", 24) or 24)
+                    for key_g in ("hatchedPockets", "arrows")
+                    for item in (sg_ov.get(key_g) or [])
+                })[:2]
+                for df in draw_fs:
+                    beat_sfx.append({"sfx_key": "draw_tick", "time_ms": int(round((df / max(1.0, fps)) * 1000.0)), "beat_id": bid})
+            elif beat.get("is_climax_beat") and p_start <= t_climax_s <= p_end:
+                g_off_ms = int(round(((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))) * 1000.0))
+                if g_off_ms >= 920:
+                    beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
+                beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
+            try:
+                from vision_pipeline.audio_mastering import master_audio_wav
+                master_audio_wav(
+                    voice_wav=str(beat["audio_wav_path"]),
+                    out_wav=assets_audio / audio_name,
+                    sfx_cues=beat_sfx,
+                    target_max_duration_sec=max(1.0, (seg_f / fps) - 0.15),
+                )
+            except Exception as exc:
+                logger.warning("[AudioMaster] Fallback raw copy for %s: %s", bid, exc)
+                shutil.copy2(str(beat["audio_wav_path"]), assets_audio / audio_name)
+
+        # Clean broadcast chapter titles
+        phase_key = str((causal_ctx or {}).get("phase") or "")
+        if phase_key == "throughball_splits_high_line":
+            beat_title = f"{tb_dist_m}M THROUGH-BALL"
+        elif phase_key == "box_1v1_cutback_lane":
+            beat_title = "CUT-BACK CORRIDOR"
+        elif beat.get("is_climax_beat"):
+            beat_title = "88' DECISIVE FINISH" if is_el_clasico else "DECISIVE FINISH"
+        elif btype == "freeze":
+            beat_title = str((arch_obj or {}).get("archetype_id") or "TACTICAL KEY").replace("_", " ")
+        elif bi == 0:
+            beat_title = "HIGH LINE & TURNOVER"
+        else:
+            beat_title = "ATTACKING TRANSITION"
 
         dd = {
             "beatId": bid,
@@ -1174,8 +1636,8 @@ def build_golden_plate_proof_payload(
             "beatType": btype,
             "beatIndex": seg_idx,
             "totalBeats": total_segs,
-            "title": str((arch_obj or {}).get("archetype_id") or ("DECISIVE FINISH" if beat.get("is_climax_beat") else "REAL-TIME PLAY")).replace("_", " "),
-            "clock": f"{p_start:.0f}s" if btype == "freeze" else f"{p_start:.0f}-{p_end:.0f}s",
+            "title": beat_title,
+            "clock": f"87'" if is_el_clasico else f"{p_start:.0f}s",
             "narrationText": narr,
             "playbackMode": "freeze" if btype == "freeze" else "normal_1.0x",
             "playbackRate": p_rate,
@@ -1190,11 +1652,13 @@ def build_golden_plate_proof_payload(
             "visualLayers": ov["visualLayers"],
             "overlayCount": ov["overlayCount"],
             "spokenTags": ov["spokenTags"],
+            "spotlightActors": ov["spotlightActors"],
             "structureGeometry": ov["structureGeometry"],
             "lightBeams": ov["lightBeams"],
+            "zoomTarget": ov["zoomTarget"],
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.2,
-            "backdropDimOpacity": 0.0,
+            "backdropDimOpacity": ov["backdropDimOpacity"],
         }
         segments.append({
             "id": bid,
@@ -1211,19 +1675,18 @@ def build_golden_plate_proof_payload(
             "director_mode": True,
             "director_data": dd,
         })
-        toks = _tokenize_caption_text(narr)
-        if toks:
-            span = max(0.5, aud_sec if aud_sec > 0.2 else (seg_f / fps) * 0.9)
-            step = span / float(len(toks))
-            for ti, tok in enumerate(toks):
-                subtitles.append({"text": tok, "start": round(cursor_s + ti * step, 3), "end": round(cursor_s + (ti + 1) * step, 3)})
+        if narr:
+            max_seg_span = max(0.5, (seg_f / fps) - 0.15)
+            span = min(max_seg_span, aud_sec if aud_sec > 0.2 else max_seg_span * 0.92)
+            _append_kinetic_subtitle_words(subtitles, narr, cursor_s, span)
         cursor_s += seg_f / fps
 
-    # 3) Clean 3.0s Summary Proof Card Outro — unique clip URL so Remotion dedup never drops it,
-    #    empty background `comparisonRows` so zero text collides behind `debatePhase`!
+    # 3) Clean 3.0s–4.0s Broadcast Verdict Outro (zero text collision, zero debug chrome!)
     if include_outro_sec > 0:
         seg_idx += 1
-        out_f = int(round(min(3.5, float(include_outro_sec)) * fps))
+        outro_aud_d = float(sc.get("outro_audio_duration_sec") or 0.0)
+        outro_dur = max(2.5, min(3.0, float(include_outro_sec)))
+        out_f = int(round(outro_dur * fps))
         outro_clip = "gp_proof_outro.mp4"
         if extract_media:
             src_intro = assets_clips / "gp_proof_intro.mp4"
@@ -1231,16 +1694,20 @@ def build_golden_plate_proof_payload(
             if src_intro.is_file():
                 shutil.copy2(src_intro, dst_outro)
             elif vid_p.is_file():
-                _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - 3.0), min(src_dur, 3.0), 3.15, 1.0, dst_outro, fps=int(fps))
+                _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - outro_dur), min(src_dur, outro_dur), outro_dur + 0.15, 1.0, dst_outro, fps=int(fps))
         outro_aud_url: Optional[str] = None
         if eff_outro_wav is not None:
             outro_aud_name = "gp_99_outro.wav"
             if extract_media:
-                shutil.copy2(str(eff_outro_wav), assets_audio / outro_aud_name)
+                try:
+                    from vision_pipeline.audio_mastering import master_audio_wav
+                    master_audio_wav(str(eff_outro_wav), assets_audio / outro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.5, (out_f / fps) - 0.20))
+                except Exception:
+                    shutil.copy2(str(eff_outro_wav), assets_audio / outro_aud_name)
             outro_aud_url = f"{asset_base_url}/audio/director_v2/{outro_aud_name}"
         elif extract_media:
             outro_aud_url = f"{asset_base_url}/audio/impact.mp3"
-        top_names = " · ".join(str(a.get("archetype_id", "")).replace("_", " ") for a in (gp.get("archetypes") or [])[:4])
+        verdict_chain = f"{passer_nm.split()[-1].upper()} {tb_dist_m}M PASS  →  {assister_nm.split()[-1].upper()} 1v1  →  {scorer_nm.split()[-1].upper()} FINISH"
         segments.append({
             "id": "gp_99_outro",
             "type": "clip",
@@ -1252,7 +1719,7 @@ def build_golden_plate_proof_payload(
             "duration_frames": out_f,
             "freeze_frames": 0,
             "freezeFrames": 0,
-            "title": "GOLDEN PLATE SUMMARY",
+            "title": "TACTICAL VERDICT",
             "director_mode": True,
             "director_data": {
                 "beatId": "gp_99_outro",
@@ -1260,7 +1727,7 @@ def build_golden_plate_proof_payload(
                 "beatType": "outro",
                 "beatIndex": seg_idx,
                 "totalBeats": total_segs,
-                "title": "GOLDEN PLATE SUMMARY",
+                "title": "TACTICAL VERDICT",
                 "clock": "FT",
                 "narrationText": eff_outro_text,
                 "playbackMode": "normal_1.0x",
@@ -1275,40 +1742,38 @@ def build_golden_plate_proof_payload(
                 "chapterBannerPosition": "top-center",
                 "backdropDimOpacity": 0.88,
                 "statsProofCard": {
-                    "title": "CAUSAL CHAIN VERIFIED",
-                    "homeTeam": def_team,
-                    "awayTeam": att_team,
-                    "scoreline": f"{len(gp.get('archetypes', []))} DETECTED",
+                    "title": "TACTICAL VERDICT",
+                    "homeTeam": def_name.upper(),
+                    "awayTeam": att_name.upper(),
+                    "scoreline": "87' WINNER" if is_el_clasico else "KEY PLAY",
                     "seamlessEdge": True,
                     "comparisonRows": [],
                     "debatePhase": {
                         "startFrame": 0,
-                        "title": "CAUSAL CHAIN VERIFIED",
-                        "question": top_names,
-                        "subtitle": "1.0x REAL-TIME · GEMINI 2.5 FLASH",
+                        "title": "HOW THE HIGH LINE BROKE",
+                        "question": verdict_chain,
+                        "subtitle": match_eyebrow,
                     },
                 },
             },
         })
         if eff_outro_text:
-            o_toks = _tokenize_caption_text(eff_outro_text)
-            if o_toks:
-                o_step = max(0.5, (out_f / fps) - 0.2) / float(len(o_toks))
-                for ti, tok in enumerate(o_toks):
-                    subtitles.append({"text": tok, "start": round(cursor_s + ti * o_step, 3), "end": round(cursor_s + (ti + 1) * o_step, 3)})
+            eff_o_span = min((out_f / fps) - 0.20, outro_aud_d if outro_aud_d > 0.2 else (out_f / fps) - 0.20)
+            _append_kinetic_subtitle_words(subtitles, eff_outro_text, cursor_s, eff_o_span)
         cursor_s += out_f / fps
 
     payload: Dict[str, Any] = {
-        "title": f"GOLDEN PLATE PROOF · {att_team} vs {def_team}",
-        "homeTeam": def_team,
-        "awayTeam": att_team,
-        "score": "1.0x",
+        "title": f"{'EL CLÁSICO' if is_el_clasico else f'{def_name} vs {att_name}'} · TACTICAL BREAKDOWN",
+        "homeTeam": def_name,
+        "awayTeam": att_name,
+        "score": "87'" if is_el_clasico else "LIVE",
         "segments": segments,
         "subtitles": subtitles,
         "durationInSeconds": round(cursor_s, 2),
         "compositionId": "TacticalMasterclass",
         "metadata": {
-            "engine": "golden_plate_proof_v1",
+            "engine": "broadcast_tactical_v2",
+            "public_mode": bool(public_mode),
             "director_mode": str(sc.get("director_mode") or "unknown"),
             "t_climax_s": round(t_climax_s, 2),
             "climax_scorer": sc.get("climax_scorer"),
@@ -1319,18 +1784,19 @@ def build_golden_plate_proof_payload(
             "total_duration_sec": round(cursor_s, 2),
         },
     }
-    gate = validate_golden_plate_render_gate(payload, fps=fps)
+    gate = validate_golden_plate_render_gate(payload, fps=fps, public_mode=public_mode)
     payload["metadata"]["pacing_audit"] = gate["pacing_audit"]
     payload["metadata"]["render_gate"] = gate
 
     out_json = run_p / "remotion_golden_plate_proof_payload.json"
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
-        "[GoldenPlate Proof] Saved %s | total=%.1fs | goal_ts=%ss | overlays=%d | moving=%.1f%% | frozen=%.1f%%",
+        "[Broadcast Proof] Saved %s | total=%.1fs | goal_ts=%ss | overlays=%d | subtitles=%d | moving=%.1f%% | frozen=%.1f%%",
         out_json,
         cursor_s,
         goal_video_ts_s,
         total_overlay_count,
+        len(subtitles),
         gate["pacing_audit"]["moving_pct"],
         gate["pacing_audit"]["frozen_pct"],
     )

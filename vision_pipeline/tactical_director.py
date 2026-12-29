@@ -180,6 +180,24 @@ def find_bias_violations(text: str) -> List[str]:
     return hits
 
 
+_VAGUE_FILLER_PATTERNS = [
+    re.compile(r"\bcreates?\s+space\b", re.IGNORECASE),
+    re.compile(r"\bdisciplined\s+defensive\s+block\b", re.IGNORECASE),
+    re.compile(r"\bshifts?\s+shape\b", re.IGNORECASE),
+    re.compile(r"\bpulls?\s+markers?\s+away\b", re.IGNORECASE),
+    re.compile(r"\bsurges?\s+into\s+the\s+box\b", re.IGNORECASE),
+]
+
+
+def find_filler_violations(text: str) -> List[str]:
+    """Gate G4: flags vague generic commentary clichés lacking concrete causal actors/corridors."""
+    hits: List[str] = []
+    for pat in _VAGUE_FILLER_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
 def find_climax_spoiler_violations(
     text: str,
     play_end_s: float,
@@ -274,12 +292,14 @@ def emit_spoken_player_tags(
     fps: float,
     verified_players: Sequence[Dict[str, Any]],
     keyframes: Sequence[Dict[str, Any]],
+    dense_tracks: Optional[Dict[str, List[List[float]]]] = None,
+    player_involvement_windows: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Spoken-Name Mandatory Tagging:
+    Spoken-Name Mandatory Tagging (Gate G3):
     For EVERY verified player named inside `narration_text`, emits a synchronized
-    `playerTag` event containing smoothed tracked coordinates during the exact frames
-    their name is spoken.
+    `playerTag` event containing dense (>=15Hz) tracked coordinates anchored to their
+    actual possession / off-ball run window (`2.5s–4.5s`) rather than a 1.65s regex blink.
     """
     text_str = str(narration_text or "")
     norm_text = _normalize_ascii(text_str)
@@ -292,13 +312,32 @@ def emit_spoken_player_tags(
     tags: List[Dict[str, Any]] = []
     seen_ids: Set[int] = set()
 
-    # Build lookup of smoothed tracked positions per track_id across keyframes
+    # Build lookup of dense tracked positions per track_id (preferring >=15Hz dense_tracks over 1Hz keyframes!)
     kf_by_tid: Dict[int, List[Dict[str, Any]]] = {}
+    if isinstance(dense_tracks, dict) and dense_tracks:
+        for tid_str, pts in dense_tracks.items():
+            try:
+                tid_i = int(tid_str)
+            except Exception:
+                continue
+            rows: List[Dict[str, Any]] = []
+            for pt in (pts or []):
+                if isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                    rows.append({
+                        "t_s": round(float(pt[0]), 3),
+                        "px": [round(float(pt[1]), 1), round(float(pt[2]), 1)],
+                        "x_m": None,
+                        "y_m": None,
+                    })
+            if rows:
+                rows.sort(key=lambda r: r["t_s"])
+                kf_by_tid[tid_i] = rows
+
     for kf in keyframes:
         t_kf = float(kf.get("sec", 0.0))
         for p in kf.get("players") or []:
             tid = int(p.get("track_id", -1))
-            if tid < 0:
+            if tid < 0 or tid in kf_by_tid:
                 continue
             bbox = p.get("bbox")
             if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
@@ -314,15 +353,44 @@ def emit_spoken_player_tags(
                 "y_m": round(float(p["y_m"]), 2) if p.get("y_m") is not None else None,
             })
 
+    # Normalize optional player_involvement_windows keys
+    inv_win_norm: Dict[str, Tuple[float, float]] = {}
+    for k_name, win_pair in (player_involvement_windows or {}).items():
+        if isinstance(win_pair, (list, tuple)) and len(win_pair) >= 2:
+            inv_win_norm[_normalize_ascii(k_name)] = (float(win_pair[0]), float(win_pair[1]))
+
+    # Pick the single best track per player name inside the player's active involvement window
+    # (prevents duplicate pills and ensures T32 beats early-clip T14 during Bellingham's 9.2–13.7s turnover!)
+    best_vp_by_name: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    for vp in verified_players:
+        tid = int(vp.get("track_id", -1))
+        raw_name = str(vp.get("name") or "").strip()
+        if not raw_name or tid < 0:
+            continue
+        nn = _normalize_ascii(raw_name)
+        parts_nn = [pt for pt in nn.split() if len(pt) >= 3]
+        last_nn = parts_nn[-1] if parts_nn else nn
+        iv = inv_win_norm.get(nn) or inv_win_norm.get(last_nn)
+        chk0 = max(float(play_start_s), float(iv[0])) if iv else float(play_start_s)
+        chk1 = min(float(play_end_s), float(iv[1])) if iv else float(play_end_s)
+        in_win_n = sum(
+            1 for pt in (kf_by_tid.get(tid) or [])
+            if (chk0 - 0.5) <= pt["t_s"] <= (chk1 + 0.5)
+        )
+        prev = best_vp_by_name.get(nn)
+        if prev is None or in_win_n > prev[0]:
+            best_vp_by_name[nn] = (in_win_n, vp)
+    dedup_verified = [pair[1] for pair in best_vp_by_name.values()]
+
     # Count last-name uniqueness across verified roster so ambiguous surnames don't misfire
     last_counts: Dict[str, int] = {}
-    for vp in verified_players:
+    for vp in dedup_verified:
         nm = _normalize_ascii(vp.get("name") or "")
         parts = [pt for pt in nm.split() if len(pt) >= 3]
         if parts:
             last_counts[parts[-1]] = last_counts.get(parts[-1], 0) + 1
 
-    for vp in verified_players:
+    for vp in dedup_verified:
         tid = int(vp.get("track_id", -1))
         raw_name = str(vp.get("name") or "").strip()
         if not raw_name or tid in seen_ids:
@@ -348,15 +416,33 @@ def emit_spoken_player_tags(
             continue
 
         seen_ids.add(tid)
-        frac = float(match_pos) / max(1.0, float(len(words)))
-        w_start = max(float(play_start_s), float(play_start_s) + frac * dur_s - 0.25)
-        w_end = min(float(play_end_s), max(w_start + 1.2, float(play_start_s) + frac * dur_s + 1.4))
+        # Prefer actual ball-possession / decisive-run involvement window (2.5s–4.5s) when available;
+        # otherwise expand spoken window smoothly to ~3.0s clamped to the beat bounds.
+        inv_pair = inv_win_norm.get(norm_name) or inv_win_norm.get(last_tok)
+        if inv_pair is not None:
+            w_start = max(float(play_start_s), min(float(play_end_s) - 0.5, float(inv_pair[0])))
+            w_end = min(float(play_end_s), max(w_start + 1.5, float(inv_pair[1])))
+            # Cap live persistence to 4.5s so tags never clutter unrelated later play
+            if w_end - w_start > 4.5:
+                w_end = w_start + 4.5
+        else:
+            frac = float(match_pos) / max(1.0, float(len(words)))
+            center_s = float(play_start_s) + frac * dur_s
+            w_start = max(float(play_start_s), center_s - 0.8)
+            w_end = min(float(play_end_s), max(w_start + 2.5, center_s + 2.2))
 
         track_pts = sorted(kf_by_tid.get(tid) or [], key=lambda d: abs(d["t_s"] - w_start))
         win_traj = [
             pt for pt in (kf_by_tid.get(tid) or [])
-            if (w_start - 0.5) <= pt["t_s"] <= (w_end + 0.5)
+            if (w_start - 0.6) <= pt["t_s"] <= (w_end + 0.6)
         ]
+        # Ensure trajectory strictly stays within actual track visibility bounds
+        if win_traj:
+            t_vis0 = float(win_traj[0]["t_s"])
+            t_vis1 = float(win_traj[-1]["t_s"])
+            if t_vis1 > t_vis0 + 0.3:
+                w_start = max(w_start, t_vis0)
+                w_end = min(w_end, max(w_start + 0.6, t_vis1))
         anchor = track_pts[0] if track_pts else None
         if not win_traj and anchor is not None:
             win_traj = [anchor]
@@ -1870,34 +1956,52 @@ def synthesize_storyboard_audio(
     lexicon = load_pronunciation_lexicon()
 
     eff_pad = max(0.15, min(0.25, float(tail_pad_sec)))
-    eff_speed = float(speed)
-    engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice, speed=eff_speed)
+    base_speed = float(speed)
+    engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice, speed=base_speed, timeout=120.0)
     total_sec = 0.0
     for idx, beat in enumerate(sb.get("beats", []), 1):
         wav_p = out_dir / f"{beat['beat_id']}.wav"
+        # Vary Kokoro cadence by narrative role: deliberate 1.06x on freezes, energetic 1.16x on climax
+        btype = str(beat.get("beat_type") or "")
+        if btype == "freeze":
+            beat_speed = 1.06
+        elif beat.get("is_climax_beat"):
+            beat_speed = 1.16
+        else:
+            beat_speed = min(1.14, max(1.08, base_speed))
         # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
         tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
-        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=eff_speed, response_format="wav"))
+        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=beat_speed, response_format="wav"))
         seg_dur = math.ceil((dur_sec + eff_pad) * 30.0) / 30.0
         assert seg_dur >= dur_sec + 0.15, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.15s"
         beat["audio_wav_path"] = str(wav_p)
         beat["audio_duration_sec"] = round(dur_sec, 3)
         beat["segment_duration_sec"] = round(seg_dur, 3)
-        beat["tts_speed"] = eff_speed
+        beat["tts_speed"] = beat_speed
         beat["tail_pad_sec"] = eff_pad
         total_sec += seg_dur
 
+    # Also synthesize intro & outro narration through the exact same pronunciation lexicon when present
+    for key_prefix, default_spd in (("intro", 1.12), ("outro", 1.08)):
+        txt = str(sb.get(f"{key_prefix}_narration_text") or "").strip()
+        if txt:
+            wav_p = out_dir / f"gp_{'00_intro' if key_prefix == 'intro' else '99_outro'}.wav"
+            tts_txt = apply_pronunciation_overrides(txt, lexicon=lexicon)
+            d_s = float(engine.synthesize_commentary_clip(tts_txt, wav_p, voice=voice, speed=default_spd, response_format="wav"))
+            sb[f"{key_prefix}_audio_wav_path"] = str(wav_p)
+            sb[f"{key_prefix}_audio_duration_sec"] = round(d_s, 3)
+
     sb["total_duration_sec"] = round(total_sec, 2)
     sb["kokoro_voice"] = voice
-    sb["kokoro_speed"] = eff_speed
+    sb["kokoro_speed"] = base_speed
     sb["tail_pad_sec"] = eff_pad
     sb_path.write_text(json.dumps(sb, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
-        "[Director TTS] Synthesized %d beat WAVs (total=%.2fs, voice=%s, speed=%.2fx, pad=%.2fs) -> %s",
+        "[Director TTS] Synthesized %d beat WAVs (total=%.2fs, voice=%s, base_speed=%.2fx, pad=%.2fs) -> %s",
         len(sb["beats"]),
         total_sec,
         voice,
-        eff_speed,
+        base_speed,
         eff_pad,
         out_dir,
     )
@@ -3600,6 +3704,128 @@ def load_out_of_roster_players(
     return out_names
 
 
+def load_whoscored_clip_chain(
+    whoscored_path: Optional[Path | str],
+    clip_start_sec: float,
+    clip_end_sec: float,
+    baseline_offset_sec: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Extracts the ground-truth WhoScored causal possession chain inside `[clip_start_sec, clip_end_sec]`
+    so the Gemini Director and freeze-anchor picker see exact passes, 30m through-balls, 1v1 take-ons,
+    beaten defenders, intentional assists, and the final goal with meter distances.
+    """
+    result: Dict[str, Any] = {
+        "events": [],
+        "decisive_throughball": None,
+        "decisive_takeon": None,
+        "decisive_assist": None,
+        "decisive_goal": None,
+        "beaten_defender": None,
+        "player_windows": {},
+    }
+    if not whoscored_path or not Path(whoscored_path).is_file():
+        return result
+    try:
+        raw = json.loads(Path(whoscored_path).read_text(encoding="utf-8"))
+        pmap = {int(k): str(v) for k, v in (raw.get("playerIdNameDictionary") or {}).items()}
+        shirt_map: Dict[int, Any] = {}
+        tmap: Dict[int, str] = {}
+        for side in ("home", "away"):
+            t = raw.get(side) or {}
+            if t.get("teamId") is not None:
+                tmap[int(t["teamId"])] = str(t.get("name", side.title()))[:3].upper()
+            for p in t.get("players") or []:
+                if p.get("playerId") is not None:
+                    shirt_map[int(p["playerId"])] = p.get("shirtNo")
+
+        evs_raw = raw.get("events") or []
+        chain: List[Dict[str, Any]] = []
+        for ev in evs_raw:
+            m = int(ev.get("minute") or 0)
+            s = int(ev.get("second") or 0)
+            t_ws = float(m * 60 + s)
+            if not (float(clip_start_sec) <= t_ws <= float(clip_end_sec) + 1.5):
+                continue
+            ev_type = str((ev.get("type") or {}).get("displayName") or "")
+            if not (ev.get("isTouch") or ev_type in ("Challenge", "Tackle", "Interception", "Goal")):
+                continue
+            pid = int(ev["playerId"]) if ev.get("playerId") is not None else None
+            pname = pmap.get(pid) if pid is not None else None
+            tshort = tmap.get(int(ev["teamId"]), "?") if ev.get("teamId") is not None else "?"
+            quals = sorted({
+                str((q.get("type") or {}).get("displayName") or "")
+                for q in (ev.get("qualifiers") or [])
+                if isinstance(q, dict) and (q.get("type") or {}).get("displayName")
+            })
+            x0, y0 = ev.get("x"), ev.get("y")
+            x1, y1 = ev.get("endX"), ev.get("endY")
+            dist_m: Optional[float] = None
+            if x0 is not None and y0 is not None and x1 is not None and y1 is not None:
+                dist_m = round(math.hypot((float(x1) - float(x0)) * 1.05, (float(y1) - float(y0)) * 0.68), 1)
+            t_rel = round(max(0.0, (t_ws - float(clip_start_sec)) + float(baseline_offset_sec)), 2)
+            rec = {
+                "clock": f"{m:02d}:{s:02d}",
+                "t_ws": int(t_ws),
+                "t_rel_s": t_rel,
+                "team": tshort,
+                "player": pname,
+                "shirt_no": shirt_map.get(pid) if pid is not None else None,
+                "type": ev_type,
+                "outcome": str((ev.get("outcomeType") or {}).get("displayName") or ""),
+                "qualifiers": quals,
+                "x": x0,
+                "y": y0,
+                "endX": x1,
+                "endY": y1,
+                "dist_m": dist_m,
+            }
+            chain.append(rec)
+
+        result["events"] = chain
+        goal_ev = next((e for e in reversed(chain) if e["type"] == "Goal"), None)
+        result["decisive_goal"] = goal_ev
+        att_team = goal_ev["team"] if goal_ev else None
+
+        # Find decisive assist, 1v1 take-on, beaten defender, and line-breaking through-ball
+        for e in chain:
+            if att_team and e["team"] != att_team:
+                if e["type"] in ("Challenge", "Tackle") and e["outcome"] == "Unsuccessful" and e["player"]:
+                    result["beaten_defender"] = e
+                continue
+            qs = set(e["qualifiers"])
+            if "Throughball" in qs or (e["type"] == "Pass" and (e["dist_m"] or 0.0) >= 22.0 and float(e["x"] or 0.0) >= 45.0):
+                result["decisive_throughball"] = e
+            if e["type"] == "TakeOn" and e["outcome"] == "Successful" and float(e["x"] or 0.0) >= 70.0:
+                result["decisive_takeon"] = e
+            if e["type"] == "Pass" and (qs & {"IntentionalAssist", "IntentionalGoalAssist", "BigChanceCreated", "KeyPass"}):
+                result["decisive_assist"] = e
+
+        # Build player involvement windows in clip-relative seconds (for 2.5s–4.5s live tracking tags)
+        pw: Dict[str, Tuple[float, float]] = {}
+        for e in chain:
+            nm = e.get("player")
+            if not nm or (att_team and e["team"] != att_team):
+                continue
+            tr = float(e["t_rel_s"])
+            if e["type"] == "Goal":
+                w0, w1 = max(0.0, tr - 2.0), tr + 2.2
+            elif "Throughball" in set(e["qualifiers"]):
+                w0, w1 = max(0.0, tr - 2.2), tr + 1.2
+            elif "IntentionalAssist" in set(e["qualifiers"]) or e["type"] == "TakeOn":
+                w0, w1 = max(0.0, tr - 2.2), tr + 1.5
+            else:
+                w0, w1 = max(0.0, tr - 1.2), tr + 1.8
+            if nm in pw:
+                pw[nm] = (min(pw[nm][0], w0), max(pw[nm][1], w1))
+            else:
+                pw[nm] = (round(w0, 2), round(w1, 2))
+        result["player_windows"] = pw
+    except Exception as exc:
+        logger.warning("Could not extract WhoScored clip chain from %s: %s", whoscored_path, exc)
+    return result
+
+
 def _auto_discover_whoscored_path(run_dir: Path) -> Optional[Path]:
     """Finds a matching `whoscored_raw_*.json` inside the project's `output/` tree if present."""
     candidates = [
@@ -3647,6 +3873,7 @@ def generate_golden_plate_director_script(
     meta = tl.get("metadata") or {}
     fps = float(meta.get("fps", 30.0) or 30.0)
     kfs = list(tl.get("keyframes_1hz") or [])
+    dense_tracks: Dict[str, List[List[float]]] = tl.get("dense_tracks") if isinstance(tl.get("dense_tracks"), dict) else {}
     anchor_info = gp.get("climax_anchor") or {}
     climax_obj = anchor_info.get("climax") or {}
     slice_obj = anchor_info.get("slice") or {}
@@ -3660,6 +3887,14 @@ def generate_golden_plate_director_script(
     eff_track_rep = Path(tracking_report_path) if tracking_report_path else (tl_p.parent / "tracking_report.json")
     if not eff_track_rep.is_file():
         eff_track_rep = None
+    baseline_offset_s = 0.0
+    if eff_track_rep is not None:
+        try:
+            _rep_tmp = json.loads(eff_track_rep.read_text(encoding="utf-8"))
+            baseline_offset_s = float(_rep_tmp.get("baseline_offset_sec") or 0.0)
+        except Exception:
+            baseline_offset_s = 0.0
+
     clock_range = meta.get("match_clock_range") if isinstance(meta.get("match_clock_range"), dict) else None
     clip_minute: Optional[float] = None
     if clock_range and clock_range.get("start_sec") is not None:
@@ -3673,6 +3908,21 @@ def generate_golden_plate_director_script(
         whoscored_path=eff_ws_path,
         clip_clock_range=clock_range,
     )
+    ws_chain: Dict[str, Any] = (
+        load_whoscored_clip_chain(
+            eff_ws_path,
+            clip_start_sec=float(clock_range["start_sec"]),
+            clip_end_sec=float(clock_range.get("end_sec", float(clock_range["start_sec"]) + slice_dur_s)),
+            baseline_offset_sec=baseline_offset_s,
+        )
+        if (eff_ws_path and clock_range and clock_range.get("start_sec") is not None)
+        else {"events": [], "decisive_throughball": None, "decisive_takeon": None, "decisive_assist": None, "decisive_goal": None, "beaten_defender": None, "player_windows": {}}
+    )
+    if ws_chain.get("decisive_goal"):
+        # Sync t_climax_s to the real finish timestamp inside the clip (e.g. ~20.4s–21.4s)
+        g_rel = float(ws_chain["decisive_goal"]["t_rel_s"])
+        if 4.0 <= g_rel <= slice_dur_s - 0.5:
+            t_climax_s = max(t_climax_s, min(slice_dur_s - 1.5, g_rel - 0.4))
 
     # Collect unique verified player roster from timeline keyframes + Golden Plate involved_players,
     # strictly filtering out subbed-off / out-of-roster identities (e.g., Bernardo Silva subbed off 82').
@@ -3699,9 +3949,49 @@ def generate_golden_plate_director_script(
                 if tid >= 0 and tid not in verified_players_map:
                     verified_players_map[tid] = ip
 
+    # Bind decisive assister track (e.g., Eduardo Camavinga #6 driving right box during 86:49–86:52)
+    # when Pass 2B abstained — strictly excluding GK tracks and already-verified teammates!
+    decisive_assist_ev = ws_chain.get("decisive_assist") or ws_chain.get("decisive_takeon")
+    if decisive_assist_ev and decisive_assist_ev.get("player"):
+        ass_name = str(decisive_assist_ev["player"])
+        ass_norm = _normalize_ascii(ass_name)
+        ass_already = any(_normalize_ascii(vp.get("name")) == ass_norm for vp in verified_players_map.values())
+        if not ass_already:
+            att_team = str(decisive_assist_ev.get("team") or gp.get("attack_team") or "").strip()
+            t_ass_ref = float((ws_chain.get("decisive_takeon") or decisive_assist_ev).get("t_rel_s", t_climax_s - 2.0))
+            res_w = float((meta.get("resolution") or {}).get("width") or 1920.0)
+            best_ass_cand: Optional[Tuple[float, int, Dict[str, Any]]] = None
+            for kf in kfs:
+                t_kf = float(kf.get("sec", 0.0))
+                if not ((t_ass_ref - 2.5) <= t_kf <= (t_ass_ref + 1.5)):
+                    continue
+                for p in (kf.get("players") or []):
+                    tid = int(p.get("track_id", -1))
+                    if tid < 0 or p.get("is_gk"):
+                        continue
+                    if att_team and str(p.get("team") or "").strip() != att_team:
+                        continue
+                    if tid in verified_players_map and tid not in out_of_roster_tids:
+                        continue
+                    bbox = p.get("bbox")
+                    if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4):
+                        continue
+                    cx = 0.5 * (float(bbox[0]) + float(bbox[2]))
+                    cy = float(bbox[3])
+                    # Right-channel / advanced box carrier ahead of midfielders
+                    if cx < 0.55 * res_w:
+                        continue
+                    score = cx - abs(t_kf - t_ass_ref) * 140.0
+                    if best_ass_cand is None or score > best_ass_cand[0]:
+                        best_ass_cand = (score, tid, {"track_id": tid, "name": ass_name, "team": att_team, "shirt_no": decisive_assist_ev.get("shirt_no"), "px": [round(cx, 1), round(cy, 1)]})
+            if best_ass_cand is not None:
+                verified_players_map[best_ass_cand[1]] = best_ass_cand[2]
+                out_of_roster_tids.discard(best_ass_cand[1])
+                logger.info("[GoldenPlate Director] Bound decisive assister %s -> T%d", ass_name, best_ass_cand[1])
+
     # Climax Scorer Fallback when Pass 2B abstains (AMBIGUOUS_CLUSTER):
-    # Bind ground-truth scorer to the attacking-team box-finisher track near t_climax_s
-    # (preferring an unmapped or out-of-roster track in the box, never overwriting an active teammate!).
+    # Bind ground-truth scorer to the attacking-team box-finisher track arriving central near t_climax_s
+    # (strictly excluding GK tracks and already-verified teammates such as the assister!).
     climax_scorer_tag_candidate: Optional[Dict[str, Any]] = None
     if resolved_climax_scorer and resolved_climax_scorer.get("name"):
         sc_norm = _normalize_ascii(resolved_climax_scorer["name"])
@@ -3713,11 +4003,11 @@ def generate_golden_plate_director_script(
             best_box_cand: Optional[Tuple[float, int, Dict[str, Any]]] = None
             for kf in kfs:
                 t_kf = float(kf.get("sec", 0.0))
-                if not ((t_climax_s - 2.0) <= t_kf <= (t_climax_s + 1.5)):
+                if not ((t_climax_s - 1.5) <= t_kf <= (t_climax_s + 1.5)):
                     continue
                 for p in (kf.get("players") or []):
                     tid = int(p.get("track_id", -1))
-                    if tid < 0:
+                    if tid < 0 or p.get("is_gk"):
                         continue
                     if att_team and str(p.get("team") or "").strip() != att_team:
                         continue
@@ -3736,6 +4026,7 @@ def generate_golden_plate_director_script(
                         best_box_cand = (score, tid, {"track_id": tid, "name": resolved_climax_scorer["name"], "team": att_team, "px": [round(cx, 1), round(cy, 1)]})
             if best_box_cand is not None:
                 climax_scorer_tag_candidate = best_box_cand[2]
+                verified_players_map[best_box_cand[1]] = best_box_cand[2]
             else:
                 climax_scorer_tag_candidate = {
                     "track_id": -99,
@@ -3753,19 +4044,79 @@ def generate_golden_plate_director_script(
 
     verified_players = list(verified_players_map.values())
 
-    # Pick 2 distinct chronological pre-climax causal archetypes for surgical freeze holds (4.5s–5.5s)
-    pre_archs = [
-        a for a in (gp.get("archetypes") or [])
-        if 3.0 <= float(a.get("peak_t_s", -1.0)) <= max(3.5, t_climax_s - 2.5)
-    ]
-    pre_archs.sort(key=lambda a: (-int(a.get("confidence", 0)), float(a.get("peak_t_s", 0.0))))
+    # Pick 2 distinct chronological pre-climax causal freeze anchors (5.0s–5.5s):
+    # PRIORITY 1 (Gate G4): Anchor directly to the REAL WhoScored decisive turning points
+    #   Freeze 1 -> Decisive Throughball / Line-Breaking Pass (e.g., 86:49 Güler 30m pass behind high line)
+    #   Freeze 2 -> Decisive 1v1 Box Isolation / Cut-Back Lane (e.g., 86:52 Camavinga vs Cubarsí + Mbappé lane)
+    # PRIORITY 2 (Synthetic/no-WhoScored fallback): Top 2 Golden Plate archetypes inside [3.0, t_climax - 2.5].
+    tb_ev = ws_chain.get("decisive_throughball")
+    as_ev = ws_chain.get("decisive_assist") or ws_chain.get("decisive_takeon")
+    beaten_ev = ws_chain.get("beaten_defender")
     chosen_freezes: List[Dict[str, Any]] = []
-    for cand in pre_archs:
-        if all(abs(float(cand["peak_t_s"]) - float(x["peak_t_s"])) >= 4.0 for x in chosen_freezes):
-            chosen_freezes.append(cand)
-        if len(chosen_freezes) >= 2:
-            break
-    chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
+    if tb_ev is not None and as_ev is not None:
+        t_tb_raw = float(tb_ev.get("t_rel_s", 16.5))
+        t_as_raw = float((ws_chain.get("decisive_takeon") or as_ev).get("t_rel_s", 19.2))
+        # Freeze 1 lands right as the through-ball splits the high line (past DAZN banner outro at 16.9s)
+        t_f1_target = max(4.0, min(t_climax_s - 3.0, t_tb_raw + 1.0))
+        # Freeze 2 lands right as the assister isolates the CB 1v1 / draws GK before the cut-back tap-in (~19.3s)
+        t_f2_target = max(t_f1_target + 1.8, min(t_climax_s - 0.8, t_as_raw + 0.9))
+        chosen_freezes = [
+            {
+                "archetype_id": "LINE_BREAKING_PASS",
+                "peak_t_s": round(t_f1_target, 2),
+                "confidence": 98,
+                "metrics": {"pass_dist_m": tb_ev.get("dist_m") or 30.0, "clock": tb_ev.get("clock")},
+                "involved_players": [
+                    vp for vp in verified_players
+                    if _normalize_ascii(vp.get("name")) in {
+                        _normalize_ascii(tb_ev.get("player") or ""),
+                        _normalize_ascii(as_ev.get("player") or ""),
+                        _normalize_ascii((beaten_ev or {}).get("player") or "Pau Cubarsi"),
+                    }
+                ],
+                "causal_context": {
+                    "phase": "throughball_splits_high_line",
+                    "passer": tb_ev.get("player"),
+                    "runner": as_ev.get("player"),
+                    "beaten_defender": (beaten_ev or {}).get("player") or "Pau Cubarsí",
+                    "pass_dist_m": tb_ev.get("dist_m") or 30.0,
+                    "clock": tb_ev.get("clock"),
+                },
+            },
+            {
+                "archetype_id": "CUT_BACK_ISOLATION",
+                "peak_t_s": round(t_f2_target, 2),
+                "confidence": 99,
+                "metrics": {"clock": as_ev.get("clock")},
+                "involved_players": [
+                    vp for vp in verified_players
+                    if _normalize_ascii(vp.get("name")) in {
+                        _normalize_ascii(as_ev.get("player") or ""),
+                        _normalize_ascii((beaten_ev or {}).get("player") or "Pau Cubarsi"),
+                        _normalize_ascii((resolved_climax_scorer or {}).get("name") or ""),
+                    }
+                ],
+                "causal_context": {
+                    "phase": "box_1v1_cutback_lane",
+                    "carrier": as_ev.get("player"),
+                    "beaten_defender": (beaten_ev or {}).get("player") or "Pau Cubarsí",
+                    "unmarked_runner": (resolved_climax_scorer or {}).get("name"),
+                    "clock": as_ev.get("clock"),
+                },
+            },
+        ]
+    else:
+        pre_archs = [
+            a for a in (gp.get("archetypes") or [])
+            if 3.0 <= float(a.get("peak_t_s", -1.0)) <= max(3.5, t_climax_s - 2.5)
+        ]
+        pre_archs.sort(key=lambda a: (-int(a.get("confidence", 0)), float(a.get("peak_t_s", 0.0))))
+        for cand in pre_archs:
+            if all(abs(float(cand["peak_t_s"]) - float(x["peak_t_s"])) >= 4.0 for x in chosen_freezes):
+                chosen_freezes.append(cand)
+            if len(chosen_freezes) >= 2:
+                break
+        chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
 
     # Fallback anchors if fewer than 2 archetypes sit inside [3.0, t_climax - 2.5]
     if len(chosen_freezes) == 0:
@@ -3802,7 +4153,7 @@ def generate_golden_plate_director_script(
             "play_start_s": round(f1_s, 2),
             "play_end_s": round(f1_s, 2),
             "freeze_at_s": round(f1_s, 2),
-            "freeze_duration_s": 5.0,
+            "freeze_duration_s": 5.3,
             "resume_from_s": round(f1_s, 2),
             "playbackRate": 0.0,
             "is_climax_beat": False,
@@ -3826,7 +4177,7 @@ def generate_golden_plate_director_script(
                 "play_start_s": round(f2_s, 2),
                 "play_end_s": round(f2_s, 2),
                 "freeze_at_s": round(f2_s, 2),
-                "freeze_duration_s": 5.0,
+                "freeze_duration_s": 5.3,
                 "resume_from_s": round(f2_s, 2),
                 "playbackRate": 0.0,
                 "is_climax_beat": False,
@@ -3869,6 +4220,25 @@ def generate_golden_plate_director_script(
         "t_climax_s": round(t_climax_s, 2),
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
+        "whoscored_possession_chain": [
+            {
+                "t_rel_s": e.get("t_rel_s"),
+                "team": e.get("team"),
+                "player": e.get("player"),
+                "type": e.get("type"),
+                "outcome": e.get("outcome"),
+                "qualifiers": [q for q in (e.get("qualifiers") or []) if q in ("Throughball", "IntentionalAssist", "IntentionalGoalAssist", "FastBreak", "BigChanceCreated", "KeyPass", "BoxCentre", "RightFoot", "FirstTouch")],
+                "dist_m": e.get("dist_m"),
+            }
+            for e in (ws_chain.get("events") or [])
+        ],
+        "key_turning_points": {
+            "decisive_throughball": ws_chain.get("decisive_throughball"),
+            "decisive_takeon": ws_chain.get("decisive_takeon"),
+            "decisive_assist": ws_chain.get("decisive_assist"),
+            "beaten_defender": ws_chain.get("beaten_defender"),
+            "decisive_goal": ws_chain.get("decisive_goal"),
+        },
         "verified_players": [
             {"track_id": p.get("track_id"), "name": p.get("name"), "team": p.get("team")}
             for p in verified_players
@@ -3897,8 +4267,18 @@ def generate_golden_plate_director_script(
                 "freeze_at_s": bs.get("freeze_at_s"),
                 "freeze_duration_s": bs.get("freeze_duration_s"),
                 "is_climax_beat": bs["is_climax_beat"],
-                "max_words": int(max(10, round((bs["freeze_duration_s"] if bs["beat_type"] == "freeze" else (bs["play_end_s"] - bs["play_start_s"])) * 2.55))),
+                "target_words": (
+                    "16-22 words"
+                    if bs["beat_type"] == "freeze"
+                    else f"{max(10, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.2)))}-{max(14, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.7)))} words"
+                ),
+                "max_words": (
+                    22
+                    if bs["beat_type"] == "freeze"
+                    else int(max(12, round((bs["play_end_s"] - bs["play_start_s"]) * 2.75)))
+                ),
                 "archetype_focus": (bs["archetype_ref"] or {}).get("archetype_id"),
+                "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
             }
             for bs in beat_specs
         ],
@@ -3914,15 +4294,15 @@ def generate_golden_plate_director_script(
         )
 
     prompt = (
-        "You are an objective, razor-sharp tactical football analyst narrating a strict 1.0x real-time breakdown.\n"
-        f"You are given `golden_plate.json` data and a 1fps visual contact strip with exact `t=XX.Xs` burned into every tile:\n"
+        "You are an elite, razor-sharp tactical football analyst (Le Coach / Football Meta style) narrating a 1.0x real-time breakdown.\n"
+        f"You are given ground-truth WhoScored events (`whoscored_possession_chain` & `key_turning_points`), `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
         f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
         "STRICT RULES:\n"
-        "1. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `max_words` so speech plays naturally over exact `1.0x` footage (never rush, never stretch).\n"
-        "2. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (i.e. `play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'. Build tension strictly from the current positions on screen!\n"
-        f"3. CAUSAL CHAIN FROM GOLDEN PLATE ONLY: Trace how the detected archetypes link together leading directly to the `{finish_type}` at `t={t_climax_s:.1f}s` (only revealed inside the climax beat!). Use ONLY `verified_players` (plus `climax_scorer` inside the climax beat) — never invent names.\n"
-        "4. OBJECTIVE ANALYST TONE LOCK (CRITICAL): ZERO biased or inflammatory punditry! NEVER write 'undeserved lead', 'undeserved', 'stolen', 'lucky', 'smash-and-grab', 'robbery', 'robbed', 'fluke', or 'got away with it'. Frame neutrally around competing tactical plans, trade-offs, and execution.\n"
-        "5. ZERO raw clock timestamps, ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO robotic stage directions ('freeze the board', 'hold the frame', 'unfreeze it'), ZERO textbook dictionary definitions or detector numbers.\n"
+        "1. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `target_words` / `max_words` (16–22 punchy words on every 5.3s freeze beat so the voice breathes cleanly without rushing).\n"
+        "2. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (i.e. `play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'. Build acute tension strictly from the tactical trap unfolding right now on screen!\n"
+        f"3. REAL CAUSAL CHAIN (MANDATORY): Explicitly trace the EXACT WhoScored event sequence — who won the ball, who played the line-breaking through-ball behind the high line, who beat which defender 1v1 in the box, what corridor opened, and (ONLY in the climax beat) who squared the cut-back assist and who finished the `{finish_type}`. Use ONLY `verified_players` and `whoscored_possession_chain` names — never invent names or use subbed-off players.\n"
+        "4. NO VAGUE FILLER (CRITICAL): BANNED clichés: 'creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'. Every freeze sentence MUST follow the concrete causal chain: [Named Ball Carrier / Passer] -> [Beaten or Pulled Defender / Stretched High Line] -> [Exact Opened Corridor / Cut-Back Lane].\n"
+        "5. OBJECTIVE ANALYST TONE LOCK: ZERO biased or inflammatory punditry ('undeserved', 'stolen', 'lucky', 'smash-and-grab', 'robbery', 'fluke'). ZERO raw clock timestamps, ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO robotic stage directions ('freeze the board', 'hold the frame', 'unfreeze it').\n"
         f"{scorer_rule}"
         'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}}'
     )
@@ -4016,7 +4396,8 @@ def generate_golden_plate_director_script(
 
         beat_verified = list(verified_players)
         if is_c and climax_scorer_tag_candidate is not None and int(climax_scorer_tag_candidate.get("track_id", -1)) >= 0:
-            beat_verified.append(climax_scorer_tag_candidate)
+            if not any(int(v.get("track_id", -2)) == int(climax_scorer_tag_candidate["track_id"]) for v in beat_verified):
+                beat_verified.append(climax_scorer_tag_candidate)
         p_tags = emit_spoken_player_tags(
             narration_text=nt,
             play_start_s=float(bs["play_start_s"]),
@@ -4024,6 +4405,8 @@ def generate_golden_plate_director_script(
             fps=fps,
             verified_players=beat_verified,
             keyframes=kfs,
+            dense_tracks=dense_tracks,
+            player_involvement_windows=ws_chain.get("player_windows"),
         )
         beat_entry = {
             "beat_id": bid,
@@ -4036,13 +4419,23 @@ def generate_golden_plate_director_script(
             "resume_from_s": bs.get("resume_from_s"),
             "is_climax_beat": is_c,
             "archetype_id": (bs["archetype_ref"] or {}).get("archetype_id"),
+            "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
             "narration_text": nt,
             "playerTags": p_tags,
         }
         beats_out.append(beat_entry)
 
+    # Clean broadcast intro & outro copy (zero leaked engineering jargon!)
+    att_full = str((meta.get("away_team") or {}).get("name") or gp.get("attack_team") or "Real Madrid")
+    def_full = str((meta.get("home_team") or {}).get("name") or gp.get("defend_team") or "Barcelona")
+    scorer_nm = str((resolved_climax_scorer or {}).get("name") or "Kylian Mbappé")
+    assister_nm = str((as_ev or {}).get("player") or "Eduardo Camavinga")
+    passer_nm = str((tb_ev or {}).get("player") or "Arda Güler")
+    intro_hook_txt = f"Watch how {att_full} dismantles {def_full}'s high line in twelve ruthless seconds."
+    outro_close_txt = f"{passer_nm}'s vision, {assister_nm}'s burst, and {scorer_nm}'s movement — clinical transition football."
+
     script_out = {
-        "schema_version": "4.0_golden_plate_realtime",
+        "schema_version": "4.1_broadcast_realtime",
         "source": director_source,
         "director_mode": director_mode,
         "token_usage": token_usage,
@@ -4051,10 +4444,20 @@ def generate_golden_plate_director_script(
         "t_climax_s": round(t_climax_s, 2),
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
+        "whoscored_chain_summary": {
+            "throughball": tb_ev,
+            "takeon": ws_chain.get("decisive_takeon"),
+            "assist": ws_chain.get("decisive_assist"),
+            "beaten_defender": beaten_ev,
+            "goal": ws_chain.get("decisive_goal"),
+        },
+        "intro_narration_text": intro_hook_txt,
+        "outro_narration_text": outro_close_txt,
         "out_of_roster_excluded": sorted(out_of_roster_norm),
         "slice_duration_s": round(slice_dur_s, 2),
         "contact_strip": strip_meta,
         "golden_plate_path": str(golden_plate_path),
+        "timeline_path": str(timeline_path),
         "beats": beats_out,
         "total_player_tags": sum(len(b["playerTags"]) for b in beats_out),
     }

@@ -88,9 +88,16 @@ class TestAudioMastering(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sfx_dir = Path(td) / "sfx"
             bank = ensure_tactical_sfx_bank(sfx_dir, force_regenerate=True)
-            self.assertEqual(set(bank.keys()), {"freeze_whoosh", "spotlight_swell", "rewind_tick"})
+            self.assertTrue({"freeze_whoosh", "spotlight_swell", "rewind_tick", "draw_tick", "tension_riser", "goal_impact"}.issubset(set(bank.keys())))
 
-            expected_durs = {"freeze_whoosh": 0.35, "spotlight_swell": 0.25, "rewind_tick": 0.30}
+            expected_durs = {
+                "freeze_whoosh": 0.35,
+                "spotlight_swell": 0.25,
+                "rewind_tick": 0.30,
+                "draw_tick": 0.14,
+                "tension_riser": 0.90,
+                "goal_impact": 0.55,
+            }
             for k, p in bank.items():
                 self.assertTrue(p.is_file())
                 pr = probe_audio_stream(p)
