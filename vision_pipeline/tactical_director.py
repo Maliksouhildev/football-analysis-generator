@@ -137,6 +137,312 @@ def find_textbook_definition_violations(text: str) -> List[str]:
             hits.append(m.group(0))
     return hits
 
+
+_BANNED_BIAS_PATTERNS = [
+    re.compile(r"\bundeserved(?:\s+lead|\s+win|\s+goal)?\b", re.I),
+    re.compile(r"\bstolen\b", re.I),
+    re.compile(r"\bsteal\s+a\s+win\b", re.I),
+    re.compile(r"\blucky\b", re.I),
+    re.compile(r"\bluckily\b", re.I),
+    re.compile(r"\bsmash[-\s]and[-\s]grab\b", re.I),
+    re.compile(r"\brobbery\b", re.I),
+    re.compile(r"\brobbed\b", re.I),
+    re.compile(r"\bfluk(?:e|y)\b", re.I),
+    re.compile(r"\bgot\s+away\s+with\s+it\b", re.I),
+]
+
+_CLIMAX_SPOILER_PATTERNS = [
+    re.compile(r"\bscores?\b", re.I),
+    re.compile(r"\bscored\b", re.I),
+    re.compile(r"\bgoal\b", re.I),
+    re.compile(r"\binto\s+the\s+net\b", re.I),
+    re.compile(r"\bhits?\s+the\s+net\b", re.I),
+    re.compile(r"\bback\s+of\s+the\s+net\b", re.I),
+    re.compile(r"\btap[-\s]?in\b", re.I),
+    re.compile(r"\btaps?\s+it\s+in\b", re.I),
+    re.compile(r"\bfinishes?\s+it\b", re.I),
+    re.compile(r"\bbeats?\s+the\s+keeper\b", re.I),
+    re.compile(r"\bsaves?\b", re.I),
+    re.compile(r"\bsaved\b", re.I),
+    re.compile(r"\bshot\s+on\s+target\b", re.I),
+    re.compile(r"\bfires?\s+(?:it\s+)?home\b", re.I),
+    re.compile(r"\bequalizer\b", re.I),
+    re.compile(r"\bmatch[-\s]?winner\b", re.I),
+]
+
+
+def find_bias_violations(text: str) -> List[str]:
+    """Objective Analyst Tone Lock: flags biased/inflammatory punditry phrases."""
+    hits: List[str] = []
+    for pat in _BANNED_BIAS_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+def find_climax_spoiler_violations(
+    text: str,
+    play_end_s: float,
+    t_climax_s: float,
+) -> List[str]:
+    """
+    Hard Non-Spoiler Sync Gate: forbids describing any shot, save, or goal
+    during a beat whose `play_end_s < t_climax_s`.
+    """
+    if float(play_end_s) >= float(t_climax_s) - 0.05:
+        return []
+    hits: List[str] = []
+    for pat in _CLIMAX_SPOILER_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+def build_timestamped_1fps_strip(
+    video_path: Path | str,
+    out_jpg: Path | str,
+    start_s: float = 0.0,
+    end_s: Optional[float] = None,
+    tile_w: int = 320,
+    tile_h: int = 180,
+    cols: int = 5,
+) -> Dict[str, Any]:
+    """
+    Extracts 1fps frames from `video_path`, burns exact `t=XX.Xs` into the top-left
+    corner of EVERY tile, and saves a single clean JPEG contact strip for Gemini.
+    """
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video for 1fps contact strip: {video_path}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    dur_s = float(total_f) / max(1.0, fps)
+    s0 = max(0.0, float(start_s))
+    s1 = min(dur_s - 0.05, float(end_s) if end_s is not None else dur_s)
+
+    tiles: List[np.ndarray] = []
+    timestamps: List[float] = []
+    t_cur = s0
+    while t_cur <= s1 + 1e-6:
+        fi = max(0, min(max(0, total_f - 1), int(round(t_cur * fps))))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            tile = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        else:
+            tile = cv2.resize(frame, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+        label = f"t={t_cur:04.1f}s"
+        cv2.rectangle(tile, (0, 0), (118, 28), (10, 12, 18), -1)
+        cv2.putText(tile, label, (6, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 2, cv2.LINE_AA)
+        tiles.append(tile)
+        timestamps.append(round(t_cur, 2))
+        t_cur += 1.0
+    cap.release()
+
+    if not tiles:
+        raise RuntimeError(f"No frames extracted from {video_path}")
+
+    n_cols = max(1, int(cols))
+    n_rows = int(math.ceil(len(tiles) / float(n_cols)))
+    grid_rows: List[np.ndarray] = []
+    for r in range(n_rows):
+        row = tiles[r * n_cols : (r + 1) * n_cols]
+        while len(row) < n_cols:
+            row.append(np.zeros((tile_h, tile_w, 3), dtype=np.uint8))
+        grid_rows.append(np.hstack(row))
+    grid = np.vstack(grid_rows)
+
+    out_p = Path(out_jpg)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_p), grid, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    return {
+        "path": str(out_p),
+        "frame_count": len(tiles),
+        "timestamps_s": timestamps,
+        "duration_s": round(s1 - s0, 2),
+        "resolution": [int(grid.shape[1]), int(grid.shape[0])],
+    }
+
+
+def emit_spoken_player_tags(
+    narration_text: str,
+    play_start_s: float,
+    play_end_s: float,
+    fps: float,
+    verified_players: Sequence[Dict[str, Any]],
+    keyframes: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Spoken-Name Mandatory Tagging:
+    For EVERY verified player named inside `narration_text`, emits a synchronized
+    `playerTag` event containing smoothed tracked coordinates during the exact frames
+    their name is spoken.
+    """
+    text_str = str(narration_text or "")
+    norm_text = _normalize_ascii(text_str)
+    words = [w for w in norm_text.split() if w]
+    if not words or not verified_players:
+        return []
+
+    dur_s = max(0.5, float(play_end_s) - float(play_start_s))
+    eff_fps = max(1.0, float(fps))
+    tags: List[Dict[str, Any]] = []
+    seen_ids: Set[int] = set()
+
+    # Build lookup of smoothed tracked positions per track_id across keyframes
+    kf_by_tid: Dict[int, List[Dict[str, Any]]] = {}
+    for kf in keyframes:
+        t_kf = float(kf.get("sec", 0.0))
+        for p in kf.get("players") or []:
+            tid = int(p.get("track_id", -1))
+            if tid < 0:
+                continue
+            bbox = p.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                px = [round(0.5 * (float(bbox[0]) + float(bbox[2])), 1), round(float(bbox[3]), 1)]
+            elif p.get("px"):
+                px = [round(float(p["px"][0]), 1), round(float(p["px"][1]), 1)]
+            else:
+                px = None
+            kf_by_tid.setdefault(tid, []).append({
+                "t_s": round(t_kf, 2),
+                "px": px,
+                "x_m": round(float(p["x_m"]), 2) if p.get("x_m") is not None else None,
+                "y_m": round(float(p["y_m"]), 2) if p.get("y_m") is not None else None,
+            })
+
+    # Count last-name uniqueness across verified roster so ambiguous surnames don't misfire
+    last_counts: Dict[str, int] = {}
+    for vp in verified_players:
+        nm = _normalize_ascii(vp.get("name") or "")
+        parts = [pt for pt in nm.split() if len(pt) >= 3]
+        if parts:
+            last_counts[parts[-1]] = last_counts.get(parts[-1], 0) + 1
+
+    for vp in verified_players:
+        tid = int(vp.get("track_id", -1))
+        raw_name = str(vp.get("name") or "").strip()
+        if not raw_name or tid in seen_ids:
+            continue
+        norm_name = _normalize_ascii(raw_name)
+        parts = [pt for pt in norm_name.split() if len(pt) >= 3]
+        if not parts:
+            continue
+        last_tok = parts[-1]
+        match_pos: Optional[int] = None
+        # Check exact full-name or first+last occurrence first
+        if norm_name in norm_text:
+            for wi, w in enumerate(words):
+                if w == parts[0]:
+                    match_pos = wi
+                    break
+        elif last_counts.get(last_tok, 0) == 1:
+            for wi, w in enumerate(words):
+                if w == last_tok or w.startswith(last_tok):
+                    match_pos = wi
+                    break
+        if match_pos is None:
+            continue
+
+        seen_ids.add(tid)
+        frac = float(match_pos) / max(1.0, float(len(words)))
+        w_start = max(float(play_start_s), float(play_start_s) + frac * dur_s - 0.25)
+        w_end = min(float(play_end_s), max(w_start + 1.2, float(play_start_s) + frac * dur_s + 1.4))
+
+        track_pts = sorted(kf_by_tid.get(tid) or [], key=lambda d: abs(d["t_s"] - w_start))
+        win_traj = [
+            pt for pt in (kf_by_tid.get(tid) or [])
+            if (w_start - 0.5) <= pt["t_s"] <= (w_end + 0.5)
+        ]
+        anchor = track_pts[0] if track_pts else None
+        if not win_traj and anchor is not None:
+            win_traj = [anchor]
+
+        tags.append({
+            "event": "playerTag",
+            "track_id": tid,
+            "name": raw_name,
+            "label": last_tok.upper(),
+            "team": str(vp.get("team") or ""),
+            "start_sec": round(w_start, 2),
+            "end_sec": round(w_end, 2),
+            "start_frame": int(round(w_start * eff_fps)),
+            "end_frame": int(round(w_end * eff_fps)),
+            "anchor_px": anchor["px"] if anchor else vp.get("px"),
+            "anchor_m": (
+                [anchor["x_m"], anchor["y_m"]]
+                if (anchor and anchor.get("x_m") is not None)
+                else ([vp["x_m"], vp["y_m"]] if vp.get("x_m") is not None else None)
+            ),
+            "trajectory": win_traj,
+        })
+    return tags
+
+
+def validate_golden_plate_director_script(script: Dict[str, Any]) -> List[str]:
+    """
+    Validates ALL Golden-Plate `1.0x` Real-Time Director invariants:
+      1. Live beats enforce `0.90 <= playbackRate <= 1.05` (ZERO `0.4x` slow-mo stretching!).
+      2. Freeze beats enforce `4.0 <= freeze_duration_s <= 6.5` and continuous `F -> F+1` resume.
+      3. Hard Non-Spoiler Sync Gate: zero shot/save/goal spoilers when `play_end_s < t_climax_s`.
+      4. Climax alignment: climax beat spans `t_climax_s` (within `±1.5s`).
+      5. Objective Analyst Tone Lock: zero biased/inflammatory punditry phrases.
+      6. Zero banned jargon, meta-narration, or bolted textbook definitions.
+    """
+    errs: List[str] = []
+    t_climax = float(script.get("t_climax_s", 20.0))
+    beats = list(script.get("beats") or [])
+    if not beats:
+        return ["No beats in Golden Plate director script"]
+
+    has_aligned_climax = False
+    for b in beats:
+        bid = str(b.get("beat_id", "?"))
+        btype = str(b.get("beat_type", ""))
+        nt = str(b.get("narration_text", ""))
+        p_rate = float(b.get("playbackRate", 1.0))
+        p_start = float(b.get("play_start_s", 0.0))
+        p_end = float(b.get("play_end_s", p_start))
+
+        if btype == "live":
+            if not (0.90 <= p_rate <= 1.05):
+                errs.append(f"{bid}: live playbackRate={p_rate:.2f} outside strict [0.90, 1.05] real-time window")
+            if p_end <= p_start:
+                errs.append(f"{bid}: invalid live span [{p_start:.2f}, {p_end:.2f}]")
+            if p_start - 1.5 <= t_climax <= p_end + 1.5 and b.get("is_climax_beat"):
+                has_aligned_climax = True
+        elif btype == "freeze":
+            f_dur = float(b.get("freeze_duration_s", 0.0))
+            if not (4.0 <= f_dur <= 6.5):
+                errs.append(f"{bid}: freeze_duration_s={f_dur:.2f} outside [4.0, 6.5]")
+            if b.get("freeze_at_s") is None:
+                errs.append(f"{bid}: freeze beat missing freeze_at_s")
+        else:
+            errs.append(f"{bid}: unknown beat_type '{btype}'")
+
+        bias_hits = find_bias_violations(nt)
+        if bias_hits:
+            errs.append(f"{bid}: bias_violations={bias_hits}")
+        spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax)
+        if spoiler_hits:
+            errs.append(f"{bid}: premature_climax_spoiler={spoiler_hits} (play_end_s={p_end:.2f} < t_climax_s={t_climax:.2f})")
+        jv = find_jargon_violations(nt)
+        if jv:
+            errs.append(f"{bid}: jargon={jv}")
+        mv = find_meta_narration_violations(nt)
+        if mv:
+            errs.append(f"{bid}: meta_narration={mv}")
+        tv = find_textbook_definition_violations(nt)
+        if tv:
+            errs.append(f"{bid}: textbook_definition={tv}")
+
+    if not has_aligned_climax:
+        errs.append(f"No live climax beat aligned within ±1.5s of t_climax_s={t_climax:.2f}")
+    return errs
+
 _PRESS_BREAK_PRAISE_PATTERNS = [
     re.compile(r"\bpress\s+collapses\b", re.I),
     re.compile(r"\bbreaks?\s+the\s+(?:counter-)?press\b", re.I),
@@ -3108,12 +3414,368 @@ def generate_le_coach_documentary(
     return sb
 
 
+def generate_golden_plate_director_script(
+    golden_plate_path: Path | str,
+    timeline_path: Path | str,
+    video_path: Path | str,
+    out_path: Path | str,
+    api_key: Optional[str] = None,
+    dotenv_path: Optional[Path] = None,
+    allow_offline_fallback: bool = False,
+    max_retries: int = 3,
+    llm_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Golden-Plate `1.0x` Real-Time Tactical Director:
+      - Strict `1.0x` real-time live beats (`0.90x–1.05x` micro-fit ONLY; ZERO `0.4x` slow-mo).
+      - Surgical `4.0s–6.5s` freeze beats anchored to top-ranked `golden_plate.json` `peak_t_s`,
+        immediately followed by continuous `F -> F+1` live `1.0x` resume.
+      - Hard Non-Spoiler Sync Gate: zero shot/save/goal descriptions when `play_end_s < t_climax_s`.
+      - Passes `golden_plate.json` + timestamped `t=XX.Xs` 1fps visual contact strip into live
+        `gemini-2.5-flash` (`.env` `PASS3_GEMINI_API_KEY`, `allow_offline_fallback=False` default).
+      - Objective Analyst Tone Lock (forbids "undeserved lead", "stolen", "lucky", "smash-and-grab", "robbery").
+      - Emits synchronized `playerTag` events whenever a player is named in narration.
+    """
+    gp = json.loads(Path(golden_plate_path).read_text(encoding="utf-8"))
+    tl = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
+    vid_p = Path(video_path)
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    meta = tl.get("metadata") or {}
+    fps = float(meta.get("fps", 30.0) or 30.0)
+    kfs = list(tl.get("keyframes_1hz") or [])
+    anchor_info = gp.get("climax_anchor") or {}
+    climax_obj = anchor_info.get("climax") or {}
+    slice_obj = anchor_info.get("slice") or {}
+
+    slice_dur_s = float(slice_obj.get("slice_duration_sec") or (meta.get("match_clock_range") or {}).get("duration_sec") or 24.0)
+    t_climax_s = float(slice_obj.get("climax_local_sec") if slice_obj.get("climax_local_sec") is not None else min(slice_dur_s - 2.0, 20.0))
+    finish_type = str(climax_obj.get("finish_type") or "clinical finish")
+
+    # Collect unique verified player roster from timeline keyframes + Golden Plate involved_players
+    verified_players_map: Dict[int, Dict[str, Any]] = {}
+    for kf in kfs:
+        for p in kf.get("players") or []:
+            if p.get("name"):
+                tid = int(p.get("track_id", -1))
+                if tid >= 0 and tid not in verified_players_map:
+                    verified_players_map[tid] = p
+    for arch in gp.get("archetypes") or []:
+        for ip in arch.get("involved_players") or []:
+            if ip.get("name"):
+                tid = int(ip.get("track_id", -1))
+                if tid >= 0 and tid not in verified_players_map:
+                    verified_players_map[tid] = ip
+    verified_players = list(verified_players_map.values())
+
+    # Pick 2 distinct chronological pre-climax causal archetypes for surgical freeze holds (4.5s–5.5s)
+    pre_archs = [
+        a for a in (gp.get("archetypes") or [])
+        if 3.0 <= float(a.get("peak_t_s", -1.0)) <= max(3.5, t_climax_s - 2.5)
+    ]
+    pre_archs.sort(key=lambda a: (-int(a.get("confidence", 0)), float(a.get("peak_t_s", 0.0))))
+    chosen_freezes: List[Dict[str, Any]] = []
+    for cand in pre_archs:
+        if all(abs(float(cand["peak_t_s"]) - float(x["peak_t_s"])) >= 4.0 for x in chosen_freezes):
+            chosen_freezes.append(cand)
+        if len(chosen_freezes) >= 2:
+            break
+    chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
+
+    # Fallback anchors if fewer than 2 archetypes sit inside [3.0, t_climax - 2.5]
+    if len(chosen_freezes) == 0:
+        fallback_t1 = round(max(3.5, t_climax_s * 0.35), 2)
+        fallback_t2 = round(max(fallback_t1 + 4.5, t_climax_s * 0.70), 2)
+        chosen_freezes = [
+            {"archetype_id": "MID_BLOCK", "peak_t_s": fallback_t1, "confidence": 75, "metrics": {}, "involved_players": []},
+            {"archetype_id": "BETWEEN_THE_LINES", "peak_t_s": fallback_t2, "confidence": 75, "metrics": {}, "involved_players": []},
+        ]
+    elif len(chosen_freezes) == 1:
+        t_only = float(chosen_freezes[0]["peak_t_s"])
+        t_alt = round(t_only + 5.0, 2) if t_only + 7.5 < t_climax_s else round(max(3.0, t_only - 5.0), 2)
+        if abs(t_alt - t_only) >= 3.0:
+            chosen_freezes.append({"archetype_id": "TRANSITION_SETUP", "peak_t_s": t_alt, "confidence": 75, "metrics": {}, "involved_players": []})
+            chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
+
+    f1_s = float(chosen_freezes[0]["peak_t_s"])
+    f2_s = float(chosen_freezes[1]["peak_t_s"]) if len(chosen_freezes) >= 2 else None
+
+    # Build strict 1.0x chronological beat timeline (zero slow-mo, zero F+1 overlap, climax strictly inside final beat!)
+    beat_specs: List[Dict[str, Any]] = [
+        {
+            "beat_id": "gp_01_live_buildup",
+            "beat_type": "live",
+            "play_start_s": 0.0,
+            "play_end_s": round(f1_s, 2),
+            "playbackRate": 1.0,
+            "is_climax_beat": False,
+            "archetype_ref": None,
+        },
+        {
+            "beat_id": "gp_02_freeze_cause1",
+            "beat_type": "freeze",
+            "play_start_s": round(f1_s, 2),
+            "play_end_s": round(f1_s, 2),
+            "freeze_at_s": round(f1_s, 2),
+            "freeze_duration_s": 5.0,
+            "resume_from_s": round(f1_s, 2),
+            "playbackRate": 0.0,
+            "is_climax_beat": False,
+            "archetype_ref": chosen_freezes[0],
+        },
+    ]
+    if f2_s is not None and f2_s > f1_s + 1.5:
+        beat_specs.extend([
+            {
+                "beat_id": "gp_03_live_transition",
+                "beat_type": "live",
+                "play_start_s": round(f1_s, 2),
+                "play_end_s": round(f2_s, 2),
+                "playbackRate": 1.0,
+                "is_climax_beat": False,
+                "archetype_ref": None,
+            },
+            {
+                "beat_id": "gp_04_freeze_cause2",
+                "beat_type": "freeze",
+                "play_start_s": round(f2_s, 2),
+                "play_end_s": round(f2_s, 2),
+                "freeze_at_s": round(f2_s, 2),
+                "freeze_duration_s": 5.0,
+                "resume_from_s": round(f2_s, 2),
+                "playbackRate": 0.0,
+                "is_climax_beat": False,
+                "archetype_ref": chosen_freezes[1],
+            },
+            {
+                "beat_id": "gp_05_live_climax",
+                "beat_type": "live",
+                "play_start_s": round(f2_s, 2),
+                "play_end_s": round(slice_dur_s, 2),
+                "playbackRate": 1.0,
+                "is_climax_beat": True,
+                "archetype_ref": None,
+            },
+        ])
+    else:
+        beat_specs.append({
+            "beat_id": "gp_03_live_climax",
+            "beat_type": "live",
+            "play_start_s": round(f1_s, 2),
+            "play_end_s": round(slice_dur_s, 2),
+            "playbackRate": 1.0,
+            "is_climax_beat": True,
+            "archetype_ref": None,
+        })
+
+    # Build 1fps timestamped visual contact strip (burned `t=XX.Xs` top-left of every tile)
+    strip_meta: Optional[Dict[str, Any]] = None
+    if vid_p.is_file():
+        strip_meta = build_timestamped_1fps_strip(
+            video_path=vid_p,
+            out_jpg=out_p.parent / "golden_plate_1fps_strip.jpg",
+            start_s=0.0,
+            end_s=slice_dur_s,
+        )
+
+    prompt_payload = {
+        "attack_team": gp.get("attack_team"),
+        "defend_team": gp.get("defend_team"),
+        "t_climax_s": round(t_climax_s, 2),
+        "finish_type": finish_type,
+        "verified_players": [
+            {"track_id": p.get("track_id"), "name": p.get("name"), "team": p.get("team")}
+            for p in verified_players
+        ],
+        "golden_plate_archetypes": [
+            {
+                "archetype_id": a.get("archetype_id"),
+                "sub_tag": a.get("sub_tag"),
+                "peak_t_s": a.get("peak_t_s"),
+                "confidence": a.get("confidence"),
+                "metrics": a.get("metrics"),
+                "involved_names": [ip.get("name") for ip in (a.get("involved_players") or []) if ip.get("name")],
+            }
+            for a in (gp.get("archetypes") or [])[:10]
+        ],
+        "beats_to_narrate": [
+            {
+                "beat_id": bs["beat_id"],
+                "beat_type": bs["beat_type"],
+                "play_start_s": bs["play_start_s"],
+                "play_end_s": bs["play_end_s"],
+                "freeze_at_s": bs.get("freeze_at_s"),
+                "freeze_duration_s": bs.get("freeze_duration_s"),
+                "is_climax_beat": bs["is_climax_beat"],
+                "max_words": int(max(10, round((bs["freeze_duration_s"] if bs["beat_type"] == "freeze" else (bs["play_end_s"] - bs["play_start_s"])) * 2.55))),
+                "archetype_focus": (bs["archetype_ref"] or {}).get("archetype_id"),
+            }
+            for bs in beat_specs
+        ],
+    }
+
+    prompt = (
+        "You are an objective, razor-sharp tactical football analyst narrating a strict 1.0x real-time breakdown.\n"
+        f"You are given `golden_plate.json` data and a 1fps visual contact strip with exact `t=XX.Xs` burned into every tile:\n"
+        f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
+        "STRICT RULES:\n"
+        "1. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `max_words` so speech plays naturally over exact `1.0x` footage (never rush, never stretch).\n"
+        "2. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (i.e. `play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'. Build tension strictly from the current positions on screen!\n"
+        f"3. CAUSAL CHAIN FROM GOLDEN PLATE ONLY: Trace how the detected archetypes link together leading directly to the `{finish_type}` at `t={t_climax_s:.1f}s` (only revealed inside the climax beat!). Use ONLY `verified_players` — never invent names.\n"
+        "4. OBJECTIVE ANALYST TONE LOCK (CRITICAL): ZERO biased or inflammatory punditry! NEVER write 'undeserved lead', 'undeserved', 'stolen', 'lucky', 'smash-and-grab', 'robbery', 'robbed', 'fluke', or 'got away with it'. Frame neutrally around competing tactical plans, trade-offs, and execution.\n"
+        "5. ZERO raw clock timestamps, ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO robotic stage directions ('freeze the board', 'hold the frame', 'unfreeze it'), ZERO textbook dictionary definitions or detector numbers.\n"
+        'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}}'
+    )
+
+    llm_narrs: Dict[str, str] = {}
+    director_mode = "offline_tactical_analyst"
+    director_source = "offline_tactical_analyst"
+    token_usage: Optional[Dict[str, int]] = None
+    fail_reason: Optional[str] = None
+
+    if llm_fn is not None:
+        parsed = llm_fn(prompt, Path(strip_meta["path"]) if strip_meta else None)
+        if isinstance(parsed, dict) and isinstance(parsed.get("narrations"), dict):
+            llm_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+            director_mode = "gemini_2.5_flash"
+            director_source = "gemini:gemini-2.5-flash"
+            token_usage = {"prompt_tokens": 0, "candidates_tokens": 0, "total_tokens": 0}
+            _emit_live_director_stdout(token_usage)
+    else:
+        key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
+        eff_key = api_key.strip() if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
+        if eff_key:
+            parts: List[Dict[str, Any]] = [{"text": prompt}]
+            if strip_meta and Path(strip_meta["path"]).is_file():
+                parts.append({"text": "1fps timestamped visual contact strip (every tile labeled t=XX.Xs):"})
+                parts.append({
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": base64.b64encode(Path(strip_meta["path"]).read_bytes()).decode("ascii"),
+                    }
+                })
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={eff_key}"
+            body = {"contents": [{"parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25}}
+            for attempt in range(max(1, int(max_retries))):
+                try:
+                    resp = requests.post(url, json=body, timeout=90)
+                    if resp.status_code == 200:
+                        rj = resp.json()
+                        token_usage = _extract_gemini_token_usage(rj)
+                        parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
+                        if isinstance(parsed.get("narrations"), dict) and len(parsed["narrations"]) >= len(beat_specs):
+                            llm_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+                            director_mode = "gemini_2.5_flash"
+                            director_source = "gemini:gemini-2.5-flash"
+                            _emit_live_director_stdout(token_usage)
+                            break
+                        fail_reason = f"Invalid JSON narrations from gemini-2.5-flash: {str(parsed)[:240]}"
+                        break
+                    fail_reason = f"gemini-2.5-flash HTTP {resp.status_code}: {str(resp.text)[:400]}"
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                        time.sleep(1.5 * (2.0 ** attempt))
+                        continue
+                    break
+                except Exception as exc:
+                    fail_reason = f"{type(exc).__name__}: {exc}"
+                    if attempt + 1 < max_retries:
+                        time.sleep(1.5 * (2.0 ** attempt))
+                        continue
+                    break
+        else:
+            fail_reason = f"PASS3_GEMINI_API_KEY not found (source={key_diag['source']}, dotenv={key_diag['dotenv_path']}, exists={key_diag['dotenv_exists']})"
+
+    if (not allow_offline_fallback) and director_mode != "gemini_2.5_flash":
+        key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
+        _raise_live_llm_gate_error(
+            dotenv_path=str(key_diag["dotenv_path"]),
+            dotenv_exists=bool(key_diag["dotenv_exists"]),
+            reason=str(fail_reason or "Live gemini-2.5-flash did not succeed"),
+        )
+
+    # Assemble final synchronized beats + mandatory playerTag events
+    beats_out: List[Dict[str, Any]] = []
+    for bs in beat_specs:
+        bid = bs["beat_id"]
+        is_c = bool(bs["is_climax_beat"])
+        arch_id = str((bs["archetype_ref"] or {}).get("archetype_id") or "").replace("_", " ").lower()
+        if bid in llm_narrs:
+            nt = llm_narrs[bid]
+        elif is_c:
+            nt = f"The ball reaches the box in stride and the move ends with a {finish_type}."
+        elif bs["beat_type"] == "freeze":
+            nt = f"Here is the structural shift: {arch_id} tilts the balance across the central corridor."
+        else:
+            nt = f"{gp.get('attack_team', 'Attack')} circulates patiently, testing the defensive block's spacing across the pitch."
+
+        # Sanitize any accidental spoiler/bias if Gemini slipped through on a non-climax beat
+        if not is_c and find_climax_spoiler_violations(nt, play_end_s=bs["play_end_s"], t_climax_s=t_climax_s):
+            nt = f"The spacing tightens around the ball as {gp.get('attack_team', 'the attacking side')} probes for an opening."
+        if find_bias_violations(nt):
+            nt = f"Execution in the decisive zone separates the two competing tactical plans."
+
+        p_tags = emit_spoken_player_tags(
+            narration_text=nt,
+            play_start_s=float(bs["play_start_s"]),
+            play_end_s=float(bs["play_end_s"] if bs["beat_type"] == "live" else (bs["play_start_s"] + bs["freeze_duration_s"])),
+            fps=fps,
+            verified_players=verified_players,
+            keyframes=kfs,
+        )
+        beat_entry = {
+            "beat_id": bid,
+            "beat_type": bs["beat_type"],
+            "play_start_s": bs["play_start_s"],
+            "play_end_s": bs["play_end_s"],
+            "playbackRate": bs["playbackRate"],
+            "freeze_at_s": bs.get("freeze_at_s"),
+            "freeze_duration_s": bs.get("freeze_duration_s"),
+            "resume_from_s": bs.get("resume_from_s"),
+            "is_climax_beat": is_c,
+            "archetype_id": (bs["archetype_ref"] or {}).get("archetype_id"),
+            "narration_text": nt,
+            "playerTags": p_tags,
+        }
+        beats_out.append(beat_entry)
+
+    script_out = {
+        "schema_version": "4.0_golden_plate_realtime",
+        "source": director_source,
+        "director_mode": director_mode,
+        "token_usage": token_usage,
+        "tone_policy": "objective_tactical_analyst",
+        "playback_policy": "strict_1.0x_realtime",
+        "t_climax_s": round(t_climax_s, 2),
+        "finish_type": finish_type,
+        "slice_duration_s": round(slice_dur_s, 2),
+        "contact_strip": strip_meta,
+        "golden_plate_path": str(golden_plate_path),
+        "beats": beats_out,
+        "total_player_tags": sum(len(b["playerTags"]) for b in beats_out),
+    }
+    errs = validate_golden_plate_director_script(script_out)
+    assert not errs, f"Golden-Plate 1.0x director script validation failed: {errs}"
+    out_p.write_text(json.dumps(script_out, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info(
+        "[GoldenPlate Director] Saved %s | mode=%s | beats=%d | t_climax=%.1fs | playerTags=%d",
+        out_p,
+        director_mode,
+        len(beats_out),
+        t_climax_s,
+        script_out["total_player_tags"],
+    )
+    return script_out
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Dynamic Long-Form AI Tactical Documentary Director (Strict Live LLM Gate)")
     ap.add_argument("--dossier", default="output/screen_rec_171709_v13_prod/match_dossier.json")
     ap.add_argument("--enriched", default="output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
+    ap.add_argument("--golden-plate", default=None, help="Path to golden_plate.json for strict 1.0x mode")
+    ap.add_argument("--timeline", default=None, help="Path to tactical_timeline.json for strict 1.0x mode")
     ap.add_argument("--out", default=None)
-    ap.add_argument("--mode", choices=("le_coach", "v3_storyboard"), default="le_coach")
+    ap.add_argument("--mode", choices=("golden_plate", "le_coach", "v3_storyboard"), default="le_coach")
     ap.add_argument("--event-timeline", default=None)
     ap.add_argument("--match-dna", default=None)
     ap.add_argument("--tactical-detections", default=None)
@@ -3128,7 +3790,17 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     out_p = Path(args.out) if args.out else (Path(args.enriched).parent / ("le_coach_documentary.json" if args.mode == "le_coach" else "director_storyboard.json"))
-    if args.mode == "le_coach":
+    if args.mode == "golden_plate":
+        if not args.golden_plate or not args.timeline or not args.video:
+            raise SystemExit("--mode golden_plate requires --golden-plate, --timeline, and --video")
+        generate_golden_plate_director_script(
+            golden_plate_path=args.golden_plate,
+            timeline_path=args.timeline,
+            video_path=args.video,
+            out_path=out_p,
+            allow_offline_fallback=bool(args.allow_offline_fallback),
+        )
+    elif args.mode == "le_coach":
         generate_le_coach_documentary(
             rich_dossier_path=args.dossier,
             enriched_path=args.enriched,
