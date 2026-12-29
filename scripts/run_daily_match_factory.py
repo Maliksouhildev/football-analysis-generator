@@ -48,6 +48,11 @@ from vision_pipeline.audio_mastering import (
 from vision_pipeline.director_remotion_builder import (
     build_director_v2_remotion_payload,
     clamp_zoom_centroid,
+    compute_pacing_audit,
+)
+from vision_pipeline.fullmatch_documentary_builder import (
+    build_fullmatch_remotion_payload,
+    generate_fullmatch_documentary,
 )
 from vision_pipeline.match_story_finder import (
     export_match_tactical_dna,
@@ -626,27 +631,51 @@ def run_daily_match_factory(
                 },
             )
 
-    # STAGE 4: LE COACH 4-Beat Director + Phonetic Kokoro TTS + Tactical SFX Bank (L3 + L4 + U3)
+    # STAGE 4: Director + Phonetic Kokoro TTS + Tactical SFX Bank
+    # Full-match 5–6 chapter mode (>= 420s) activates when >= 2 sliced climax windows exist and target_chapters >= 3.
+    is_fullmatch_multislice = (
+        int(target_chapters) >= 3
+        and len(slice_files) >= 2
+        and (not timeline_p.is_file())
+    )
     et_p = out_dir / "tactical_event_timeline.json"
     det_p = out_dir / "universal_tactical_detections.json"
     dna_p = out_dir / "match_tactical_dna.json"
-    if not et_p.is_file() and timeline_p.is_file():
-        export_tactical_event_timeline(timeline_p, out_path=et_p)
-    if not det_p.is_file() and timeline_p.is_file():
-        analyze_match_tactics(json.loads(timeline_p.read_text(encoding="utf-8")), out_path=det_p)
-    if not dna_p.is_file() and resolved_events_p.is_file():
-        export_match_tactical_dna(ws_json_path=resolved_events_p, out_path=dna_p, tactical_detections_path=det_p if det_p.is_file() else None)
+    if not is_fullmatch_multislice:
+        if not et_p.is_file() and timeline_p.is_file():
+            export_tactical_event_timeline(timeline_p, out_path=et_p)
+        if not det_p.is_file() and timeline_p.is_file():
+            analyze_match_tactics(json.loads(timeline_p.read_text(encoding="utf-8")), out_path=det_p)
+        if not dna_p.is_file() and resolved_events_p.is_file():
+            export_match_tactical_dna(ws_json_path=resolved_events_p, out_path=dna_p, tactical_detections_path=det_p if det_p.is_file() else None)
+
     if "director_and_audio" not in done or not storyboard_p.is_file():
-        storyboard = generate_le_coach_documentary(
-            rich_dossier_path=rich_dossier_p,
-            enriched_path=enriched_p,
-            out_path=storyboard_p,
-            force_regenerate=force,
-            event_timeline_path=et_p if et_p.is_file() else None,
-            match_dna_path=dna_p if dna_p.is_file() else None,
-            tactical_detections_path=det_p if det_p.is_file() else None,
-            allow_offline_fallback=bool(allow_offline_fallback),
-        )
+        if is_fullmatch_multislice:
+            slice_manifest_src = (
+                out_dir / "slice_tracking_manifest.json"
+                if (out_dir / "slice_tracking_manifest.json").is_file()
+                else slices_manifest_p
+            )
+            storyboard = generate_fullmatch_documentary(
+                rich_dossier_path=rich_dossier_p,
+                slice_manifest_path=slice_manifest_src,
+                out_path=storyboard_p,
+                target_chapters=int(target_chapters),
+                min_duration_sec=float(min_duration_sec),
+                allow_offline_fallback=bool(allow_offline_fallback),
+                force_regenerate=force,
+            )
+        else:
+            storyboard = generate_le_coach_documentary(
+                rich_dossier_path=rich_dossier_p,
+                enriched_path=enriched_p,
+                out_path=storyboard_p,
+                force_regenerate=force,
+                event_timeline_path=et_p if et_p.is_file() else None,
+                match_dna_path=dna_p if dna_p.is_file() else None,
+                tactical_detections_path=det_p if det_p.is_file() else None,
+                allow_offline_fallback=bool(allow_offline_fallback),
+            )
         ensure_tactical_sfx_bank(sfx_dir)
         if not skip_tts:
             ensure_local_docker_services(remotion_url=remotion_host)
@@ -656,18 +685,29 @@ def run_daily_match_factory(
         storyboard = json.loads(storyboard_p.read_text(encoding="utf-8"))
 
     # STAGE 5: Remotion Payload + Preflight + Render + -14 LUFS Mastering
-    payload_p = out_dir / "remotion_director_v2_payload.json"
+    payload_p = out_dir / ("remotion_fullmatch_payload.json" if is_fullmatch_multislice else "remotion_director_v2_payload.json")
     if "render_and_master" not in done or not payload_p.is_file():
-        payload = build_director_v2_remotion_payload(
-            run_dir=out_dir,
-            raw_video_path=video_path,
-            docker_renders_dir=docker_renders_dir,
-            extract_media=not skip_render,
-            storyboard_path=storyboard_p,
-        )
-        audit = run_preflight_audit(payload)
-        if not audit["passed"]:
-            raise RuntimeError(f"Factory preflight failed: {audit['issues']}")
+        if is_fullmatch_multislice:
+            payload = build_fullmatch_remotion_payload(
+                storyboard_path=storyboard_p,
+                run_dir=out_dir,
+                docker_renders_dir=docker_renders_dir,
+                extract_media=not skip_render,
+            )
+            pa = compute_pacing_audit(payload, fps=30.0)
+            if not pa["passed_pacing_gate"]:
+                raise RuntimeError(f"Full-match pacing gate failed: {pa}")
+        else:
+            payload = build_director_v2_remotion_payload(
+                run_dir=out_dir,
+                raw_video_path=video_path,
+                docker_renders_dir=docker_renders_dir,
+                extract_media=not skip_render,
+                storyboard_path=storyboard_p,
+            )
+            audit = run_preflight_audit(payload)
+            if not audit["passed"]:
+                raise RuntimeError(f"Factory preflight failed: {audit['issues']}")
 
         render_artifacts: Dict[str, Any] = {"payload": str(payload_p)}
         if not skip_render:
