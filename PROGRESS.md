@@ -633,3 +633,16 @@
   5. **Gate 5 (`PASS`):** Synthetic 2nd-match universality tests (`Arsenal FC 3-0 Inter Milan`) pass in `tests/test_match_tactical_dna.py` & `tests/test_u3_evidence_locked_analyst.py` with `0` hardcoded strings / `0` El Clasico leakage.
   6. **Gate 6 (`PASS`):** Active TSX check `ACTIVE_TSC_ZERO_ERRORS`, `/app/build` `BUNDLE_EXIT=0` (`screeningBarriers=2`, `turnoverMarker=2`).
 - **Verification**: Full 16-suite active regression **`107/107` OK** (`215.9s`).
+
+## Universal Video-Only Data Acquisition & Strict Live LLM Gate
+- **Self-Sufficient Match Data Fetcher (`src/match_data_fetcher.py`, zero hardcoded teams/matches)**:
+  - **Mode A (Online Event Auto-Fetch / Passed JSON Normalization):** Queries public FotMob (`matchDetails`, `matches?date=`) and Sofascore (`event/<id>`, `lineups`, `incidents`, `statistics`, `shotmap`, `scheduled-events/<date>`) JSON endpoints via `--match-url` or `--teams "Home vs Away" --date YYYY-MM-DD`, or normalizes pre-existing WhoScored/FotMob/Sofascore JSON passed via `--events-json` into unified `match_events.json` (`1.0_match_events`: lineups, starting XI, subs + minutes, goals + assisters, big chances, cards, team stats, and WhoScored-compatible `events`).
+  - **Mode B (Zero-JSON Video-Only Climax Miner, automatic fallback):** Scans raw `.mp4` locally on CPU using FFmpeg 1s RMS audio loudness / crowd-roar z-score peaks + sampled broadcast scoreboard OCR (every 10s, refining to 1.0s around score increments via `pytesseract` / local cached `EasyOCR`) to extract team abbreviations, exact goal timestamps, kick-off / match-clock offset (`clock_offset_sec`), and `6–8` clean `35–60s` uncut climax windows verified by `SceneCutGuard`.
+  - Wired `vision_pipeline/match_story_finder.py` (`--events-json` / `--whoscored` optional when `--video` or `--match-url` is passed) and `scripts/run_daily_match_factory.py` to consume unified `match_events.json` or trigger Mode A -> Mode B seamlessly.
+- **Strict Live LLM Gate (`vision_pipeline/tactical_director.py`, `src/tactical_director.py`, `scripts/run_director_v2_breakdown.py`, `scripts/run_daily_match_factory.py`)**:
+  - Loads `PASS3_GEMINI_API_KEY` strictly from repo-root `.env` (`PASS3_GEMINI_API_KEY` only — never machine `GEMINI_API_KEY`).
+  - Added `--allow-offline-fallback` (`allow_offline_fallback: bool = False` by default): fails fast with an actionable `RuntimeError` reporting exact `.env` path and HTTP/API error unless `--allow-offline-fallback` is explicitly set.
+  - Prints `director_mode=gemini_2.5_flash prompt_tokens=... candidates_tokens=... total_tokens=...` to `stdout` on every live run and persists `token_usage` into the storyboard JSON.
+- **Verification**:
+  - Added `tests/test_match_data_fetcher_and_live_gate.py` (`4/4` OK): zero-hardcoding check, `.env` loading + default strict-gate fast failure + stdout token logging, FotMob & Sofascore Mode A normalization -> `match_story_finder.py`, and real FFmpeg audio + EasyOCR scoreboard Mode B climax mining (`LIV vs MCI 1:0`, goal refined to `22s`, `clock_offset=+839.5s`, `3` DNA themes).
+  - Full 17-suite active regression (explicitly excluding legacy `u2net` discovery): **`111/111` OK** (`271.8s`).

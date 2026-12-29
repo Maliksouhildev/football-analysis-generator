@@ -1113,22 +1113,67 @@ def detect_paradoxes_and_turning_points(
     return hooks
 
 
+def _resolve_match_events_input(
+    ws_json_path: Optional[Path | str | Dict[str, Any]] = None,
+    video_path: Optional[Path | str] = None,
+    match_url: Optional[str] = None,
+    teams: Optional[str] = None,
+    match_date: Optional[str] = None,
+    cache_events_out: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Universal data resolver for `match_story_finder.py`:
+      - Accepts WhoScored, FotMob, Sofascore, or unified `match_events.json` (`--events-json` / `--whoscored`).
+      - When no events JSON is given, automatically runs `src.match_data_fetcher.fetch_or_mine_match_events()`
+        (Mode A online API fetch -> Mode B zero-JSON video-only audio + scoreboard OCR climax miner).
+    """
+    from src.match_data_fetcher import fetch_or_mine_match_events, normalize_any_events_payload
+
+    if isinstance(ws_json_path, dict):
+        return normalize_any_events_payload(ws_json_path), "in_memory"
+    if ws_json_path is not None and Path(ws_json_path).is_file():
+        raw = json.loads(Path(ws_json_path).read_text(encoding="utf-8"))
+        return normalize_any_events_payload(raw), str(ws_json_path)
+    mined = fetch_or_mine_match_events(
+        video_path=video_path,
+        events_json_path=ws_json_path,
+        match_url=match_url,
+        teams=teams,
+        match_date=match_date,
+        out_path=cache_events_out,
+    )
+    src_ref = str(cache_events_out) if cache_events_out is not None else str(mined.get("source_mode", "auto_fetched"))
+    return mined, src_ref
+
+
 def export_rich_match_dossier(
-    ws_json_path: Path,
-    out_path: Path,
+    ws_json_path: Optional[Path | str | Dict[str, Any]] = None,
+    out_path: Path = Path("match_dossier.json"),
     video_path: Optional[Path] = None,
     clip_start_sec: Optional[float] = None,
     clip_end_sec: Optional[float] = None,
     max_stories: int = 8,
     min_turf_ratio: float = 0.35,
+    match_url: Optional[str] = None,
+    teams: Optional[str] = None,
+    match_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Exports `rich_match_dossier.json` with full team-vs-team stats, Paradox & Turning-Point
     hooks, halftime/in-game substitutions with pre-sub vs. post-sub metrics, per-player
     90-minute profiles (heatmaps + pass maps), ranked tactical stories, and receipt clips.
+    Accepts either `--events-json` / `--whoscored` OR auto-fetched / video-only mined events.
     """
-    ws_json_path = Path(ws_json_path)
-    raw = json.loads(ws_json_path.read_text(encoding="utf-8"))
+    out_path = Path(out_path)
+    cache_ev_p = (out_path.parent / "match_events.json") if ws_json_path is None else None
+    raw, src_label = _resolve_match_events_input(
+        ws_json_path=ws_json_path,
+        video_path=video_path,
+        match_url=match_url,
+        teams=teams,
+        match_date=match_date,
+        cache_events_out=cache_ev_p,
+    )
     profiles = compute_match_player_profiles(raw)
     team_summary = compute_team_comparison_summary(profiles)
     substitutions = extract_substitutions_with_impact(raw, profiles)
@@ -1140,6 +1185,30 @@ def export_rich_match_dossier(
         focus_window_sec=focus_win,
         max_stories=max_stories,
     )
+    if not stories and raw.get("mined_climax_windows"):
+        # Populate stories directly from Mode B video-mined 35-60s climax windows when event touches are sparse
+        for mw in (raw.get("mined_climax_windows") or [])[:max_stories]:
+            stories.append({
+                "rank": mw.get("rank", len(stories) + 1),
+                "story_id": mw.get("window_id", f"story_{len(stories)+1:02d}_video_climax"),
+                "arc_type": str(mw.get("consequence_type", "video_climax")).lower(),
+                "arc_title": mw.get("headline", "Video-Mined Climax Sequence"),
+                "start_sec": mw.get("t_setup", mw.get("video_start_sec", 0.0)),
+                "end_sec": mw.get("t_climax", mw.get("video_end_sec", 45.0)),
+                "duration_sec": mw.get("duration_sec", 45.0),
+                "start_clock": _fmt_clock(mw.get("t_setup", 0.0)),
+                "end_clock": _fmt_clock(mw.get("t_climax", 45.0)),
+                "events_count": 3,
+                "score": mw.get("score", 60.0),
+                "metrics": {"shots": 1 if mw.get("consequence_type") in ("GOAL", "SHOT_ON_TARGET_OR_SAVE") else 0},
+                "featured_players": [],
+                "key_beats": [],
+                "receipt_clips": [],
+                "overlaps_clip": True,
+                "shot_check": mw.get("shot_check"),
+                "video_start_sec": mw.get("video_start_sec"),
+                "video_end_sec": mw.get("video_end_sec"),
+            })
     verified = select_verified_stories(
         stories=stories,
         video_path=video_path,
@@ -1156,8 +1225,11 @@ def export_rich_match_dossier(
     dossier = {
         "schema_version": "3.0_rich",
         "metadata": {
-            "whoscored_json": str(ws_json_path),
+            "whoscored_json": src_label,
+            "events_source_mode": str(raw.get("source_mode", "mode_a_whoscored")),
+            "events_source_provider": str(raw.get("source_provider", "whoscored")),
             "video_path": str(video_path) if video_path else None,
+            "video_clock_mapping": raw.get("video_clock_mapping"),
             "focus_window_sec": list(focus_win) if focus_win else None,
             "score": str(raw.get("score") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
             "ht_score": str(raw.get("htScore") or f"{team_summary['home']['halftime_goals']} : {team_summary['away']['halftime_goals']}"),
@@ -1176,7 +1248,6 @@ def export_rich_match_dossier(
         "receipt_clips_index": receipt_index,
         "player_profiles": profiles["players"],
     }
-    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(dossier, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
@@ -1192,13 +1263,16 @@ def export_rich_match_dossier(
 
 
 def export_match_dossier(
-    ws_json_path: Path,
-    out_path: Path,
+    ws_json_path: Optional[Path | str | Dict[str, Any]] = None,
+    out_path: Path = Path("match_dossier.json"),
     video_path: Optional[Path] = None,
     clip_start_sec: Optional[float] = None,
     clip_end_sec: Optional[float] = None,
     max_stories: int = 8,
     min_turf_ratio: float = 0.35,
+    match_url: Optional[str] = None,
+    teams: Optional[str] = None,
+    match_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Exports `match_dossier.json` (backward-compatible alias powered by rich telemetry dossier)."""
     return export_rich_match_dossier(
@@ -1209,6 +1283,9 @@ def export_match_dossier(
         clip_end_sec=clip_end_sec,
         max_stories=max_stories,
         min_turf_ratio=min_turf_ratio,
+        match_url=match_url,
+        teams=teams,
+        match_date=match_date,
     )
 
 
@@ -2158,7 +2235,7 @@ def cluster_recurring_tactical_themes(
 
 
 def export_match_tactical_dna(
-    ws_json_path: Path | Dict[str, Any],
+    ws_json_path: Optional[Path | str | Dict[str, Any]] = None,
     out_path: Optional[Path] = None,
     tactical_detections_path: Optional[Path | Dict[str, Any]] = None,
     video_path: Optional[Path] = None,
@@ -2167,19 +2244,27 @@ def export_match_tactical_dna(
     video_start_sec: float = 0.0,
     max_windows: int = 8,
     min_turf_ratio: float = 0.35,
+    match_url: Optional[str] = None,
+    teams: Optional[str] = None,
+    match_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Milestone U2 Orchestrator:
+    Milestone U2 + Self-Sufficient Data Orchestrator:
     Builds `match_tactical_dna.json` combining Climax-First Window Scoring (Goals +100,
     Saves/SOT +75, Big Chances/Cut-Backs +65, Post-Sub Shifts +60, High Turnovers +55,
     Recurring Zone Turnovers/Overloads +45) with backward 15-25s causal chain tracing and
-    3-5 Cohesive Recurring Tactical Themes. Works seamlessly on full 90-minute matches AND
-    bounded clip windows (`clip_start_sec`, `clip_end_sec`).
+    3-5 Cohesive Recurring Tactical Themes. Works seamlessly on:
+      - `--events-json` / `--whoscored` (WhoScored / FotMob / Sofascore / unified `match_events.json`), OR
+      - `--video` alone (auto Mode A fetch -> Mode B audio + scoreboard OCR video-only climax miner).
     """
-    raw = (
-        json.loads(Path(ws_json_path).read_text(encoding="utf-8"))
-        if not isinstance(ws_json_path, dict)
-        else ws_json_path
+    cache_ev_p = (Path(out_path).parent / "match_events.json") if (ws_json_path is None and out_path is not None) else None
+    raw, src_label = _resolve_match_events_input(
+        ws_json_path=ws_json_path,
+        video_path=video_path,
+        match_url=match_url,
+        teams=teams,
+        match_date=match_date,
+        cache_events_out=cache_ev_p,
     )
     det_data = (
         json.loads(Path(tactical_detections_path).read_text(encoding="utf-8"))
@@ -2192,18 +2277,34 @@ def export_match_tactical_dna(
     paradox_hooks = detect_paradoxes_and_turning_points(raw, team_summary, profiles, substitutions=substitutions)
 
     bounded = clip_start_sec is not None and clip_end_sec is not None
-    climax_windows = score_climax_windows(
-        ws_json_path=raw,
-        profiles=profiles,
-        substitutions=substitutions,
-        tactical_detections=det_data,
-        clip_start_sec=clip_start_sec,
-        clip_end_sec=clip_end_sec,
-        video_path=video_path,
-        video_start_sec=float(clip_start_sec if (bounded and video_start_sec == 0.0) else video_start_sec),
-        max_windows=max_windows,
-        min_turf_ratio=min_turf_ratio,
-    )
+    if raw.get("source_mode") == "mode_b_video_only" and raw.get("mined_climax_windows"):
+        # Mode B already produced verified 35-60s uncut video-timestamped climax windows!
+        climax_windows = []
+        for mw in list(raw["mined_climax_windows"])[: max(1, int(max_windows))]:
+            w_copy = dict(mw)
+            w_copy.setdefault("base_score", float(CLIMAX_CONSEQUENCE_WEIGHTS.get(str(mw.get("consequence_type", "")), 45.0)))
+            w_copy.setdefault("total_score", float(mw.get("score", w_copy["base_score"])))
+            w_copy.setdefault("team_short", profiles["home_team"]["short"] if mw.get("team_side") == "home" else profiles["away_team"]["short"])
+            w_copy.setdefault("team_name", profiles["home_team"]["name"] if mw.get("team_side") == "home" else profiles["away_team"]["name"])
+            w_copy.setdefault("setup_clock", _fmt_clock(w_copy["t_setup"]))
+            w_copy.setdefault("decision_clock", _fmt_clock(w_copy["t_decision"]))
+            w_copy.setdefault("climax_clock", _fmt_clock(w_copy["t_climax"]))
+            w_copy.setdefault("featured_players", [])
+            w_copy.setdefault("receipt_clips", [])
+            climax_windows.append(w_copy)
+    else:
+        climax_windows = score_climax_windows(
+            ws_json_path=raw,
+            profiles=profiles,
+            substitutions=substitutions,
+            tactical_detections=det_data,
+            clip_start_sec=clip_start_sec,
+            clip_end_sec=clip_end_sec,
+            video_path=video_path,
+            video_start_sec=float(clip_start_sec if (bounded and video_start_sec == 0.0) else video_start_sec),
+            max_windows=max_windows,
+            min_turf_ratio=min_turf_ratio,
+        )
     themes = cluster_recurring_tactical_themes(
         climax_windows=climax_windows,
         team_summary=team_summary,
@@ -2216,10 +2317,13 @@ def export_match_tactical_dna(
 
     dna: Dict[str, Any] = {
         "schema_version": "1.0_climax_dna",
-        "mode": "bounded_clip" if bounded else "full_match_90m",
+        "mode": "bounded_clip" if bounded else ("video_only_mined" if raw.get("source_mode") == "mode_b_video_only" else "full_match_90m"),
         "metadata": {
-            "whoscored_json": str(ws_json_path) if not isinstance(ws_json_path, dict) else "in_memory",
+            "whoscored_json": src_label,
+            "events_source_mode": str(raw.get("source_mode", "mode_a_whoscored")),
+            "events_source_provider": str(raw.get("source_provider", "whoscored")),
             "video_path": str(video_path) if video_path else None,
+            "video_clock_mapping": raw.get("video_clock_mapping"),
             "clip_window_sec": [float(clip_start_sec), float(clip_end_sec)] if bounded else None,
             "score": str(raw.get("score") or f"{team_summary['home']['goals']} : {team_summary['away']['goals']}"),
             "ht_score": str(raw.get("htScore") or f"{team_summary['home']['halftime_goals']} : {team_summary['away']['halftime_goals']}"),
@@ -2241,9 +2345,10 @@ def export_match_tactical_dna(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(dna, indent=2, ensure_ascii=False), encoding="utf-8")
         logger.info(
-            "[Match Tactical DNA] Saved %s | mode=%s | score=%s | climaxes=%d | themes=%d",
+            "[Match Tactical DNA] Saved %s | mode=%s | source=%s | score=%s | climaxes=%d | themes=%d",
             out_p,
             dna["mode"],
+            dna["metadata"]["events_source_mode"],
             dna["metadata"]["ft_score"],
             len(climax_windows),
             len(themes),
@@ -2252,31 +2357,42 @@ def export_match_tactical_dna(
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Mine 90-min WhoScored JSON into match_dossier.json and/or match_tactical_dna.json")
-    ap.add_argument("--whoscored", required=True)
+    ap = argparse.ArgumentParser(description="Mine match events (JSON or video-only) into match_dossier.json and/or match_tactical_dna.json")
+    ap.add_argument("--events-json", "--whoscored", dest="events_json", default=None, help="Optional WhoScored / FotMob / Sofascore / match_events.json")
     ap.add_argument("--out", required=True)
     ap.add_argument("--dna-out", default=None, help="Optional path to write Milestone U2 match_tactical_dna.json")
     ap.add_argument("--tactical-detections", default=None, help="Optional path to universal_tactical_detections.json")
-    ap.add_argument("--video", default=None)
+    ap.add_argument("--video", default=None, help="Path to raw match .mp4 (enables auto-fetch / zero-JSON Mode B mining when --events-json is omitted)")
+    ap.add_argument("--match-url", default=None, help="Optional FotMob / Sofascore URL for Mode A auto-fetch")
+    ap.add_argument("--teams", default=None, help='Optional teams query, e.g. "Home vs Away"')
+    ap.add_argument("--date", default=None, help="Optional match date YYYY-MM-DD")
     ap.add_argument("--clip-start-sec", type=float, default=None)
     ap.add_argument("--clip-end-sec", type=float, default=None)
     ap.add_argument("--max-stories", type=int, default=8)
     args = ap.parse_args()
+    if not args.events_json and not args.video and not args.match_url:
+        ap.error("Provide --events-json/--whoscored, --video, or --match-url.")
     export_match_dossier(
-        ws_json_path=Path(args.whoscored),
+        ws_json_path=Path(args.events_json) if args.events_json else None,
         out_path=Path(args.out),
         video_path=Path(args.video) if args.video else None,
         clip_start_sec=args.clip_start_sec,
         clip_end_sec=args.clip_end_sec,
         max_stories=args.max_stories,
+        match_url=args.match_url,
+        teams=args.teams,
+        match_date=args.date,
     )
     if args.dna_out:
         export_match_tactical_dna(
-            ws_json_path=Path(args.whoscored),
+            ws_json_path=Path(args.events_json) if args.events_json else None,
             out_path=Path(args.dna_out),
             tactical_detections_path=Path(args.tactical_detections) if args.tactical_detections else None,
             video_path=Path(args.video) if args.video else None,
             clip_start_sec=args.clip_start_sec,
             clip_end_sec=args.clip_end_sec,
             max_windows=args.max_stories,
+            match_url=args.match_url,
+            teams=args.teams,
+            match_date=args.date,
         )

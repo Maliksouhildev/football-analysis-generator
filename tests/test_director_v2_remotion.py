@@ -343,6 +343,7 @@ class TestDirectorV2RemotionBuilder(unittest.TestCase):
                 out_path=sb_out,
                 api_key="",
                 force_regenerate=True,
+                allow_offline_fallback=True,
             )
             self.assertEqual(validate_le_coach_documentary(sb), [])
             tactical_chs = [c for c in sb["chapters"] if c["chapter_type"] == "tactical_4beat"]

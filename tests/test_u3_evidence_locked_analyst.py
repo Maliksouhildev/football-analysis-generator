@@ -348,6 +348,7 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
                         event_timeline_path=paths["et"],
                         match_dna_path=paths["dna"],
                         tactical_detections_path=paths["det"],
+                        allow_offline_fallback=True,
                     )
             self.assertEqual(sb_err["director_mode"], "offline_tactical_analyst")
             self.assertTrue(any("Traceback" in msg and "network_boom" in msg for msg in cm.output))
@@ -365,6 +366,7 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
                 event_timeline_path=paths["et"],
                 match_dna_path=paths["dna"],
                 tactical_detections_path=paths["det"],
+                allow_offline_fallback=True,
             )
             self.assertEqual(sb["director_mode"], "offline_tactical_analyst")
             self.assertTrue(sb["match_dna_grounded"])
@@ -418,6 +420,7 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
                 event_timeline_path=V13_DIR / "tactical_event_timeline.json",
                 match_dna_path=V13_DIR / "match_tactical_dna.json",
                 tactical_detections_path=V13_DIR / "universal_tactical_detections.json",
+                allow_offline_fallback=True,
             )
             self.assertTrue(sb["match_dna_grounded"])
             self.assertTrue(sb["tactical_detectors_grounded"])

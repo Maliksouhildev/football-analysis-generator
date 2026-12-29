@@ -39,6 +39,7 @@ class TestDailyMatchFactory(unittest.TestCase):
                 skip_render=True,
                 skip_tts=True,
                 force=True,
+                allow_offline_fallback=True,
             )
 
             # 1) Crash-resumable checkpoint_state.json records all 6 stages
@@ -79,6 +80,7 @@ class TestDailyMatchFactory(unittest.TestCase):
                 skip_render=True,
                 skip_tts=True,
                 force=False,
+                allow_offline_fallback=True,
             )
             self.assertEqual(res2["publish_pack"]["seo_title"], pub["seo_title"])
 

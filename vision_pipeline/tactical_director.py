@@ -1308,6 +1308,37 @@ def _build_offline_director_storyboard(
     }
 
 
+def _extract_gemini_token_usage(resp_json: Dict[str, Any]) -> Dict[str, int]:
+    """Extracts token counts from Gemini `usageMetadata` (defaults to 0 when omitted in mocks)."""
+    um = resp_json.get("usageMetadata") if isinstance(resp_json, dict) else None
+    if not isinstance(um, dict):
+        return {"prompt_tokens": 0, "candidates_tokens": 0, "total_tokens": 0}
+    pt = int(um.get("promptTokenCount") or 0)
+    ct = int(um.get("candidatesTokenCount") or 0)
+    tt = int(um.get("totalTokenCount") or (pt + ct))
+    return {"prompt_tokens": pt, "candidates_tokens": ct, "total_tokens": tt}
+
+
+def _emit_live_director_stdout(usage: Dict[str, int]) -> None:
+    """Prints `director_mode=gemini_2.5_flash` and token usage directly to stdout."""
+    print(
+        f"director_mode=gemini_2.5_flash prompt_tokens={usage['prompt_tokens']} "
+        f"candidates_tokens={usage['candidates_tokens']} total_tokens={usage['total_tokens']}",
+        flush=True,
+    )
+
+
+def _raise_live_llm_gate_error(dotenv_path: str, dotenv_exists: bool, reason: str) -> None:
+    """Raises an actionable error when live `gemini-2.5-flash` fails and offline fallback is disabled."""
+    raise RuntimeError(
+        "Live gemini-2.5-flash director required (offline fallback disabled by default; --require-live-ai active). "
+        f"Reason: {reason} | "
+        f".env checked: {dotenv_path} (exists={dotenv_exists}) | "
+        f"Fix: add a valid PASS3_GEMINI_API_KEY=<your_ai_studio_key> to '{dotenv_path}' "
+        "(never GEMINI_API_KEY), or explicitly pass --allow-offline-fallback."
+    )
+
+
 def generate_director_storyboard(
     dossier_path: Path | str,
     enriched_path: Path | str,
@@ -1319,11 +1350,12 @@ def generate_director_storyboard(
     max_minutes: Optional[float] = None,
     max_retries: int = 3,
     base_backoff_sec: float = 1.0,
+    allow_offline_fallback: bool = False,
 ) -> Dict[str, Any]:
     """
     Produces a dynamic multi-chapter `director_storyboard.json` (1 live `gemini-2.5-flash`
     call via `.env` `PASS3_GEMINI_API_KEY`, cached to disk so re-runs cost `0` API calls).
-    Falls back cleanly to the natural-English offline multi-chapter director when unset.
+    Fails fast with an actionable `.env` + API diagnostic error unless `allow_offline_fallback=True`.
     """
     dossier_p = Path(dossier_path)
     enriched_p = Path(enriched_path)
@@ -1352,7 +1384,9 @@ def generate_director_storyboard(
         "duration_mode": dur_mode,
     }
 
-    eff_key = api_key if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
+    key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
+    eff_key = api_key.strip() if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
+    live_fail_reason: Optional[str] = None
     if eff_key:
         compact_facts = {
             "match": fallback_meta["match"],
@@ -1400,16 +1434,23 @@ def generate_director_storyboard(
             try:
                 resp = requests.post(url, json=payload, timeout=60)
                 if resp.status_code in (429, 500, 502, 503, 504):
+                    live_fail_reason = f"gemini-2.5-flash HTTP {resp.status_code}: {str(resp.text)[:400]}"
                     if attempt + 1 < max_retries:
                         time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
                     continue
                 if resp.status_code != 200:
-                    logger.warning("[Director] gemini-2.5-flash HTTP %s; falling back to offline director.", resp.status_code)
+                    live_fail_reason = f"gemini-2.5-flash HTTP {resp.status_code}: {str(resp.text)[:400]}"
+                    logger.error("[Director] Live Gemini FAILED: %s", live_fail_reason)
                     break
-                raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                resp_json = resp.json()
+                token_usage = _extract_gemini_token_usage(resp_json)
+                raw_txt = resp_json["candidates"][0]["content"]["parts"][0]["text"]
                 parsed = json.loads(raw_txt)
                 ok, clean_sb = _validate_and_normalize_storyboard(parsed, fallback_meta, source="gemini:gemini-2.5-flash")
                 if ok and clean_sb is not None:
+                    clean_sb["director_mode"] = "gemini_2.5_flash"
+                    clean_sb["token_usage"] = token_usage
+                    _emit_live_director_stdout(token_usage)
                     target_out.parent.mkdir(parents=True, exist_ok=True)
                     target_out.write_text(json.dumps(clean_sb, indent=2, ensure_ascii=False), encoding="utf-8")
                     logger.info(
@@ -1420,12 +1461,22 @@ def generate_director_storyboard(
                         target_out,
                     )
                     return clean_sb
+                live_fail_reason = "Gemini storyboard JSON failed schema validation."
             except Exception as exc:
-                logger.warning("[Director] Live call error (attempt %d/%d): %s", attempt + 1, max_retries, exc)
+                live_fail_reason = f"{type(exc).__name__}: {exc}"
+                logger.error("[Director] Live call error (attempt %d/%d): %s", attempt + 1, max_retries, live_fail_reason)
                 if attempt + 1 < max_retries:
                     time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
     else:
-        logger.warning("[Director] PASS3_GEMINI_API_KEY not configured; using natural-English offline documentary director.")
+        live_fail_reason = f"PASS3_GEMINI_API_KEY not found (source={key_diag['source']})"
+
+    if not allow_offline_fallback:
+        _raise_live_llm_gate_error(
+            dotenv_path=str(key_diag["dotenv_path"]),
+            dotenv_exists=bool(key_diag["dotenv_exists"]),
+            reason=str(live_fail_reason or "Unknown Gemini failure"),
+        )
+    logger.warning("[Director] FALLBACK (--allow-offline-fallback) -> offline_tifo_director | reason=%s", live_fail_reason)
 
     sb = _build_offline_director_storyboard(dossier, enriched, min_minutes=min_minutes, max_minutes=max_minutes)
     align_errs = validate_entity_stat_alignment(sb)
@@ -1873,6 +1924,7 @@ def generate_le_coach_documentary(
     require_live_ai: bool = False,
     match_dna_path: Optional[Path | str] = None,
     tactical_detections_path: Optional[Path | str] = None,
+    allow_offline_fallback: bool = False,
 ) -> Dict[str, Any]:
     """
     Milestone L3 + A2 + U3 Evidence-Locked "Teach-As-You-Go" Live AI Analyst (LE COACH 4-Beat Loop):
@@ -2096,6 +2148,7 @@ def generate_le_coach_documentary(
     director_source = "offline_tactical_analyst"
     director_mode = "offline_tactical_analyst"
     live_ai_failure_reason: Optional[str] = None
+    live_token_usage: Optional[Dict[str, int]] = None
     if eff_key:
         logger.info("[LeCoach Director] Calling live gemini-2.5-flash (contact_sheets=%d, max_retries=%d)...", len(chapter_contact_sheets), max_retries)
         dna_themes_compact = [
@@ -2199,7 +2252,9 @@ def generate_le_coach_documentary(
                         time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
                     continue
                 if resp.status_code == 200:
-                    raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    resp_json = resp.json()
+                    live_token_usage = _extract_gemini_token_usage(resp_json)
+                    raw_txt = resp_json["candidates"][0]["content"]["parts"][0]["text"]
                     parsed = json.loads(raw_txt)
                     if isinstance(parsed.get("narrations"), dict) and len(parsed["narrations"]) >= 8:
                         cand_map = {
@@ -2258,11 +2313,13 @@ def generate_le_coach_documentary(
                             director_source = "gemini:gemini-2.5-flash"
                             director_mode = "gemini_2.5_flash"
                             live_ai_failure_reason = None
+                            _emit_live_director_stdout(live_token_usage or {"prompt_tokens": 0, "candidates_tokens": 0, "total_tokens": 0})
                             logger.info(
-                                "[LeCoach Director] director_mode=%s ACCEPTED (%d/%d beats passed evidence-lock & safety guards)",
+                                "[LeCoach Director] director_mode=%s ACCEPTED (%d/%d beats passed evidence-lock & safety guards | tokens=%s)",
                                 director_mode,
                                 len(safe_map),
                                 len(cand_map),
+                                live_token_usage,
                             )
                         else:
                             live_ai_failure_reason = f"Only {len(safe_map)}/{len(cand_map)} Gemini beats passed safety/concept/outcome guards (rejected={rejected_beats})"
@@ -2288,10 +2345,17 @@ def generate_le_coach_documentary(
                     time.sleep(float(base_backoff_sec) * (2.0 ** attempt))
     else:
         live_ai_failure_reason = f"PASS3_GEMINI_API_KEY not available (source={key_diag['source']}, dotenv={key_diag['dotenv_path']}, exists={key_diag['dotenv_exists']})"
-        logger.warning("[LeCoach Director] FALLBACK -> director_mode=%s | reason=%s", director_mode, live_ai_failure_reason)
+        logger.warning("[LeCoach Director] Live key missing -> %s", live_ai_failure_reason)
 
-    if require_live_ai and director_source != "gemini:gemini-2.5-flash":
-        raise RuntimeError(f"--require-live-ai enforced, but live gemini-2.5-flash did not succeed! Details: {live_ai_failure_reason}")
+    strict_live_gate = bool(require_live_ai) or (not bool(allow_offline_fallback))
+    if strict_live_gate and director_source != "gemini:gemini-2.5-flash":
+        _raise_live_llm_gate_error(
+            dotenv_path=str(key_diag["dotenv_path"]),
+            dotenv_exists=bool(key_diag["dotenv_exists"]),
+            reason=str(live_ai_failure_reason or "Live gemini-2.5-flash did not succeed"),
+        )
+    if director_source != "gemini:gemini-2.5-flash":
+        logger.warning("[LeCoach Director] FALLBACK (--allow-offline-fallback) -> director_mode=%s | reason=%s", director_mode, live_ai_failure_reason)
 
     def _narr(bid: str, fallback: str) -> str:
         raw_t = llm_narration_overrides.get(bid) or fallback
@@ -2864,6 +2928,7 @@ def generate_le_coach_documentary(
         "schema_version": "3.0_le_coach",
         "source": director_source,
         "director_mode": director_mode,
+        "token_usage": live_token_usage,
         "api_diagnostic": {
             "dotenv_path": key_diag["dotenv_path"],
             "dotenv_exists": key_diag["dotenv_exists"],
@@ -2905,27 +2970,47 @@ def generate_le_coach_documentary(
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Dynamic Long-Form AI Tactical Documentary Director (Milestones B4 & V3)")
+    ap = argparse.ArgumentParser(description="Dynamic Long-Form AI Tactical Documentary Director (Strict Live LLM Gate)")
     ap.add_argument("--dossier", default="output/screen_rec_171709_v13_prod/match_dossier.json")
     ap.add_argument("--enriched", default="output/screen_rec_171709_v13_prod/tactical_analysis_enriched.json")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--mode", choices=("le_coach", "v3_storyboard"), default="le_coach")
+    ap.add_argument("--event-timeline", default=None)
+    ap.add_argument("--match-dna", default=None)
+    ap.add_argument("--tactical-detections", default=None)
+    ap.add_argument("--video", default=None)
     ap.add_argument("--min-minutes", type=float, default=None)
     ap.add_argument("--max-minutes", type=float, default=None)
+    ap.add_argument("--allow-offline-fallback", action="store_true", default=False, help="Explicitly opt into offline fallback if PASS3_GEMINI_API_KEY is missing or Gemini fails (default: False)")
     ap.add_argument("--synth-tts", action="store_true")
     ap.add_argument("--audio-dir", default=None)
     ap.add_argument("--voice", default="bm_george")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
-    out_p = Path(args.out) if args.out else (Path(args.enriched).parent / "director_storyboard.json")
-    generate_director_storyboard(
-        args.dossier,
-        args.enriched,
-        out_path=out_p,
-        force_regenerate=args.force,
-        min_minutes=args.min_minutes,
-        max_minutes=args.max_minutes,
-    )
+    out_p = Path(args.out) if args.out else (Path(args.enriched).parent / ("le_coach_documentary.json" if args.mode == "le_coach" else "director_storyboard.json"))
+    if args.mode == "le_coach":
+        generate_le_coach_documentary(
+            rich_dossier_path=args.dossier,
+            enriched_path=args.enriched,
+            out_path=out_p,
+            force_regenerate=args.force,
+            event_timeline_path=args.event_timeline,
+            raw_video_path=args.video,
+            match_dna_path=args.match_dna,
+            tactical_detections_path=args.tactical_detections,
+            allow_offline_fallback=bool(args.allow_offline_fallback),
+        )
+    else:
+        generate_director_storyboard(
+            args.dossier,
+            args.enriched,
+            out_path=out_p,
+            force_regenerate=args.force,
+            min_minutes=args.min_minutes,
+            max_minutes=args.max_minutes,
+            allow_offline_fallback=bool(args.allow_offline_fallback),
+        )
     if args.synth_tts:
         audio_dir = Path(args.audio_dir) if args.audio_dir else (out_p.parent / "director_audio")
         synthesize_storyboard_audio(out_p, audio_dir, voice=args.voice)

@@ -277,6 +277,7 @@ class TestTacticalEventTimelineA1(unittest.TestCase):
                 force_regenerate=True,
                 event_timeline_path=V13_DIR / "tactical_event_timeline.json",
                 raw_video_path=RAW_VIDEO,
+                allow_offline_fallback=True,
             )
             self.assertEqual(validate_le_coach_documentary(sb), [])
             self.assertTrue(sb["event_timeline_grounded"])

@@ -263,7 +263,7 @@ class TestTacticalBrain(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sb_p = Path(td) / "director_storyboard.json"
             with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
-                sb = generate_director_storyboard(dos_p, enr_p, out_path=sb_p, api_key="")
+                sb = generate_director_storyboard(dos_p, enr_p, out_path=sb_p, api_key="", allow_offline_fallback=True)
             self.assertTrue(sb_p.is_file())
             self.assertGreaterEqual(len(sb["beats"]), 4)
             for b in sb["beats"]:
@@ -293,7 +293,7 @@ class TestTacticalBrain(unittest.TestCase):
             # 1) Multi-story full match dossier (auto mode) -> >= 6 min, >= 4 tactical chapters + Intro + Outro
             sb_long_p = Path(td) / "doc_long.json"
             with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
-                sb_long = generate_director_storyboard(dos_p, enr_p, out_path=sb_long_p, api_key="")
+                sb_long = generate_director_storyboard(dos_p, enr_p, out_path=sb_long_p, api_key="", allow_offline_fallback=True)
             tactical_chs = [c for c in sb_long["chapters"] if c["chapter_type"] == "tactical"]
             self.assertEqual(sb_long["chapters"][0]["chapter_type"], "intro")
             self.assertEqual(sb_long["chapters"][-1]["chapter_type"], "outro")
@@ -321,7 +321,7 @@ class TestTacticalBrain(unittest.TestCase):
             dos_short_p.write_text(json.dumps(dos_short), encoding="utf-8")
             sb_short_p = Path(td) / "doc_short.json"
             with mock.patch("vision_pipeline.tactical_director.load_pass3_api_key", return_value=""):
-                sb_short = generate_director_storyboard(dos_short_p, enr_p, out_path=sb_short_p, api_key="")
+                sb_short = generate_director_storyboard(dos_short_p, enr_p, out_path=sb_short_p, api_key="", allow_offline_fallback=True)
             tactical_short = [c for c in sb_short["chapters"] if c["chapter_type"] == "tactical"]
             self.assertEqual(len(tactical_short), 2)
             self.assertEqual(validate_entity_stat_alignment(sb_short), [])

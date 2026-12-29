@@ -371,7 +371,8 @@ def main() -> int:
     ap.add_argument("--preview-name", default="breakdown_v5_preview.mp4")
     ap.add_argument("--sfx-dir", default=str(DEFAULT_SFX_DIR))
     ap.add_argument("--no-audio-master", action="store_true", help="Skip SFX layering & -14 LUFS mastering")
-    ap.add_argument("--require-live-ai", action="store_true", help="Fail loudly if live gemini-2.5-flash does not succeed")
+    ap.add_argument("--require-live-ai", action="store_true", help="Fail loudly if live gemini-2.5-flash does not succeed (now default unless --allow-offline-fallback)")
+    ap.add_argument("--allow-offline-fallback", action="store_true", default=False, help="Explicitly opt into offline fallback if PASS3_GEMINI_API_KEY is missing or Gemini fails (default: False)")
     ap.add_argument("--skip-render", action="store_true")
     args = ap.parse_args()
 
@@ -420,6 +421,7 @@ def main() -> int:
             event_timeline_path=et_p if et_p.is_file() else None,
             raw_video_path=raw_video if raw_video.is_file() else None,
             require_live_ai=bool(args.require_live_ai),
+            allow_offline_fallback=bool(args.allow_offline_fallback) and (not bool(args.require_live_ai)),
             match_dna_path=dna_p if dna_p.is_file() else None,
             tactical_detections_path=det_p if det_p.is_file() else None,
         )

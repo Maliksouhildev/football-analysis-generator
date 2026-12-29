@@ -375,8 +375,8 @@ def generate_best_thumbnail(
 
 def run_daily_match_factory(
     video_path: Path,
-    whoscored_path: Path,
-    out_dir: Path,
+    whoscored_path: Optional[Path] = None,
+    out_dir: Path = Path("output/daily_match"),
     ball_json_path: Optional[Path] = None,
     video_start_sec: float = 0.0,
     max_windows: int = 5,
@@ -386,13 +386,17 @@ def run_daily_match_factory(
     skip_render: bool = False,
     skip_tts: bool = False,
     force: bool = False,
+    allow_offline_fallback: bool = False,
+    match_url: Optional[str] = None,
+    teams: Optional[str] = None,
+    match_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Executes the full crash-resumable LE COACH Daily Match Factory."""
+    """Executes the full crash-resumable LE COACH Daily Match Factory (JSON or video-only)."""
     t0 = time.time()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     video_path = Path(video_path)
-    whoscored_path = Path(whoscored_path)
+    events_p = Path(whoscored_path) if whoscored_path is not None else None
 
     state = {"completed_stages": [], "artifacts": {}} if force else load_checkpoint(out_dir)
     done = set(state.get("completed_stages") or [])
@@ -406,23 +410,27 @@ def run_daily_match_factory(
     publish_pack_p = out_dir / "publish_pack.json"
     thumbnail_p = out_dir / "thumbnail_best.jpg"
 
-    # STAGE 1: Rich Match Dossier (L1)
+    # STAGE 1: Rich Match Dossier (L1 + Universal Mode A/B Match Data Fetcher)
     if "rich_dossier" not in done or not rich_dossier_p.is_file():
         cap = cv2.VideoCapture(str(video_path))
         fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         dur_v = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / max(1.0, fps_v)
         cap.release()
         rich_dossier = export_rich_match_dossier(
-            ws_json_path=whoscored_path,
+            ws_json_path=events_p,
             out_path=rich_dossier_p,
             video_path=video_path,
             clip_start_sec=video_start_sec,
             clip_end_sec=video_start_sec + dur_v,
             max_stories=max(6, max_windows + 2),
+            match_url=match_url,
+            teams=teams,
+            match_date=match_date,
         )
         state = save_checkpoint(out_dir, state, "rich_dossier", {"rich_dossier": str(rich_dossier_p)})
     else:
         rich_dossier = json.loads(rich_dossier_p.read_text(encoding="utf-8"))
+    resolved_events_p = events_p if (events_p and events_p.is_file()) else (out_dir / "match_events.json")
 
     # STAGE 2: Data-First Selective Slicing (scene_cut_guard.py)
     if "selective_slice" not in done or not slices_manifest_p.is_file():
@@ -446,7 +454,7 @@ def run_daily_match_factory(
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "run_match_pipeline.py"),
                 "--video", str(video_path),
-                "--whoscored", str(whoscored_path),
+                "--whoscored", str(resolved_events_p),
                 "--out", str(out_dir),
                 "--start-sec", str(video_start_sec),
                 "--stride", "2",
@@ -462,9 +470,9 @@ def run_daily_match_factory(
             export_tactical_event_timeline(timeline_p, out_path=et_p)
             tl_obj = json.loads(timeline_p.read_text(encoding="utf-8"))
             analyze_match_tactics(tl_obj, out_path=det_p)
-        if Path(whoscored_path).is_file():
+        if resolved_events_p.is_file():
             export_match_tactical_dna(
-                ws_json_path=whoscored_path,
+                ws_json_path=resolved_events_p,
                 out_path=dna_p,
                 tactical_detections_path=det_p if det_p.is_file() else None,
             )
@@ -488,8 +496,8 @@ def run_daily_match_factory(
         export_tactical_event_timeline(timeline_p, out_path=et_p)
     if not det_p.is_file() and timeline_p.is_file():
         analyze_match_tactics(json.loads(timeline_p.read_text(encoding="utf-8")), out_path=det_p)
-    if not dna_p.is_file() and Path(whoscored_path).is_file():
-        export_match_tactical_dna(ws_json_path=whoscored_path, out_path=dna_p, tactical_detections_path=det_p if det_p.is_file() else None)
+    if not dna_p.is_file() and resolved_events_p.is_file():
+        export_match_tactical_dna(ws_json_path=resolved_events_p, out_path=dna_p, tactical_detections_path=det_p if det_p.is_file() else None)
     if "director_and_audio" not in done or not storyboard_p.is_file():
         storyboard = generate_le_coach_documentary(
             rich_dossier_path=rich_dossier_p,
@@ -499,6 +507,7 @@ def run_daily_match_factory(
             event_timeline_path=et_p if et_p.is_file() else None,
             match_dna_path=dna_p if dna_p.is_file() else None,
             tactical_detections_path=det_p if det_p.is_file() else None,
+            allow_offline_fallback=bool(allow_offline_fallback),
         )
         ensure_tactical_sfx_bank(sfx_dir)
         if not skip_tts:
@@ -572,23 +581,28 @@ def run_daily_match_factory(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Zero-Touch Full-Match LE COACH Daily Factory")
+    ap = argparse.ArgumentParser(description="Zero-Touch Full-Match LE COACH Daily Factory (JSON or Video-Only)")
     ap.add_argument("--video", required=True, help="Clean raw match video MP4")
-    ap.add_argument("--whoscored", required=True, help="WhoScored raw match JSON")
+    ap.add_argument("--events-json", "--whoscored", dest="whoscored", default=None, help="Optional WhoScored / FotMob / Sofascore JSON (auto-fetched or video-mined if omitted)")
+    ap.add_argument("--match-url", default=None, help="Optional FotMob / Sofascore match URL")
+    ap.add_argument("--teams", default=None, help='Optional teams query, e.g. "Home vs Away"')
+    ap.add_argument("--date", default=None, help="Optional match date YYYY-MM-DD")
     ap.add_argument("--out", default=None, help="Output run directory")
     ap.add_argument("--ball-json", default=None, help="Optional pre-extracted WASB ball JSON")
     ap.add_argument("--video-start-sec", type=float, default=0.0)
     ap.add_argument("--max-windows", type=int, default=5)
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
+    ap.add_argument("--allow-offline-fallback", action="store_true", default=False, help="Explicitly allow offline fallback narration if PASS3_GEMINI_API_KEY is missing or Gemini fails (default: False)")
     ap.add_argument("--skip-render", action="store_true")
     ap.add_argument("--skip-tts", action="store_true")
     ap.add_argument("--force", action="store_true", help="Ignore checkpoint_state.json and recompute all stages")
     args = ap.parse_args()
 
-    out_dir = Path(args.out) if args.out else (REPO_ROOT / "output" / f"daily_{Path(args.whoscored).stem}")
+    stem = Path(args.whoscored).stem if args.whoscored else Path(args.video).stem
+    out_dir = Path(args.out) if args.out else (REPO_ROOT / "output" / f"daily_{stem}")
     run_daily_match_factory(
         video_path=Path(args.video),
-        whoscored_path=Path(args.whoscored),
+        whoscored_path=Path(args.whoscored) if args.whoscored else None,
         out_dir=out_dir,
         ball_json_path=Path(args.ball_json) if args.ball_json else None,
         video_start_sec=args.video_start_sec,
@@ -597,6 +611,10 @@ def main() -> int:
         skip_render=args.skip_render,
         skip_tts=args.skip_tts,
         force=args.force,
+        allow_offline_fallback=bool(args.allow_offline_fallback),
+        match_url=args.match_url,
+        teams=args.teams,
+        match_date=args.date,
     )
     return 0
 
