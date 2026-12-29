@@ -104,12 +104,16 @@ def select_and_slice_tactical_windows(
     max_windows: int = 5,
     min_turf_ratio: float = 0.35,
     extract_files: bool = True,
+    match_dna: Optional[Dict[str, Any]] = None,
+    half1_offset_sec: Optional[float] = None,
+    half2_offset_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Data-First Selective Slicing: inspects candidate tactical story windows from
-    `rich_match_dossier.json` with `scan_uncut_wide_shot()`, enforces strict chronological
-    non-overlapping frame bounds, and slices ONLY the verified continuous windows
-    (~15x faster than tracking an entire 90-minute match on CPU).
+    Data-First Selective Slicing: inspects candidate tactical story/climax windows
+    (preferring `match_dna["climax_windows"]` when provided so goals & saves are selected!)
+    with `scan_uncut_wide_shot()`, maps WhoScored match clocks via per-half broadcast offsets,
+    enforces strict chronological non-overlapping frame bounds, and slices ONLY the verified
+    continuous windows (~15x faster than tracking an entire 90-minute match on CPU).
     """
     video_path = Path(video_path)
     slices_dir = Path(slices_dir)
@@ -121,30 +125,52 @@ def select_and_slice_tactical_windows(
     vid_dur_sec = total_f / max(1.0, fps)
     cap.release()
 
-    v_end_abs = float(video_start_sec) + vid_dur_sec
-    candidates: List[Dict[str, Any]] = []
+    def _to_video_sec(match_sec: float, period: int) -> float:
+        if half1_offset_sec is not None or half2_offset_sec is not None:
+            if int(period) >= 2 and half2_offset_sec is not None:
+                return float(match_sec) + float(half2_offset_sec)
+            if half1_offset_sec is not None:
+                return float(match_sec) + float(half1_offset_sec)
+        return float(match_sec) - float(video_start_sec)
 
-    for st in (rich_dossier.get("top_stories") or []):
-        s0, s1 = float(st.get("start_sec", 0.0)), float(st.get("end_sec", 0.0))
-        if s1 <= float(video_start_sec) + 2.0 or s0 >= v_end_abs - 2.0:
+    candidates: List[Dict[str, Any]] = []
+    source_items = (
+        list(match_dna.get("climax_windows") or [])
+        if isinstance(match_dna, dict) and match_dna.get("climax_windows")
+        else list(rich_dossier.get("top_stories") or [])
+    )
+
+    for st in source_items:
+        is_dna = "t_setup" in st and "t_climax" in st
+        period = int(st.get("period", 1) or 1)
+        m0 = float(st["t_setup"] - 8.0) if is_dna else float(st.get("start_sec", 0.0))
+        m1 = float(st["t_climax"] + 12.0) if is_dna else float(st.get("end_sec", 0.0))
+        if m1 <= m0:
             continue
-        rel0 = max(0.0, s0 - float(video_start_sec))
-        rel1 = min(vid_dur_sec, s1 - float(video_start_sec))
+        rel0 = _to_video_sec(m0, period)
+        rel1 = _to_video_sec(m1, period)
+        if rel1 <= 2.0 or rel0 >= vid_dur_sec - 2.0:
+            continue
+        rel0 = max(0.0, rel0)
+        rel1 = min(vid_dur_sec, rel1)
         if rel1 - rel0 < 5.0:
             continue
-        chk = scan_uncut_wide_shot(video_path, rel0, rel1, min_turf_ratio=min_turf_ratio, sample_step=3, min_keep_sec=5.0)
+        chk = scan_uncut_wide_shot(video_path, rel0, rel1, min_turf_ratio=min_turf_ratio, sample_step=6, min_keep_sec=5.0)
         if not chk.get("is_clean_uncut"):
             continue
         ts0 = float(chk.get("trimmed_start_sec", rel0))
         ts1 = float(chk.get("trimmed_end_sec", rel1))
         candidates.append({
-            "story_id": st.get("story_id"),
-            "arc_title": st.get("arc_title"),
-            "score": float(st.get("score", 0.0)),
+            "story_id": st.get("window_id") or st.get("story_id"),
+            "arc_title": st.get("headline") or st.get("arc_title"),
+            "consequence_type": st.get("consequence_type"),
+            "period": period,
+            "clock_range": st.get("clock_range"),
+            "score": float(st.get("total_score", st.get("score", 0.0))),
             "start_frame": int(round(ts0 * fps)),
             "end_frame": int(round(ts1 * fps)),
-            "abs_start_sec": round(float(video_start_sec) + ts0, 2),
-            "abs_end_sec": round(float(video_start_sec) + ts1, 2),
+            "abs_start_sec": round(m0, 2),
+            "abs_end_sec": round(m1, 2),
             "shot_check": chk,
         })
 
@@ -380,6 +406,11 @@ def run_daily_match_factory(
     ball_json_path: Optional[Path] = None,
     video_start_sec: float = 0.0,
     max_windows: int = 5,
+    target_chapters: int = 6,
+    min_duration_sec: float = 420.0,
+    output_mp4: Optional[Path] = None,
+    half1_offset_sec: Optional[float] = None,
+    half2_offset_sec: Optional[float] = None,
     remotion_host: str = "http://127.0.0.1:3008",
     docker_renders_dir: Path = DEFAULT_DOCKER_RENDERS_DIR,
     sfx_dir: Path = DEFAULT_SFX_DIR,
@@ -392,11 +423,24 @@ def run_daily_match_factory(
     match_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Executes the full crash-resumable LE COACH Daily Match Factory (JSON or video-only)."""
+    from vision_pipeline.pass3_identity_solver import diagnose_pass3_api_key
+
+    # Fail fast BEFORE wasting CPU slicing/tracking if strict live LLM gate is enabled and key is missing!
+    if not allow_offline_fallback:
+        diag = diagnose_pass3_api_key()
+        if not diag["found"]:
+            raise RuntimeError(
+                f"Live LLM gate BLOCKED (allow_offline_fallback=False): PASS3_GEMINI_API_KEY not found "
+                f"(source={diag['source']}, dotenv={diag['dotenv_path']}, exists={diag['dotenv_exists']}). "
+                f"Add PASS3_GEMINI_API_KEY=<your_key> to {diag['dotenv_path']} or pass --allow-offline-fallback explicitly."
+            )
+
     t0 = time.time()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     video_path = Path(video_path)
     events_p = Path(whoscored_path) if whoscored_path is not None else None
+    eff_max_windows = max(int(max_windows), int(target_chapters))
 
     state = {"completed_stages": [], "artifacts": {}} if force else load_checkpoint(out_dir)
     done = set(state.get("completed_stages") or [])
@@ -432,15 +476,22 @@ def run_daily_match_factory(
         rich_dossier = json.loads(rich_dossier_p.read_text(encoding="utf-8"))
     resolved_events_p = events_p if (events_p and events_p.is_file()) else (out_dir / "match_events.json")
 
-    # STAGE 2: Data-First Selective Slicing (scene_cut_guard.py)
+    # STAGE 2: Data-First Selective Slicing (scene_cut_guard.py + Match DNA climax priority)
+    dna_p = out_dir / "match_tactical_dna.json"
+    if not dna_p.is_file() and resolved_events_p.is_file():
+        export_match_tactical_dna(ws_json_path=resolved_events_p, out_path=dna_p)
+    match_dna_obj = json.loads(dna_p.read_text(encoding="utf-8")) if dna_p.is_file() else None
     if "selective_slice" not in done or not slices_manifest_p.is_file():
         slice_info = select_and_slice_tactical_windows(
             video_path=video_path,
             rich_dossier=rich_dossier,
             slices_dir=out_dir / "sliced_windows",
             video_start_sec=video_start_sec,
-            max_windows=max_windows,
+            max_windows=eff_max_windows,
             extract_files=not skip_render,
+            match_dna=match_dna_obj,
+            half1_offset_sec=half1_offset_sec,
+            half2_offset_sec=half2_offset_sec,
         )
         slices_manifest_p.write_text(json.dumps(slice_info, indent=2, ensure_ascii=False), encoding="utf-8")
         state = save_checkpoint(out_dir, state, "selective_slice", {"selective_slices": str(slices_manifest_p)})
@@ -547,6 +598,11 @@ def run_daily_match_factory(
                 raise RuntimeError(f"Could not locate rendered MP4: {out_container}")
             final_mp4 = out_dir / "final_breakdown_daily.mp4"
             master_final_video_audio(host_mp4, final_mp4, payload=payload, sfx_dir=sfx_dir)
+            if output_mp4 is not None:
+                out_mp4_p = Path(output_mp4)
+                out_mp4_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(final_mp4, out_mp4_p)
+                render_artifacts["output_mp4"] = str(out_mp4_p)
             preview_mp4 = out_dir / "breakdown_daily_preview.mp4"
             export_preview_with_audio(final_mp4, preview_mp4, target_max_mb=12.0)
             render_artifacts["final_mp4"] = str(final_mp4)
@@ -590,7 +646,12 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="Output run directory")
     ap.add_argument("--ball-json", default=None, help="Optional pre-extracted WASB ball JSON")
     ap.add_argument("--video-start-sec", type=float, default=0.0)
+    ap.add_argument("--half1-offset-sec", type=float, default=None, help="Broadcast video_sec offset at 1H 00:00 kickoff (e.g. 261.0)")
+    ap.add_argument("--half2-offset-sec", type=float, default=None, help="Broadcast video_sec offset relative to match 00:00 for 2H (e.g. 651.0)")
     ap.add_argument("--max-windows", type=int, default=5)
+    ap.add_argument("--target-chapters", type=int, default=6, help="Target tactical chapters for full-match documentary (default: 6)")
+    ap.add_argument("--min-duration-sec", type=float, default=420.0, help="Target minimum video duration in seconds (default: 420.0 / 7 min)")
+    ap.add_argument("--output-mp4", default=None, help="Optional explicit final MP4 output path (e.g. output/breakdown_v10_fullmatch.mp4)")
     ap.add_argument("--remotion-host", default="http://127.0.0.1:3008")
     ap.add_argument("--allow-offline-fallback", action="store_true", default=False, help="Explicitly allow offline fallback narration if PASS3_GEMINI_API_KEY is missing or Gemini fails (default: False)")
     ap.add_argument("--skip-render", action="store_true")
@@ -607,6 +668,11 @@ def main() -> int:
         ball_json_path=Path(args.ball_json) if args.ball_json else None,
         video_start_sec=args.video_start_sec,
         max_windows=args.max_windows,
+        target_chapters=args.target_chapters,
+        min_duration_sec=args.min_duration_sec,
+        output_mp4=Path(args.output_mp4) if args.output_mp4 else None,
+        half1_offset_sec=args.half1_offset_sec,
+        half2_offset_sec=args.half2_offset_sec,
         remotion_host=args.remotion_host,
         skip_render=args.skip_render,
         skip_tts=args.skip_tts,
