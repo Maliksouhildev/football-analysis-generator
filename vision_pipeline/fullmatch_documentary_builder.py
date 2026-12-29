@@ -35,6 +35,7 @@ from vision_pipeline.director_remotion_builder import (
     compute_pacing_audit,
 )
 from vision_pipeline.pass3_identity_solver import diagnose_pass3_api_key, load_pass3_api_key
+from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_ASSET_BASE_URL
 from vision_pipeline.tactical_director import (
     DEFAULT_TAIL_PAD_SEC,
     DEFAULT_TTS_SPEED,
@@ -501,7 +502,7 @@ def build_fullmatch_remotion_payload(
     run_dir: Path | str,
     docker_renders_dir: Path,
     fps: float = 30.0,
-    asset_base_url: str = "http://127.0.0.1:3008/renders",
+    asset_base_url: str = DEFAULT_ASSET_BASE_URL,
     extract_media: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -613,7 +614,8 @@ def build_fullmatch_remotion_payload(
             "clock": str(beat.get("clock") or ""),
             "narrationText": narr,
             "playbackMode": str(beat.get("playback_mode") or "normal_1.0x"),
-            "videoUrl": f"{asset_base_url}/clips/{clip_name}",
+            "videoUrl": (f"{asset_base_url}/clips/{clip_name}" if ((not (role in ("board_state_freeze", "causal_freeze"))) or resume_frames > 0) else None),
+            "preRollVideoUrl": (f"{asset_base_url}/clips/{clip_name}" if (role in ("board_state_freeze", "causal_freeze") and resume_frames > 0) else None),
             "freezeFrameUrl": freeze_url,
             "preRollFrames": resume_frames if role in ("board_state_freeze", "causal_freeze") else 0,
             "freezeFrames": freeze_frames,

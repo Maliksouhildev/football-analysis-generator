@@ -662,3 +662,17 @@
   - New `tests/test_pacing_overhaul.py` (`5/5` OK) + updated `tests/test_u3_evidence_locked_analyst.py` & `tests/test_match_data_fetcher_and_live_gate.py`.
   - Real clip preflight (`output/screen_rec_171709_v13_prod/`): `total=72.47s | moving=61.4% (44.50s) | frozen=38.6% (27.97s) | max_freeze=5.50s | intro=10.00s | outro=10.47s | textbook_violations=0 | overlap=0.00s | align_err=0.19px | ref_violations=0 | dup_pills=0 | gate=PASS`.
   - All 31 tests across the 7 affected suites (`task-4056`) passed `OK` after the `pre_roll` overlap fix, combined with the 85 passing tests from the other 11 suites (`task-4015`).
+
+## Full-Match 6-Chapter Live `gemini-2.5-flash` Breakdown (`output/breakdown_v10_fullmatch.mp4`)
+- **Source & Data-First Slicing (`46.05x` CPU speedup):**
+  - Full broadcast: `F:\Downloads\bar.v.rma.full.laliga.25.10.2026.fullmatchsports.com\bar.v.rma.full.laliga.25.10.2026.fullmatchsports.com.mp4` (`1920x1080`, `50 fps`, `6806.4s` / `113.4 min`) + `output/el_clasico_1993934/whoscored_raw_1993934.json` (`1H=+261s`, `2H=+651s`).
+  - Tracked ONLY the 6 selected uncut climax windows (`147.8s` total, `149` 1Hz keyframes, `17` `CERTAIN` locks, `613` 5-detector events, `0` cross-team swaps, `0` same-frame duplicates). Trimmed 7s dark crowd intro on `slice_06` (`86:30–86:54` Mbappé late winner).
+- **Live `gemini-2.5-flash` Multimodal Director + Kokoro TTS + Remotion Render:**
+  - `director_mode=gemini_2.5_flash` (`prompt_tokens=13343`, `candidates_tokens=1671`, `total_tokens=15014`, `6` 3-frame chapter contact sheets, `jargon=0`, `meta=0`, `textbook=0`).
+  - `32` Kokoro TTS WAVs (`voice=bm_george`, `speed=1.15x`, `tail_pad_sec=0.20s`, `370.30s` total speech).
+  - Rendered via `cursor-mikow-remotion` job `011f95db-5944-419e-bc04-0a747ee79125`, mastered with `12` timed SFX cues (`-14 LUFS`, `48000 Hz` stereo AAC, `max_vol=-1.00 dB`).
+  - Fixed `DEFAULT_ASSET_BASE_URL` (`http://127.0.0.1:3000/assets`), `preRollVideoUrl`, and pure-freeze `videoUrl=None` in `vision_pipeline/fullmatch_documentary_builder.py`.
+- **Final Output & Pacing Gate:**
+  - `output/breakdown_v10_fullmatch.mp4` (`448.60 MB`, `1920x1080`, `30 fps`, **`441.80s` / `7:21.8`**).
+  - Preview: `output/daily_fullmatch_clasico/breakdown_v10_fullmatch_preview.mp4` (`22.18 MB`), `publish_pack.json` (`8` YouTube chapters), `thumbnail_best.jpg` (`1920x1080`).
+  - Pacing: **`85.4%` moving (`377.27s`) / `14.6%` frozen (`64.53s`)**, `max_single_freeze_sec=5.50s`, `intro=9.37s`, `outro=9.63s`, `passed_pacing_gate=True`.
