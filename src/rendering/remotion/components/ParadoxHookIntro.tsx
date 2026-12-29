@@ -25,195 +25,156 @@ export interface ParadoxHookIntroProps {
   statChips?: ParadoxStatChip[];
   backgroundFrameUrl?: string | null;
   backgroundVideoUrl?: string | null;
-  durationFrames?: number; // 10-14s (300-420f @ 30fps)
+  durationFrames?: number; // Hard cap <= 10.0s (<= 300f @ 30fps)
 }
 
 /**
- * ParadoxHookIntro (LiveTag Pro Broadcast Hook Intro)
+ * ParadoxHookIntro (Moving-Footage Lower-Third Broadcast Hook)
  *
- * Eliminates dead 12s empty intro footage: slow Ken Burns zoom (`1.0 -> 1.12`) over a
- * darkened match frame with bold centered broadcast match card + paradox stat badges so
- * viewers are hooked from frame 0.
+ * Plays crisp full-bleed moving highlight/build-up footage underneath a sleek dark-glass
+ * lower-third title card (<= 10.0s; ZERO static dark wall!).
  */
 export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
   homeTeam,
   awayTeam,
   scoreline = '',
   paradoxHeadline,
-  subtitle = 'TACTICAL BREAKDOWN',
+  subtitle = 'LE COACH · TACTICAL BREAKDOWN',
   statChips = [],
   backgroundFrameUrl,
   backgroundVideoUrl,
-  durationFrames = 360,
+  durationFrames = 270,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
 
-  const dur = Math.max(60, durationFrames);
-  const kenBurnsScale = interpolate(frame, [0, dur], [1.0, 1.12], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const fadeOut = interpolate(frame, [Math.max(20, dur - 18), dur], [1, 0], {
+  const dur = Math.max(60, Math.min(Math.round(fps * 10.0), durationFrames));
+  const fadeOut = interpolate(frame, [Math.max(20, dur - 14), dur], [1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
 
-  const titlePop = spring({
+  const slidePop = spring({
     frame,
     fps,
-    config: { damping: 16, stiffness: 105, mass: 0.9 },
+    config: { damping: 16, stiffness: 120, mass: 0.8 },
   });
-  const paradoxSlide = interpolate(frame, [10, 28], [0, 1], {
+  const slideP = Math.min(1, slidePop);
+  const chipAlpha = interpolate(frame, [8, 22], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
     easing: Easing.out(Easing.cubic),
   });
 
   return (
-    <AbsoluteFill style={{ backgroundColor: '#050811', overflow: 'hidden', opacity: fadeOut, zIndex: 60 }}>
-      {/* Ken Burns slow-zooming darkened match backdrop */}
-      <AbsoluteFill
-        style={{
-          transform: `scale(${kenBurnsScale.toFixed(4)})`,
-          filter: 'brightness(0.40) contrast(1.08) saturate(0.75)',
-        }}
-      >
-        {backgroundFrameUrl ? (
-          <Img src={backgroundFrameUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-        ) : backgroundVideoUrl ? (
+    <AbsoluteFill style={{ overflow: 'hidden', opacity: fadeOut, zIndex: 60, pointerEvents: 'none' }}>
+      {/* Crisp moving football footage full-bleed (video first; frame fallback only if missing) */}
+      <AbsoluteFill style={{ filter: 'brightness(0.92) contrast(1.04) saturate(1.06)' }}>
+        {backgroundVideoUrl ? (
           <OffthreadVideo src={backgroundVideoUrl} muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+        ) : backgroundFrameUrl ? (
+          <Img src={backgroundFrameUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
         ) : null}
       </AbsoluteFill>
 
-      {/* Deep cinematic radial vignette */}
+      {/* Subtle bottom gradient scrim ONLY behind lower-third card (top 60% pitch stays wide open!) */}
       <AbsoluteFill
         style={{
           background:
-            'radial-gradient(ellipse 75% 68% at 50% 45%, rgba(11, 18, 32, 0.35) 0%, rgba(5, 8, 17, 0.88) 100%)',
+            'linear-gradient(180deg, rgba(4,8,16,0.0) 0%, rgba(4,8,16,0.0) 52%, rgba(4,8,16,0.68) 78%, rgba(4,8,16,0.88) 100%)',
         }}
       />
 
-      {/* Centered Broadcast Title Card + Paradox Hook Badge */}
-      <AbsoluteFill
+      {/* Top-center compact eyebrow pill */}
+      <div
         style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '0 120px 90px 120px',
+          position: 'absolute',
+          top: 26,
+          left: '50%',
+          transform: `translate(-50%, ${((1 - slideP) * -14).toFixed(1)}px)`,
+          opacity: slideP,
+          padding: '6px 18px',
+          borderRadius: 999,
+          background: 'rgba(8, 13, 24, 0.84)',
+          border: '1.5px solid rgba(250, 204, 21, 0.88)',
+          backdropFilter: 'blur(12px)',
+          color: '#FDE047',
           fontFamily: 'Inter, system-ui, sans-serif',
+          fontSize: 13,
+          fontWeight: 900,
+          letterSpacing: '0.18em',
+          textTransform: 'uppercase',
+          boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
         }}
       >
-        {/* Top eyebrow tag */}
-        <div
-          style={{
-            padding: '7px 20px',
-            borderRadius: 999,
-            background: 'rgba(250, 204, 21, 0.16)',
-            border: '1.5px solid rgba(250, 204, 21, 0.85)',
-            color: '#FDE047',
-            fontSize: 15,
-            fontWeight: 900,
-            letterSpacing: '0.2em',
-            textTransform: 'uppercase',
-            marginBottom: 22,
-            opacity: Math.min(1, titlePop),
-            transform: `translateY(${((1 - Math.min(1, titlePop)) * -18).toFixed(1)}px)`,
-          }}
-        >
-          {subtitle}
-        </div>
+        {subtitle}
+      </div>
 
-        {/* Bold Matchup Header */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 28,
-            transform: `scale(${0.92 + 0.08 * Math.min(1, titlePop)})`,
-            opacity: Math.min(1, titlePop),
-          }}
-        >
-          <span
-            style={{
-              color: '#F8FAFC',
-              fontSize: 64,
-              fontWeight: 900,
-              letterSpacing: '0.04em',
-              textTransform: 'uppercase',
-              textShadow: '0 10px 32px rgba(0,0,0,0.75)',
-            }}
-          >
+      {/* Sleek Dark-Glass Lower-Third Match Thesis Card (clears bottom subtitles) */}
+      <div
+        style={{
+          position: 'absolute',
+          left: '50%',
+          bottom: 126,
+          width: '84%',
+          maxWidth: 1460,
+          transform: `translate(-50%, ${((1 - slideP) * 28).toFixed(1)}px)`,
+          opacity: slideP,
+          padding: '18px 28px',
+          borderRadius: 16,
+          background: 'rgba(8, 13, 24, 0.82)',
+          border: '1.5px solid rgba(248, 250, 252, 0.22)',
+          backdropFilter: 'blur(16px)',
+          boxShadow: '0 18px 44px rgba(0,0,0,0.58)',
+          fontFamily: 'Inter, system-ui, sans-serif',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 28,
+        }}
+      >
+        {/* Left: Compact Matchup + Score */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexShrink: 0 }}>
+          <span style={{ color: '#F8FAFC', fontSize: 28, fontWeight: 900, letterSpacing: '0.03em', textTransform: 'uppercase' }}>
             {homeTeam}
           </span>
           <span
             style={{
-              padding: '8px 22px',
-              borderRadius: 12,
+              padding: '4px 12px',
+              borderRadius: 8,
               background: 'rgba(15, 23, 42, 0.92)',
-              border: '2px solid rgba(56, 189, 248, 0.7)',
+              border: '1.5px solid rgba(56, 189, 248, 0.78)',
               color: '#38BDF8',
-              fontSize: scoreline ? 42 : 30,
+              fontSize: scoreline ? 24 : 18,
               fontWeight: 900,
-              letterSpacing: '0.08em',
+              letterSpacing: '0.06em',
             }}
           >
             {scoreline || 'VS'}
           </span>
-          <span
-            style={{
-              color: '#F8FAFC',
-              fontSize: 64,
-              fontWeight: 900,
-              letterSpacing: '0.04em',
-              textTransform: 'uppercase',
-              textShadow: '0 10px 32px rgba(0,0,0,0.75)',
-            }}
-          >
+          <span style={{ color: '#F8FAFC', fontSize: 28, fontWeight: 900, letterSpacing: '0.03em', textTransform: 'uppercase' }}>
             {awayTeam}
           </span>
         </div>
 
-        {/* Key Paradox Stat Callout Card */}
-        <div
-          style={{
-            marginTop: 30,
-            maxWidth: 1180,
-            padding: '20px 34px',
-            borderRadius: 16,
-            background: 'rgba(8, 13, 24, 0.88)',
-            border: '1.5px solid rgba(248, 250, 252, 0.22)',
-            backdropFilter: 'blur(14px)',
-            boxShadow: '0 22px 48px rgba(0,0,0,0.6)',
-            textAlign: 'center',
-            opacity: paradoxSlide,
-            transform: `translateY(${((1 - paradoxSlide) * 24).toFixed(1)}px)`,
-          }}
-        >
+        {/* Center divider */}
+        <div style={{ width: 1.5, height: 54, background: 'rgba(148, 163, 184, 0.30)', flexShrink: 0 }} />
+
+        {/* Right: Thesis Headline + Stat Chips */}
+        <div style={{ flex: 1, minWidth: 0 }}>
           <div
             style={{
               color: '#F8FAFC',
-              fontSize: 28,
+              fontSize: 21,
               fontWeight: 800,
-              lineHeight: 1.32,
-              letterSpacing: '0.01em',
+              lineHeight: 1.24,
+              letterSpacing: '0.005em',
             }}
           >
             {paradoxHeadline}
           </div>
-
           {statChips.length > 0 && (
-            <div
-              style={{
-                marginTop: 18,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 18,
-                flexWrap: 'wrap',
-              }}
-            >
+            <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', opacity: chipAlpha }}>
               {statChips.slice(0, 4).map((ch, idx) => {
                 const accent = ch.accentColor || '#38BDF8';
                 return (
@@ -222,17 +183,17 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
-                      gap: 10,
-                      padding: '8px 18px',
+                      gap: 7,
+                      padding: '4px 12px',
                       borderRadius: 999,
-                      background: 'rgba(15, 23, 42, 0.92)',
-                      border: `1.5px solid ${accent}`,
+                      background: 'rgba(15, 23, 42, 0.90)',
+                      border: `1px solid ${accent}`,
                     }}
                   >
-                    <span style={{ color: '#94A3B8', fontSize: 13, fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+                    <span style={{ color: '#94A3B8', fontSize: 11, fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
                       {ch.label}
                     </span>
-                    <span style={{ color: accent, fontSize: 20, fontWeight: 900, fontVariantNumeric: 'tabular-nums' }}>
+                    <span style={{ color: accent, fontSize: 14, fontWeight: 900, fontVariantNumeric: 'tabular-nums' }}>
                       {ch.value}
                     </span>
                   </div>
@@ -241,7 +202,7 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
             </div>
           )}
         </div>
-      </AbsoluteFill>
+      </div>
     </AbsoluteFill>
   );
 };

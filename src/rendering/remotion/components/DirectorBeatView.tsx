@@ -246,9 +246,9 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
   const preRollF = Math.max(0, data.preRollFrames ?? ct?.preRollFrames ?? 0);
   const rewindF = Math.max(0, data.rewindFlashFrames ?? ct?.rewindFlashFrames ?? 0);
   const isStructuredL3Freeze = data.beatRole === 'causal_freeze' || data.beatRole === 'board_state_freeze';
-  const maxFreezeF = isStructuredL3Freeze
-    ? Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? dur)
-    : Math.min(Math.round(fps * 4.5), Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
+  // Hard surgical freeze cap: <= 7.5s per tactical freeze beat (legacy non-L3 beats remain <= 4.5s)
+  const hardFreezeCapF = isStructuredL3Freeze ? Math.round(fps * 7.5) : Math.round(fps * 4.5);
+  const maxFreezeF = Math.min(hardFreezeCapF, Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
   const hasFreezePhase = maxFreezeF > 0 && Boolean(data.freezeFrameUrl);
   const freezeStartF = preRollF + rewindF;
   const freezeEndF = freezeStartF + (hasFreezePhase ? maxFreezeF : 0);
@@ -812,11 +812,12 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
       </AbsoluteFill>
       )}
 
-      {/* LiveTag Pro Overlay D: Paradox Hook Broadcast Intro (Ken Burns + Title + Paradox Badge) */}
+      {/* LiveTag Pro Overlay D: Moving-Footage Lower-Third Paradox Hook Intro (<= 10.0s, ZERO static dark wall!) */}
       {data.paradoxHookIntro && (
         <ParadoxHookIntro
           {...data.paradoxHookIntro}
-          durationFrames={dur}
+          backgroundVideoUrl={data.paradoxHookIntro.backgroundVideoUrl || data.videoUrl}
+          durationFrames={Math.min(dur, Math.round(fps * 10.0))}
         />
       )}
 

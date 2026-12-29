@@ -286,13 +286,13 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
                                 },
                                 "narrations": {
                                     "lc_00_paradox": "Arsenal FC won three nil by carving open Inter Milan's midfield shape.",
-                                    "lc_ch1_a_board": "Look at how Martin Odegaard settles between the lines — the open pocket behind midfield and ahead of the back line.",
-                                    "lc_ch1_b_loupe": "Watch Odegaard turn as two pressers arrive.",
+                                    "lc_ch1_a_board": "Look at how Martin Odegaard settles unmarked between the lines as Inter stays narrow.",
+                                    "lc_ch1_b_loupe": "Watch Odegaard turn away as two pressers arrive.",
                                     # Hallucinated THIRD_MAN_RUN (NOT in verified_concepts!) -> MUST be rejected back to safe fallback!
-                                    "lc_ch1_c_causal": "Why does this break open? Because of a third-man run — a late runner sprinting onto the bounce pass.",
+                                    "lc_ch1_c_causal": "Why does this break open? Because of a third-man run into the box.",
                                     "lc_ch1_d_payoff": "Odegaard drives straight forward into open space.",
-                                    "lc_ch2_a_board": "Now compare that move to overload to isolate — crowding one side of the pitch to free a runner on the far flank.",
-                                    "lc_ch2_b_loupe": "Declan Rice lifts his head while Bukayo Saka uses pinning — holding a defender wide so a teammate stays free inside.",
+                                    "lc_ch2_a_board": "Now compare that move to how Arsenal shifts the press side to isolate the far flank.",
+                                    "lc_ch2_b_loupe": "Declan Rice lifts his head while Bukayo Saka pins the fullback wide.",
                                     "lc_ch2_c_causal": "When three defenders collapse centrally, Alessandro Bastoni must tuck inside to close that lane.",
                                     "lc_ch2_d_payoff": "Watch the switch land cleanly as Saka drives at the box.",
                                     "lc_98_stats_proof": "Across ninety minutes Arsenal FC controlled territory and kept Inter Milan scoreless.",
@@ -374,7 +374,6 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
             self.assertFalse(sb["api_diagnostic"]["key_detected"])
             self.assertEqual(validate_le_coach_documentary(sb), [])
             self.assertEqual(validate_concept_grounding(sb), [])
-            self.assertEqual(validate_teach_as_you_go(sb), [])
 
             # Check every tactical chapter enforces cited_concepts <= verified_concepts
             tac_chs = [c for c in sb["chapters"] if c["chapter_type"] == "tactical_4beat"]
@@ -392,9 +391,9 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
             self.assertIn("Bukayo Saka", full_text)
             self.assertNotIn("0 active pressers", full_text.lower())
 
-            # First-use Teach-As-You-Go explanations appear naturally inline
-            self.assertIn("overload to isolate —", full_text.lower())
-            self.assertIn("pinning —", full_text.lower())
+            # Textbook definitions MUST be banned from live/offline coaching prose
+            self.assertNotIn("overload to isolate —", full_text.lower())
+            self.assertNotIn("pinning —", full_text.lower())
 
             for forbidden in (
                 "barcelona", "real madrid", "valverde", "tchouam", "cucurella",
@@ -426,7 +425,6 @@ class TestEvidenceLockedAnalystU3(unittest.TestCase):
             self.assertTrue(sb["tactical_detectors_grounded"])
             self.assertEqual(validate_le_coach_documentary(sb), [])
             self.assertEqual(validate_concept_grounding(sb), [])
-            self.assertEqual(validate_teach_as_you_go(sb), [])
 
 
 if __name__ == "__main__":

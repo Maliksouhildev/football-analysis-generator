@@ -39,6 +39,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("vision_pipeline.tactical_director")
 
 ALLOWED_PLAYBACK_MODES = {"speed_1.4x", "normal_1.0x", "slowmo_0.4x", "freeze"}
+DEFAULT_TTS_SPEED = 1.15
+DEFAULT_TAIL_PAD_SEC = 0.20
+INTRO_MAX_SEC = 10.0
+FREEZE_BEAT_MAX_SEC = 7.5
+OUTRO_MAX_SEC = 14.0
+FULL_MATCH_TARGET_MIN_SEC = 420.0
+FULL_MATCH_TARGET_MAX_SEC = 540.0
+FULL_MATCH_ARC_ROLES = (
+    "Match Thesis Hook",
+    "Pressing Trap",
+    "Key Chance / Goal Breakdown",
+    "Midfield Overload & Structural Flaw",
+    "Second-Half Adjustment / Decisive Moment",
+    "Tactical Verdict",
+)
 ALLOWED_VISUAL_LAYERS = {
     "spotlight",
     "pass_network",
@@ -89,6 +104,38 @@ _BANNED_META_NARRATION_PATTERNS = [
     re.compile(r"\bzoom\s+out\s+to\b", re.I),
     re.compile(r"\bcolor\s+(?:spotlight|lenses)\b", re.I),
 ]
+
+_BANNED_TEXTBOOK_PATTERNS = [
+    re.compile(r"\bnotice\s+the\s+pinning\s*[:—-]", re.I),
+    re.compile(r"\bthat(?:\s+is|'s)\s+pinning\s*[:—-]", re.I),
+    re.compile(r"\bthat(?:\s+is|'s)\s+overload[-\s]to[-\s]isolate\s*[:—-]", re.I),
+    re.compile(r"\bthat(?:\s+is|'s)\s+(?:a\s+)?(?:cover\s+shadow|half[-\s]space|third[-\s]man\s+run|rest[-\s]defense|line[-\s]breaking\s+pass|man[-\s]marking)\s*[:—-]", re.I),
+    re.compile(r"\bmeaning\s+the\s+open\s+pocket\b", re.I),
+    re.compile(r"\bthe\s+open\s+pocket\s+behind\s+midfield\s+and\s+ahead\s+of\s+the\s+back\s+line\b", re.I),
+    re.compile(r"\bholding\s+a\s+defender\s+wide\s+so\s+a\s+teammate\s+stays\s+free\s+inside\b", re.I),
+    re.compile(r"\bcrowding\s+one\s+side\s+of\s+the\s+pitch\s+to\s+free\s+a\s+runner\s+on\s+the\s+far\s+flank\b", re.I),
+    re.compile(r"\ba\s+vertical\s+pass\s+that\s+cuts\s+straight\s+through\s+an\s+entire\s+line\s+of\s+defenders\b", re.I),
+    re.compile(r"\bblocking\s+the\s+passing\s+lane\s+behind\s+the\s+defender\b", re.I),
+    re.compile(r"\btracking\s+one\s+specific\s+opponent\s+tightly\s+across\s+the\s+pitch\b", re.I),
+    re.compile(r"\bthe\s+inside\s+channel\s+between\s+the\s+center\s+and\s+the\s+touchline\b", re.I),
+    re.compile(r"\ba\s+late\s+runner\s+sprinting\s+onto\s+the\s+bounce\s+pass\b", re.I),
+    re.compile(r"\bcues\s+that\s+signal\s+defenders\s+to\s+jump\b", re.I),
+    re.compile(r"\bdetector\s*[1-5]\b", re.I),
+    re.compile(r"\buniversal_tactical_detections\b", re.I),
+    re.compile(r"\bman_marking_pairs\b", re.I),
+    re.compile(r"\bpressing_trigger_events\b", re.I),
+    re.compile(r"\boverload_to_isolate_events\b", re.I),
+    re.compile(r"\bline_breaking_passes\b", re.I),
+]
+
+
+def find_textbook_definition_violations(text: str) -> List[str]:
+    """Returns any bolted dictionary-style textbook glosses or raw detector names in `text`."""
+    hits: List[str] = []
+    for pat in _BANNED_TEXTBOOK_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
 
 _PRESS_BREAK_PRAISE_PATTERNS = [
     re.compile(r"\bpress\s+collapses\b", re.I),
@@ -646,9 +693,10 @@ def strip_raw_clock_stamps(text: str) -> str:
     return s
 
 
-def _estimate_beat_duration_sec(narration_text: str, min_sec: float = 11.0, wps: float = 2.45) -> float:
+def _estimate_beat_duration_sec(narration_text: str, min_sec: float = 4.0, wps: float = 2.68) -> float:
+    """Estimates beat duration matching energetic Kokoro TTS `speed=1.15` (~160 wpm = 2.68 wps) + 0.25s breath."""
     words = len(str(narration_text or "").split())
-    return round(max(float(min_sec), (words / float(wps)) + 1.2), 2)
+    return round(max(float(min_sec), (words / float(wps)) + 0.35), 2)
 
 
 def _derive_team_summary(dossier: Dict[str, Any], enriched: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -1498,12 +1546,13 @@ def synthesize_storyboard_audio(
     audio_out_dir: Path | str,
     kokoro_endpoint: str = "http://127.0.0.1:8880/v1/audio/speech",
     voice: str = "bm_george",
-    tail_pad_sec: float = 0.45,
+    tail_pad_sec: float = DEFAULT_TAIL_PAD_SEC,
+    speed: float = DEFAULT_TTS_SPEED,
 ) -> Dict[str, Any]:
     """
     Synthesizes local CPU Kokoro TTS `.wav` files for every beat using phonetic football
     pronunciation overrides strictly for TTS (never mutating `narration_text` captions)
-    and locks segment durations.
+    and locks snappy segment durations (`speed=1.15`, `tail_pad_sec=0.20`).
     """
     from src.rendering.audio_engine import AudioEngine
     from vision_pipeline.audio_mastering import apply_pronunciation_overrides, load_pronunciation_lexicon
@@ -1514,24 +1563,38 @@ def synthesize_storyboard_audio(
     out_dir.mkdir(parents=True, exist_ok=True)
     lexicon = load_pronunciation_lexicon()
 
-    engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice)
+    eff_pad = max(0.15, min(0.25, float(tail_pad_sec)))
+    eff_speed = float(speed)
+    engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice, speed=eff_speed)
     total_sec = 0.0
     for idx, beat in enumerate(sb.get("beats", []), 1):
         wav_p = out_dir / f"{beat['beat_id']}.wav"
         # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
         tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
-        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, response_format="wav"))
-        seg_dur = math.ceil((dur_sec + float(tail_pad_sec)) * 30.0) / 30.0
-        assert seg_dur >= dur_sec + 0.30, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.30s"
+        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=eff_speed, response_format="wav"))
+        seg_dur = math.ceil((dur_sec + eff_pad) * 30.0) / 30.0
+        assert seg_dur >= dur_sec + 0.15, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.15s"
         beat["audio_wav_path"] = str(wav_p)
         beat["audio_duration_sec"] = round(dur_sec, 3)
         beat["segment_duration_sec"] = round(seg_dur, 3)
+        beat["tts_speed"] = eff_speed
+        beat["tail_pad_sec"] = eff_pad
         total_sec += seg_dur
 
     sb["total_duration_sec"] = round(total_sec, 2)
     sb["kokoro_voice"] = voice
+    sb["kokoro_speed"] = eff_speed
+    sb["tail_pad_sec"] = eff_pad
     sb_path.write_text(json.dumps(sb, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("[Director TTS] Synthesized %d beat WAVs (total=%.2fs, voice=%s) -> %s", len(sb["beats"]), total_sec, voice, out_dir)
+    logger.info(
+        "[Director TTS] Synthesized %d beat WAVs (total=%.2fs, voice=%s, speed=%.2fx, pad=%.2fs) -> %s",
+        len(sb["beats"]),
+        total_sec,
+        voice,
+        eff_speed,
+        eff_pad,
+        out_dir,
+    )
     return sb
 
 
@@ -1842,13 +1905,15 @@ def generate_chronological_clip_documentary(
 
 def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
     """
-    Validates Milestone L3 LE COACH 4-Beat documentary invariants:
+    Validates LE COACH documentary invariants (evidence-locked, energetic pacing, zero textbook filler):
       1. Macro arc: `paradox_hook` -> `>= 1` tactical 4-beat chapter (`board_state_freeze`,
          `loupe_motion`, `causal_freeze`, `unfrozen_payoff`) -> `stats_proof` -> `debate_cta`.
       2. At least 1 Socratic question (`?`) inside tactical chapters.
-      3. Zero raw clock timestamps (`11:37`) and zero banned jargon violations in narration.
+      3. Zero raw clock timestamps (`11:37`), zero banned jargon, zero meta-narration,
+         and zero bolted dictionary-style textbook definitions or raw detector names.
       4. Progressive reveal offsets present in every `causal_freeze` beat (`appear_at_frame > 0`).
       5. 100% entity alignment on `stats_proof` (`featured_player_id` inside chapter `featured_players`).
+      6. Snappy documentary pacing caps: intro <= 10.0s, freeze beats <= 7.5s, outro <= 14.0s.
     """
     errs: List[str] = []
     chapters = list(storyboard.get("chapters") or [])
@@ -1867,6 +1932,7 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
 
     socratic_count = 0
     raw_clock_re = re.compile(r"\b\d{1,2}:\d{2}\b")
+    outro_est_sec = 0.0
     for ch in chapters:
         ctype = str(ch.get("chapter_type", ""))
         cbeats = list(ch.get("beats") or [])
@@ -1879,14 +1945,24 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
                     sched = list(b.get("reveal_schedule") or [])
                     if len(sched) < 2 or not any(int(s.get("appear_at_frame", 0)) >= 45 for s in sched):
                         errs.append(f"{b.get('beat_id')}: causal_freeze must have >=2 progressive reveal steps (>=45f stagger)")
+                if b.get("beat_role") in ("board_state_freeze", "causal_freeze"):
+                    fmax = float(b.get("freeze_max_sec", 0.0) or 0.0)
+                    if fmax > FREEZE_BEAT_MAX_SEC + 1e-6:
+                        errs.append(f"{b.get('beat_id')}: freeze_max_sec={fmax:.2f}s > {FREEZE_BEAT_MAX_SEC:.1f}s cap")
                 if "?" in str(b.get("narration_text", "")):
                     socratic_count += 1
-        elif ctype == "stats_proof":
-            fpids = {int(fp["player_id"]) for fp in (ch.get("featured_players") or []) if fp.get("player_id") is not None}
+        elif ctype == "paradox_hook":
             for b in cbeats:
-                pid = (b.get("focus_entities") or {}).get("player_id")
-                if pid is not None and fpids and int(pid) not in fpids:
-                    errs.append(f"{b.get('beat_id')}: stats_proof player_id={pid} not in featured_players={sorted(fpids)}")
+                if float(b.get("estimated_duration_sec", 0.0) or 0.0) > INTRO_MAX_SEC + 0.05:
+                    errs.append(f"{b.get('beat_id')}: intro {b.get('estimated_duration_sec')}s > {INTRO_MAX_SEC:.1f}s cap")
+        elif ctype in ("stats_proof", "debate_cta"):
+            outro_est_sec += sum(float(b.get("estimated_duration_sec", 0.0) or 0.0) for b in cbeats)
+            if ctype == "stats_proof":
+                fpids = {int(fp["player_id"]) for fp in (ch.get("featured_players") or []) if fp.get("player_id") is not None}
+                for b in cbeats:
+                    pid = (b.get("focus_entities") or {}).get("player_id")
+                    if pid is not None and fpids and int(pid) not in fpids:
+                        errs.append(f"{b.get('beat_id')}: stats_proof player_id={pid} not in featured_players={sorted(fpids)}")
 
         for b in cbeats:
             nt = str(b.get("narration_text", ""))
@@ -1896,6 +1972,9 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
             mv = find_meta_narration_violations(nt)
             if mv:
                 errs.append(f"{b.get('beat_id')}: meta_narration={mv}")
+            tv = find_textbook_definition_violations(nt)
+            if tv:
+                errs.append(f"{b.get('beat_id')}: textbook_definition={tv}")
             v_out = ch.get("verified_outcome") or (b.get("focus_entities") or {}).get("verified_outcome")
             oc = find_outcome_contradictions(nt, v_out)
             if oc:
@@ -1903,11 +1982,81 @@ def validate_le_coach_documentary(storyboard: Dict[str, Any]) -> List[str]:
             if raw_clock_re.search(nt):
                 errs.append(f"{b.get('beat_id')}: raw clock timestamp in narration: {nt}")
 
+    if outro_est_sec > OUTRO_MAX_SEC + 0.05:
+        errs.append(f"stats_proof + debate_cta total={outro_est_sec:.2f}s > {OUTRO_MAX_SEC:.1f}s cap")
     if socratic_count < 1:
         errs.append("Documentary must include at least 1 Socratic question ('?') in tactical chapters")
     errs.extend(validate_concept_grounding(storyboard))
-    errs.extend(validate_teach_as_you_go(storyboard))
     return errs
+
+
+def build_full_match_chapter_arc(
+    match_dna: Dict[str, Any],
+    home_name: str,
+    away_name: str,
+    target_total_sec: float = 480.0,
+) -> List[Dict[str, Any]]:
+    """
+    Plans a varied 5–6 chapter full-match LE COACH documentary arc targeting 420–540s (7–9 min):
+      Match Thesis Hook -> Pressing Trap -> Key Chance / Goal Breakdown ->
+      Midfield Overload & Structural Flaw -> Second-Half Adjustment / Decisive Moment -> Verdict.
+    Every tactical chapter maintains >= 60% moving video / <= 40% snappy freezes (`<= 7.5s`).
+    """
+    eff_total = max(FULL_MATCH_TARGET_MIN_SEC, min(FULL_MATCH_TARGET_MAX_SEC, float(target_total_sec)))
+    intro_sec = 9.0
+    outro_sec = 13.0
+    climaxes = list(match_dna.get("climax_windows") or [])
+    n_tactical = 5 if len(climaxes) >= 5 else 4
+    per_ch_sec = (eff_total - intro_sec - outro_sec) / float(n_tactical)
+    # Within each tactical chapter: live build-up + loupe + payoff (~76% moving), 2 snappy freezes (~24% frozen, each <= 7.0s)
+    freeze_a_sec = 5.0
+    freeze_c_sec = 6.5
+    moving_rem = max(40.0, per_ch_sec - freeze_a_sec - freeze_c_sec)
+
+    slot_titles = [
+        "Pressing Trap",
+        "Key Chance / Goal Breakdown",
+        "Midfield Overload & Structural Flaw",
+        "Second-Half Adjustment / Decisive Moment",
+        "Late Game Turning Point",
+    ]
+    arc: List[Dict[str, Any]] = [
+        {
+            "arc_index": 0,
+            "chapter_role": "Match Thesis Hook",
+            "chapter_type": "paradox_hook",
+            "title": f"{home_name} vs {away_name}: The Tactical Thesis",
+            "duration_sec": round(intro_sec, 2),
+            "moving_sec": round(intro_sec, 2),
+            "frozen_sec": 0.0,
+            "max_single_freeze_sec": 0.0,
+        }
+    ]
+    for i in range(n_tactical):
+        cw = climaxes[i] if i < len(climaxes) else {}
+        arc.append({
+            "arc_index": i + 1,
+            "chapter_role": slot_titles[i],
+            "chapter_type": "tactical_4beat",
+            "title": str(cw.get("headline") or slot_titles[i]),
+            "clock_range": cw.get("clock_range"),
+            "verified_concepts": list(cw.get("verified_concepts") or []),
+            "duration_sec": round(per_ch_sec, 2),
+            "moving_sec": round(moving_rem, 2),
+            "frozen_sec": round(freeze_a_sec + freeze_c_sec, 2),
+            "max_single_freeze_sec": round(freeze_c_sec, 2),
+        })
+    arc.append({
+        "arc_index": len(arc),
+        "chapter_role": "Tactical Verdict",
+        "chapter_type": "stats_proof_outro",
+        "title": "Proof & Final Verdict",
+        "duration_sec": round(outro_sec, 2),
+        "moving_sec": 0.0,
+        "frozen_sec": round(outro_sec, 2),
+        "max_single_freeze_sec": 0.0,
+    })
+    return arc
 
 
 def generate_le_coach_documentary(
@@ -2208,25 +2357,23 @@ def generate_le_coach_documentary(
                 for k in ("name", "team_name", "shirt_no", "gk_saves", "long_ball_summary", "pass_accuracy_pct", "progressive_passes")
             } if proof_player else None,
         }
-        teach_terms_str = ", ".join(TEACH_AS_YOU_GO_GLOSSARY.keys())
         prompt = (
-            "You are LE COACH, an elite evidence-locked broadcast football analyst investigating real match footage.\n"
+            "You are LE COACH, a sharp, gripping broadcast football analyst (Tifo / The Athletic style) investigating real match footage.\n"
             f"Study this Match Tactical DNA + 5-Detector Fact Sheet + A1 play-by-play event timeline:\n{json.dumps(rich_prompt_data, ensure_ascii=False)}\n\n"
             "You are also given 3-frame chapter contact sheets (SETUP | DECISION | OUTCOME) when available — visually verify marking, body shape, and turnovers.\n"
-            "Write punchy, nuanced, contradiction-free coaching narration for each beat_id in JSON:\n"
+            "Write punchy, energetic, contradiction-free coaching narration for each beat_id in JSON:\n"
             "Keys: lc_00_paradox, lc_ch1_a_board, lc_ch1_b_loupe, lc_ch1_c_causal, lc_ch1_d_payoff, "
             "lc_ch2_a_board, lc_ch2_b_loupe, lc_ch2_c_causal, lc_ch2_d_payoff, lc_98_stats_proof, lc_99_debate_cta.\n"
             "STRICT RULES:\n"
-            "1. HARD EVIDENCE-LOCKED CONCEPT CONTRACT (CRITICAL): Return `chapters.chapter_1.cited_concepts` as a STRICT SUBSET of `chapter_1_verified_concepts` and `chapters.chapter_2.cited_concepts` as a STRICT SUBSET of `chapter_2_verified_concepts`. NEVER invent or mention any tactical concept absent from that chapter's `verified_concepts`!\n"
-            f"2. TEACH-AS-YOU-GO CLARITY RULE: The FIRST time you use any coaching term ({teach_terms_str}), include a concise 1-clause plain-English translation right in the same sentence (e.g., 'that is pinning — holding the fullback wide so the midfielder stays free inside').\n"
-            "3. OUTCOME HONESTY (CRITICAL): If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain why the retreating/screening defenders trapped the pass and won possession back!\n"
-            "4. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` verbatim — NEVER call retreating/screening defenders '3 pressers' and NEVER write robotic phrases like '0 active pressers'!\n"
-            "5. CONNECTED MATCH ARCHITECTURE: Chapter 2 (`lc_ch2_a_board`) MUST explicitly bridge and contrast against Chapter 1's verified outcome.\n"
-            "6. ON-SCREEN IDENTITY DISCIPLINE: Only name players identified in the telemetry; never invent or name invisible players.\n"
-            "7. Include at least ONE Socratic Question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
-            "8. ZERO raw clock timestamps (never write '11:37' or '12:07'), ZERO 'units', ZERO 'TRACK'/'ST<id>'.\n"
-            "9. ZERO robotic stage directions: NEVER write 'freeze the board', 'hold the frame', 'now run the clip in motion', 'unfreeze it', 'release the play', 'zoom out to', or 'color lenses'.\n"
-            "10. Keep lc_ch1_c_causal tight (<= 28 words), give lc_ch2_d_payoff natural broadcast phrasing (8-12 words), and end lc_99_debate_cta with a binary audience debate question.\n"
+            "1. HARD EVIDENCE-LOCKED CONCEPT CONTRACT: Return `chapters.chapter_1.cited_concepts` as a STRICT SUBSET of `chapter_1_verified_concepts` and `chapters.chapter_2.cited_concepts` as a STRICT SUBSET of `chapter_2_verified_concepts`. NEVER invent or mention any tactical concept absent from that chapter's `verified_concepts`!\n"
+            "2. BAN TEXTBOOK DEFINITIONS & DETECTOR NAMES (CRITICAL): NEVER write dictionary-style filler like 'Notice the pinning: ...', 'That is overload to isolate — ...', 'meaning the open pocket behind midfield...', or recite internal detector names ('detector 1', 'universal_tactical_detections', 'man_marking_pairs'). Show, don't define! Tie every spoken claim directly to a concrete observed player action + evidence + real match consequence.\n"
+            "3. OUTCOME HONESTY: If a chapter's `verified_outcome == 'TURNOVER_LOST'`, NEVER claim 'the press collapses', 'breaks the press', or 'territory flips'. Explain how the retreating screeners trapped the pass and won possession back.\n"
+            "4. EXACT PRESSER TRUTH: Match `active_presser_count` vs `retreating_screener_count` — NEVER call retreating defenders '3 pressers' and NEVER write '0 active pressers'.\n"
+            "5. CONNECTED ARC: Chapter 2 (`lc_ch2_a_board`) MUST contrast directly against Chapter 1's verified outcome.\n"
+            "6. ON-SCREEN IDENTITY DISCIPLINE: Only name players present in the telemetry.\n"
+            "7. Include at least ONE sharp Socratic question ('?') in lc_ch1_c_causal or lc_ch2_c_causal.\n"
+            "8. ZERO raw clock timestamps, ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO robotic stage directions ('freeze the board', 'hold the frame', 'unfreeze it', 'release the play', 'zoom out to', 'color lenses').\n"
+            "9. SNAPPY PACING WORD BUDGETS (~160 wpm energetic delivery): lc_00_paradox <= 20 words (<= 9s); lc_ch1_a_board & lc_ch2_a_board <= 14 words (<= 5.5s); lc_ch1_c_causal & lc_ch2_c_causal <= 18 words (<= 7.2s); lc_ch1_d_payoff & lc_ch2_d_payoff 10-16 words (>= 4s live payoff); lc_98_stats_proof <= 16 words; lc_99_debate_cta <= 12 words (binary question).\n"
             'Return ONLY valid JSON: {"chapters": {"chapter_1": {"cited_concepts": [...]}, "chapter_2": {"cited_concepts": [...]}}, "narrations": {"lc_00_paradox": "...", ...}}'
         )
         parts_payload: List[Dict[str, Any]] = [{"text": prompt}]
@@ -2300,6 +2447,7 @@ def generate_le_coach_documentary(
                             if (
                                 not find_jargon_violations(v_t)
                                 and not find_meta_narration_violations(v_t)
+                                and not find_textbook_definition_violations(v_t)
                                 and not find_outcome_contradictions(v_t, v_out_b)
                                 and not unverified_mentions
                             ):
@@ -2364,13 +2512,12 @@ def generate_le_coach_documentary(
     chapters: List[Dict[str, Any]] = []
     flat_beats: List[Dict[str, Any]] = []
 
-    # --- 1) PARADOX HOOK INTRO (10-14s) ---
+    # --- 1) PARADOX HOOK INTRO (<= 10.0s over moving highlight footage) ---
     intro_t = min(clip_e - 45.0, clip_s + 7.5)
     intro_clk = f"{int(intro_t)//60:02d}:{int(intro_t)%60:02d}"
     paradox_narr = _narr(
         "lc_00_paradox",
-        f"{top_hook['headline']}. On the surface, that scoreboard makes no sense. "
-        f"Yet when you trace how pressure bends space across the pitch, one repeatable structural flaw explains the entire match.",
+        f"{top_hook['headline']}. That scoreline lies — one repeatable structural flaw decided this entire game.",
     )
     hook_beat = {
         "beat_id": "lc_00_paradox",
@@ -2381,7 +2528,7 @@ def generate_le_coach_documentary(
         "t_sec": round(intro_t, 2),
         "playback_mode": "normal_1.0x",
         "freeze_max_sec": 0.0,
-        "estimated_duration_sec": min(14.0, max(10.0, _estimate_beat_duration_sec(paradox_narr, min_sec=10.5))),
+        "estimated_duration_sec": min(INTRO_MAX_SEC, max(5.5, _estimate_beat_duration_sec(paradox_narr, min_sec=6.0))),
         "narration_text": paradox_narr,
         "visual_layers": ["paradox_hook"],
         "focus_entities": {
@@ -2446,66 +2593,63 @@ def generate_le_coach_documentary(
 
         p1_desc = _press_phrase(ap_cnt_1, rs_cnt_1, pt_name)
 
-        # Beat A: Board-State Setup (natural broadcast analyst tone — ZERO robotic strings or duplicate sentences!)
+        # Beat A: Board-State Setup (tight punchy analyst copy — ZERO textbook filler or robotic strings!)
         if ch1_verified_outcome == "TURNOVER_LOST":
             n_1a = _narr(
                 "lc_ch1_a_board",
-                f"Look at {pt_name}'s midfield shape right before the ball arrives. Instead of diving in recklessly, {max(1, rs_cnt_1)} defenders hold a screening line centrally while {ct_name} positions {c_lbl} between the lines.",
+                f"{max(1, rs_cnt_1)} {pt_name} defenders hold central ground while {c_lbl} slides open behind midfield.",
             )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl} receive on the turn. {pt_name} resists biting from the front, steering him away from the middle toward the flank.",
+                f"Watch {c_lbl} turn into pressure. {pt_name} resists biting and steers him wide.",
             )
             n_1c = _narr(
                 "lc_ch1_c_causal",
-                f"Why does this move die on the touchline? That red barrier of {max(1, rs_cnt_1)} screening defenders seals off the center, funneling {c_lbl} wide into a trap.",
+                f"Why does this move die out wide? That {max(1, rs_cnt_1)}-man barrier shuts the middle and forces {c_lbl} straight toward the touchline.",
             )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"{c_lbl} shakes off the trailing chase and slips the wide pass, but {pt_name}'s retreat traps the receiver on the touchline and wins the ball right back.",
+                f"{c_lbl} beats the trailing chase and slips it wide, where {pt_name} traps the ball and steals possession right back.",
             )
         elif outcome == "BROKEN":
             n_1a = _narr(
                 "lc_ch1_a_board",
-                f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
+                f"{pt_name} squeezes the middle, yet {ct_name} parks {c_lbl} unmarked behind their midfield line.",
             )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc} toward the touchline.",
+                f"Watch {c_lbl} scan early as {p1_desc} toward the touchline.",
             )
             if has_verified_passive and passive_lbl:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
-                    f"What did {c_lbl} spot before turning away from that pressure? "
-                    f"With {p1_desc}, {passive_lbl} stays {passive_gap:.1f} meters off the cover shadow, leaving a huge pocket wide open between the lines.",
+                    f"What did {c_lbl} spot? {passive_lbl} drifts {passive_gap:.1f} meters too wide, gifting {ct_name} an open central lane.",
                 )
             else:
                 n_1c = _narr(
                     "lc_ch1_c_causal",
-                    f"What did {c_lbl} spot before turning away from that pressure? "
-                    f"With {p1_desc}, the structural gap behind the line stretches wide open, carving out a clean pocket between the lines.",
+                    f"What did {c_lbl} spot? That late step splits the midfield wide open straight up the center.",
                 )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"The moment {c_lbl} turns into that half-space, the vertical lane opens in one touch and {ct_name} progresses cleanly upfield.",
+                f"{c_lbl} spins into that gap, drives straight at the back line, and {ct_name} storms forward.",
             )
         else:
             n_1a = _narr(
                 "lc_ch1_a_board",
-                f"Look at {pt_name}'s midfield shape right before the ball arrives. They tuck tight centrally while {ct_name} parks {c_lbl} right between the lines.",
+                f"{pt_name} squeezes centrally while {ct_name} looks for {c_lbl} inside the pocket.",
             )
             n_1b = _narr(
                 "lc_ch1_b_loupe",
-                f"Watch {c_lbl}'s movement as the pass arrives: {p1_desc}.",
+                f"Watch {c_lbl} turn as {p1_desc}.",
             )
             n_1c = _narr(
                 "lc_ch1_c_causal",
-                f"Why has {c_lbl} suddenly run out of safe angles? "
-                f"Because {p1_desc}, closing the cover shadow on the vertical lane and forcing a hurried exit.",
+                f"Why is {c_lbl} trapped? {pt_name} shuts down every central angle and forces a rushed ball.",
             )
             n_1d = _narr(
                 "lc_ch1_d_payoff",
-                f"The pressing trap closes cleanly, suffocating the carrier and winning possession straight back.",
+                f"The trap snaps shut and {pt_name} steals possession straight back.",
             )
 
         ch1_loupe_ids = [t for t in (c_tid, passive.get("track_id") if has_verified_passive else None) if t is not None]
@@ -2520,8 +2664,8 @@ def generate_le_coach_documentary(
                 "clock": pre_clk,
                 "t_sec": round(pre_t, 2),
                 "playback_mode": "freeze",
-                "freeze_max_sec": 5.5,
-                "estimated_duration_sec": min(7.0, max(4.5, _estimate_beat_duration_sec(n_1a, min_sec=5.0))),
+                "freeze_max_sec": 3.5,
+                "estimated_duration_sec": min(5.5, max(4.0, _estimate_beat_duration_sec(n_1a, min_sec=4.2))),
                 "narration_text": n_1a,
                 "visual_layers": ["structure_geometry", "spotlight"],
                 "focus_entities": {
@@ -2545,7 +2689,7 @@ def generate_le_coach_documentary(
                 "end_t_sec": round(p_t, 2),
                 "playback_mode": "normal_1.0x",
                 "freeze_max_sec": 0.0,
-                "estimated_duration_sec": min(6.0, max(3.5, _estimate_beat_duration_sec(n_1b, min_sec=4.0))),
+                "estimated_duration_sec": min(8.0, max(5.5, _estimate_beat_duration_sec(n_1b, min_sec=6.0))),
                 "narration_text": n_1b,
                 "visual_layers": ["spotlight_loupe"],
                 "focus_entities": {
@@ -2565,9 +2709,9 @@ def generate_le_coach_documentary(
                 "clock": p_clk,
                 "t_sec": round(p_t, 2),
                 "playback_mode": "freeze",
-                "freeze_max_sec": 7.5,
+                "freeze_max_sec": 5.0,
                 "zoom_scale": 1.38,
-                "estimated_duration_sec": min(9.0, max(5.5, _estimate_beat_duration_sec(n_1c, min_sec=6.5))),
+                "estimated_duration_sec": min(FREEZE_BEAT_MAX_SEC, max(5.0, _estimate_beat_duration_sec(n_1c, min_sec=5.2))),
                 "narration_text": n_1c,
                 "visual_layers": ["light_beam", "structure_geometry", "press_zone", "zoom_target"],
                 "reveal_schedule": [
@@ -2597,9 +2741,10 @@ def generate_le_coach_documentary(
                 "title": "The Payoff",
                 "clock": p_clk,
                 "t_sec": round(p_t, 2),
-                "playback_mode": "slowmo_0.4x",
+                "playback_mode": "normal_1.0x",
                 "freeze_max_sec": 0.0,
-                "estimated_duration_sec": min(7.0, max(4.2, _estimate_beat_duration_sec(n_1d, min_sec=4.5))),
+                "min_payoff_sec": 4.2,
+                "estimated_duration_sec": min(9.5, max(5.5, _estimate_beat_duration_sec(n_1d, min_sec=6.0))),
                 "narration_text": n_1d,
                 "visual_layers": ["spotlight"],
                 "focus_entities": {
@@ -2658,43 +2803,32 @@ def generate_le_coach_documentary(
         rs_cnt_2 = int((ch2_ctx or {}).get("retreating_screener_count", 2))
         switch_team_short = str(best_net.get("carrier_team") or away_short)
         switch_team_name = team_names.get(switch_team_short, away_name)
-        ch2_concept_clause = (
-            " That is overload to isolate — crowding one side of the pitch to free a runner on the far flank."
-            if "OVERLOAD_TO_ISOLATE" in ch2_verified_concepts
-            else ""
-        )
-        ch2_pin_clause = (
-            " Notice the pinning — holding a defender wide so a teammate stays free inside."
-            if "PINNING" in ch2_verified_concepts
-            else ""
-        )
 
-        # Beat A: Explicit Connected Bridge contrasting Chapter 1's verified outcome!
+        # Beat A: Connected contrast bridge — concrete action, ZERO bolted textbook definitions!
         if ch1_verified_outcome == "TURNOVER_LOST":
             n_2a = _narr(
                 "lc_ch2_a_board",
-                f"Now compare that earlier touchline turnover to what happens moments later. When {ap_cnt_2} active pressers jump onto the ball side, {switch_team_name} refuses to play into the trap and unlocks the far flank instead.{ch2_concept_clause}",
+                f"Moments after that turnover, {ap_cnt_2} active pressers overload the ball side — leaving the far wing wide open.",
             )
         else:
             n_2a = _narr(
                 "lc_ch2_a_board",
-                f"Remember how that earlier pressure pulled the midfield out of shape? Watch the exact same thread repeat: {ap_cnt_2} active pressers squeeze centrally while {switch_team_name} opens the far flank into an island.{ch2_concept_clause}",
+                f"Again {ap_cnt_2} active pressers pile onto one flank while {switch_team_name} stretches the pitch wide open.",
             )
-        # Beat B: Live Motion Build-Up (3-6s)
+        # Beat B: Live Motion Build-Up
         n_2b = _narr(
             "lc_ch2_b_loupe",
-            f"Watch {c_lbl}'s head lift as the play develops. Across the pitch, {r_lbl} quietly holds width completely unchecked on the weak side.{ch2_pin_clause}",
+            f"Watch {c_lbl} lift his head immediately as {r_lbl} holds the touchline completely unchecked on the weak side.",
         )
-        # Beat C: Causal Breakdown (Curved Switch -> What-If Ghost Fix, 5-9s, 1.38x zoom)
+        # Beat C: Causal Breakdown (<= 7.5s snappy surgical freeze!)
         n_2c = _narr(
             "lc_ch2_c_causal",
-            f"When {ap_cnt_2} active defenders collapse onto the ball side, it opens a {p_bef} percent weak-side switch straight to {r_lbl}. "
-            f"If {d_lbl} tucks just {sh_m:.1f} meters inside, that vertical lane drops from {p_bef} percent straight to {p_aft} percent.",
+            f"{ap_cnt_2} defenders collapse, opening a {p_bef}% switch to {r_lbl}. Shift {d_lbl} {sh_m:.1f} meters inside and it drops to {p_aft}%.",
         )
-        # Beat D: Natural switch payoff (>= 4.5s so viewers see the winger receive & drive forward!)
+        # Beat D: Snappy live switch payoff (>= 4.0s at 1.0x speed!)
         n_2d = _narr(
             "lc_ch2_d_payoff",
-            "Watch the switch land cleanly as he drives straight toward the penalty box.",
+            f"The diagonal hits {r_lbl} cleanly and he drives straight at the box.",
         )
 
         ch2_beats = [
@@ -2706,8 +2840,8 @@ def generate_le_coach_documentary(
                 "clock": pre2_clk,
                 "t_sec": round(pre2_t, 2),
                 "playback_mode": "freeze",
-                "freeze_max_sec": 5.5,
-                "estimated_duration_sec": min(7.0, max(4.5, _estimate_beat_duration_sec(n_2a, min_sec=5.0))),
+                "freeze_max_sec": 3.5,
+                "estimated_duration_sec": min(5.5, max(4.0, _estimate_beat_duration_sec(n_2a, min_sec=4.2))),
                 "narration_text": n_2a,
                 "visual_layers": ["structure_geometry", "spotlight"],
                 "focus_entities": {
@@ -2730,7 +2864,7 @@ def generate_le_coach_documentary(
                 "end_t_sec": round(n_t, 2),
                 "playback_mode": "normal_1.0x",
                 "freeze_max_sec": 0.0,
-                "estimated_duration_sec": min(6.0, max(3.5, _estimate_beat_duration_sec(n_2b, min_sec=4.0))),
+                "estimated_duration_sec": min(8.0, max(5.5, _estimate_beat_duration_sec(n_2b, min_sec=6.0))),
                 "narration_text": n_2b,
                 "visual_layers": ["spotlight_loupe"],
                 "focus_entities": {
@@ -2749,10 +2883,10 @@ def generate_le_coach_documentary(
                 "clock": n_clk,
                 "t_sec": round(n_t, 2),
                 "playback_mode": "freeze",
-                "freeze_max_sec": 8.0,
+                "freeze_max_sec": 5.5,
                 "zoom_scale": 1.38,
                 "is_what_if": True,
-                "estimated_duration_sec": min(9.0, max(6.0, _estimate_beat_duration_sec(n_2c, min_sec=7.0))),
+                "estimated_duration_sec": min(FREEZE_BEAT_MAX_SEC, max(5.2, _estimate_beat_duration_sec(n_2c, min_sec=5.5))),
                 "narration_text": n_2c,
                 "visual_layers": ["light_beam", "structure_geometry", "pass_network", "ghost_simulation", "zoom_target"],
                 "reveal_schedule": [
@@ -2834,14 +2968,14 @@ def generate_le_coach_documentary(
     if sp_saves >= 3:
         proof_narr = _narr(
             "lc_98_stats_proof",
-            f"Over the full ninety minutes, the numbers tell the exact same story. {home_name} dominated possession at {home_s.get('possession_pct', 50):.0f} percent with {home_s.get('shots', 0)} shots, "
-            f"while {sp_name} produced {sp_saves} huge saves even while losing {sp_lb_lost} of {sp_lb_att} long balls under pressure.",
+            f"Ninety-minute proof: {home_name} held {home_s.get('possession_pct', 50):.0f}% possession with {home_s.get('shots', 0)} shots, "
+            f"while {sp_name} made {sp_saves} saves.",
         )
     else:
         proof_narr = _narr(
             "lc_98_stats_proof",
-            f"Over the full ninety minutes, {home_name} controlled {home_s.get('possession_pct', 50):.0f} percent possession and {home_s.get('pass_accuracy_pct', 0):.0f} percent pass accuracy, "
-            f"yet {away_name} led pressing recoveries {away_s.get('pressing_recoveries', 0)} to {home_s.get('pressing_recoveries', 0)} and punished transitions.",
+            f"Ninety-minute proof: {home_name} held {home_s.get('possession_pct', 50):.0f}% possession, "
+            f"yet {away_name} led recoveries {away_s.get('pressing_recoveries', 0)} to {home_s.get('pressing_recoveries', 0)}.",
         )
     proof_beat = {
         "beat_id": "lc_98_stats_proof",
@@ -2853,7 +2987,7 @@ def generate_le_coach_documentary(
         "playback_mode": "normal_1.0x",
         "freeze_max_sec": 0.0,
         "backdrop_dim_opacity": 0.86,
-        "estimated_duration_sec": min(14.0, max(9.5, _estimate_beat_duration_sec(proof_narr, min_sec=10.0))),
+        "estimated_duration_sec": min(8.0, max(5.5, _estimate_beat_duration_sec(proof_narr, min_sec=6.0))),
         "narration_text": proof_narr,
         "visual_layers": ["stats_proof_card"],
         "focus_entities": {
@@ -2881,13 +3015,11 @@ def generate_le_coach_documentary(
     cta_clk = f"{int(cta_t)//60:02d}:{int(cta_t)%60:02d}"
     if ch1_verified_outcome == "TURNOVER_LOST":
         cta_default = (
-            f"So here is the real debate: should {home_name} have trusted that patient screening shape all night instead of jumping in with three pressers, "
-            f"or were {away_name}'s weak-side switches and goalkeeping simply unstoppable? Drop your verdict below."
+            f"Was {home_name}'s screening shape or {away_name}'s switches decisive? Vote below."
         )
     else:
         cta_default = (
-            f"So here is the real debate: was this clash decided by {home_name}'s midfield gaps between the lines, "
-            f"or by {away_name}'s ruthless weak-side switches and goalkeeping? Drop your verdict below."
+            f"Did central gaps or {away_name}'s wide switches decide this? Vote below."
         )
     cta_narr = _narr("lc_99_debate_cta", cta_default)
     cta_beat = {
@@ -2900,7 +3032,7 @@ def generate_le_coach_documentary(
         "playback_mode": "normal_1.0x",
         "freeze_max_sec": 0.0,
         "backdrop_dim_opacity": 0.78,
-        "estimated_duration_sec": min(11.0, max(7.0, _estimate_beat_duration_sec(cta_narr, min_sec=7.5))),
+        "estimated_duration_sec": min(5.5, max(3.5, _estimate_beat_duration_sec(cta_narr, min_sec=4.0))),
         "narration_text": cta_narr,
         "visual_layers": ["stats_proof_card"],
         "focus_entities": {
@@ -2921,14 +3053,21 @@ def generate_le_coach_documentary(
     })
     flat_beats.append(cta_beat)
 
-    # Milestone U3: Enforce Teach-As-You-Go 1-clause plain-English explanations on first use of any coaching term
-    ensure_teach_as_you_go_first_use(flat_beats)
+    # Full-match 5-6 chapter arc blueprint (420-540s) when running against full 90-min Match DNA
+    full_match_arc = (
+        build_full_match_chapter_arc(match_dna, home_name, away_name)
+        if isinstance(match_dna, dict) and str(match_dna.get("mode") or "") == "full_match_90m"
+        else None
+    )
 
     sb = {
         "schema_version": "3.0_le_coach",
         "source": director_source,
         "director_mode": director_mode,
         "token_usage": live_token_usage,
+        "tts_speed": DEFAULT_TTS_SPEED,
+        "tail_pad_sec": DEFAULT_TAIL_PAD_SEC,
+        "full_match_chapter_arc": full_match_arc,
         "api_diagnostic": {
             "dotenv_path": key_diag["dotenv_path"],
             "dotenv_exists": key_diag["dotenv_exists"],

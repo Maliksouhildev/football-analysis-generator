@@ -21,13 +21,23 @@ if str(_REPO_ROOT) not in sys.path:
 
 from vision_pipeline.pass3_identity_solver import diagnose_pass3_api_key, load_pass3_api_key
 from vision_pipeline.tactical_director import (  # noqa: F401
+    DEFAULT_TAIL_PAD_SEC,
+    DEFAULT_TTS_SPEED,
+    FREEZE_BEAT_MAX_SEC,
+    FULL_MATCH_ARC_ROLES,
+    FULL_MATCH_TARGET_MAX_SEC,
+    FULL_MATCH_TARGET_MIN_SEC,
+    INTRO_MAX_SEC,
+    OUTRO_MAX_SEC,
     TEACH_AS_YOU_GO_GLOSSARY,
     build_chapter_contact_sheet,
+    build_full_match_chapter_arc,
     ensure_teach_as_you_go_first_use,
     extract_chapter_verified_concepts,
     find_jargon_violations,
     find_meta_narration_violations,
     find_outcome_contradictions,
+    find_textbook_definition_violations,
     generate_chronological_clip_documentary,
     generate_director_storyboard,
     generate_le_coach_documentary,

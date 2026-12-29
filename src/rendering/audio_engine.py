@@ -35,6 +35,7 @@ logger = logging.getLogger("rendering.audio_engine")
 
 DEFAULT_KOKORO_ENDPOINT = os.getenv("KOKORO_TTS_ENDPOINT", "http://127.0.0.1:8880/v1/audio/speech")
 DEFAULT_VOICE = os.getenv("COMMENTARY_VOICE", "bm_george")
+DEFAULT_KOKORO_SPEED = float(os.getenv("COMMENTARY_SPEED", "1.15"))
 
 
 class AudioEngine:
@@ -44,7 +45,7 @@ class AudioEngine:
         self,
         endpoint: str = DEFAULT_KOKORO_ENDPOINT,
         voice: str = DEFAULT_VOICE,
-        speed: float = 1.0,
+        speed: float = DEFAULT_KOKORO_SPEED,
         timeout: float = 60.0,
     ):
         self.endpoint = endpoint

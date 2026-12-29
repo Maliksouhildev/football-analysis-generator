@@ -236,7 +236,7 @@ def bind_spoken_player_tags(
     """
     if dense_idx is None or seg_frames <= 0 or not narration_text:
         return []
-    eff_audio_sec = float(audio_duration_sec) if float(audio_duration_sec or 0.0) > 0.05 else max(0.5, float(seg_frames) / max(1.0, float(fps)) - 0.45)
+    eff_audio_sec = float(audio_duration_sec) if float(audio_duration_sec or 0.0) > 0.05 else max(0.5, float(seg_frames) / max(1.0, float(fps)) - 0.20)
     word_timings = compute_word_timings_for_beat(narration_text, eff_audio_sec, fps=float(fps))
     if not word_timings:
         return []
@@ -1248,6 +1248,71 @@ def _build_subtitles_from_beats(segments_meta: List[Dict[str, Any]], highlight_v
     return words_out
 
 
+def compute_pacing_audit(payload: Dict[str, Any], fps: float = 30.0) -> Dict[str, Any]:
+    """
+    Computes exact screen-time pacing metrics from a built Remotion payload:
+      - `moving_pct` vs `frozen_pct` (strictest accounting: `stats_proof_outro` cards count as non-moving).
+      - `max_single_freeze_sec`, `intro_duration_sec`, `outro_duration_sec`.
+      - `passed_pacing_gate`: `frozen_pct <= 45.0`, `max_single_freeze_sec <= 8.0`,
+        `intro_duration_sec <= 10.5`, `outro_duration_sec <= 14.5`.
+    """
+    total_sec = 0.0
+    moving_sec = 0.0
+    frozen_sec = 0.0
+    max_single_freeze_sec = 0.0
+    intro_sec = 0.0
+    outro_sec = 0.0
+    eff_fps = max(1.0, float(fps))
+    for seg in (payload.get("segments") or []):
+        dd = seg.get("director_data") or {}
+        role = str(dd.get("beatRole") or "")
+        dur_f = float(dd.get("durationInFrames", seg.get("duration_frames", 0)) or 0)
+        dur_s = dur_f / eff_fps
+        fz_s = float(dd.get("freezeFrames", seg.get("freeze_frames", 0)) or 0) / eff_fps
+        pre_s = float(dd.get("preRollFrames", 0) or 0) / eff_fps
+        res_s = float(dd.get("resumeFrames", 0) or 0) / eff_fps
+        total_sec += dur_s
+        if role in ("stats_proof", "debate_cta", "stats_proof_outro"):
+            outro_sec += dur_s
+            frozen_sec += dur_s
+        elif role == "paradox_hook":
+            intro_sec += dur_s
+            if fz_s > 0.0:
+                frozen_sec += fz_s
+                moving_sec += max(0.0, dur_s - fz_s)
+                max_single_freeze_sec = max(max_single_freeze_sec, fz_s)
+            else:
+                moving_sec += dur_s
+        else:
+            max_single_freeze_sec = max(max_single_freeze_sec, fz_s)
+            frozen_sec += fz_s
+            mov_part = (pre_s + res_s) if (pre_s + res_s) > 0.0 else max(0.0, dur_s - fz_s)
+            moving_sec += min(max(0.0, dur_s - fz_s), mov_part)
+
+    denom = max(0.01, total_sec)
+    moving_pct = round((moving_sec / denom) * 100.0, 1)
+    frozen_pct = round((frozen_sec / denom) * 100.0, 1)
+    passed = (
+        frozen_pct <= 45.0
+        and max_single_freeze_sec <= 8.0
+        and intro_sec <= 10.5
+        and outro_sec <= 14.5
+    )
+    meta = payload.get("metadata") or {}
+    return {
+        "total_duration_sec": round(total_sec, 2),
+        "moving_duration_sec": round(moving_sec, 2),
+        "frozen_duration_sec": round(frozen_sec, 2),
+        "moving_pct": moving_pct,
+        "frozen_pct": frozen_pct,
+        "max_single_freeze_sec": round(max_single_freeze_sec, 2),
+        "intro_duration_sec": round(intro_sec, 2),
+        "outro_duration_sec": round(outro_sec, 2),
+        "director_mode": str(meta.get("director_mode", "unknown")),
+        "passed_pacing_gate": bool(passed),
+    }
+
+
 def build_director_v2_remotion_payload(
     run_dir: Path,
     raw_video_path: Path,
@@ -1405,26 +1470,29 @@ def build_director_v2_remotion_payload(
         if j_hits:
             preflight_issues.append(f"{bid}: jargon={j_hits}")
 
-        # Strict audio-locked duration (never truncate Kokoro TTS!)
+        # Strict snappy audio-locked duration (never truncate Kokoro TTS; 0.20s tight silence pad!)
         wav_src = Path(str(beat.get("audio_wav_path", "")))
         aud_sec = float(beat.get("audio_duration_sec", 0.0))
         est_sec = float(beat.get("estimated_duration_sec", 5.0))
         default_sec = float(beat.get("segment_duration_sec", est_sec))
-        min_locked_frames = int(math.ceil((aud_sec + 0.45) * fps)) if aud_sec > 0 else int(math.ceil(default_sec * fps))
+        min_locked_frames = int(math.ceil((aud_sec + 0.20) * fps)) if aud_sec > 0 else int(math.ceil(default_sec * fps))
         seg_frames = max(min_locked_frames, int(math.ceil(float(beat.get("segment_duration_sec", 0.0)) * fps)))
-        # Enforce F1 payoff bounds: allow switch payoff >= 4.5s (4.5-5.5s, WAV + 0.45s <= 6.0s)
-        if beat_role == "unfrozen_payoff" and (prev_was_what_if or beat.get("max_payoff_sec") is not None):
-            min_s = float(beat.get("min_payoff_sec", 0.0) or 0.0)
-            cap_s = min(5.5, float(beat.get("max_payoff_sec", 5.5)))
-            if aud_sec > 0:
-                cap_s = min(6.0, max(cap_s, aud_sec + 0.45))
-            if min_s > 0:
-                seg_frames = max(seg_frames, int(math.ceil(min_s * fps)))
-            seg_frames = min(seg_frames, int(math.ceil(cap_s * fps)))
+        # Hard pacing caps aligned with energetic LE COACH documentary rhythm
+        if beat_role == "paradox_hook":
+            cap_intro_f = int(math.ceil(max(10.0, aud_sec + 0.20) * fps)) if aud_sec > 0 else int(round(10.0 * fps))
+            seg_frames = min(seg_frames, cap_intro_f)
+        elif beat_role == "unfrozen_payoff":
+            min_s = max(4.0, float(beat.get("min_payoff_sec", 4.0) or 4.0))
+            seg_frames = max(seg_frames, int(math.ceil(min_s * fps)))
+            if prev_was_what_if or beat.get("max_payoff_sec") is not None:
+                cap_s = min(6.0, float(beat.get("max_payoff_sec", 5.5)))
+                if aud_sec > 0:
+                    cap_s = min(6.5, max(cap_s, aud_sec + 0.20))
+                seg_frames = min(seg_frames, int(math.ceil(cap_s * fps)))
         seg_sec_exact = seg_frames / float(fps)
 
-        if aud_sec > 0 and seg_sec_exact < aud_sec + 0.30:
-            preflight_issues.append(f"{bid}: seg_dur {seg_sec_exact:.3f} < wav {aud_sec:.3f} + 0.30")
+        if aud_sec > 0 and seg_sec_exact < aud_sec + 0.15:
+            preflight_issues.append(f"{bid}: seg_dur {seg_sec_exact:.3f} < wav {aud_sec:.3f} + 0.15")
 
         is_le_coach_role = beat_role in (
             "paradox_hook", "board_state_freeze", "loupe_motion", "causal_freeze",
@@ -1488,6 +1556,7 @@ def build_director_v2_remotion_payload(
 
         if beat_role == "paradox_hook":
             rs_f = max(min_clean_frame, last_used_end + 1)
+            intro_span_f = max(45, min(max_src_frame - rs_f, int(round(seg_sec_exact * fps))))
             if extract_media:
                 best_f, _ = _extract_sharp_freeze_jpg(raw_video_path, rs_f + 12, assets_frames / freeze_name, window=4)
                 freeze_frame_idx = int(best_f)
@@ -1496,14 +1565,16 @@ def build_director_v2_remotion_payload(
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             source_start_frame = rs_f
             resume_start_frame = rs_f
-            source_end_frame = min(max_src_frame, rs_f + 45)
+            source_end_frame = min(max_src_frame, rs_f + intro_span_f)
+            video_speed = _clamp(((source_end_frame - rs_f) / float(fps)) / max(1.0, seg_sec_exact), 0.75, 1.0)
             freeze_frames = 0
             resume_frames = seg_frames
             local_target_sec = freeze_frame_idx / float(fps)
             used_source_intervals.append((source_start_frame, source_end_frame))
 
         elif beat_role == "board_state_freeze":
-            # Beat A: Board-State Freeze at exact t_setup = F - 75 (~2.5s before decision F)
+            # Beat A: Snappy Board-State Freeze (<= 5.0s) at exact t_setup = F - 75;
+            # any excess narration plays as moving pre-roll leading cleanly into t_setup!
             plan_4 = preplanned_4beat.get(idx - 1)
             if plan_4 is not None:
                 freeze_frame_idx = int(plan_4["t_setup"])
@@ -1518,9 +1589,18 @@ def build_director_v2_remotion_payload(
                 else:
                     freeze_frame_idx = int(cand_f)
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
-            freeze_frames = seg_frames
+            cap_board_f = int(round(min(3.8, float(beat.get("freeze_max_sec", 3.8) or 3.8)) * fps))
+            if seg_frames > cap_board_f:
+                pre_roll_frames = seg_frames - cap_board_f
+                freeze_frames = cap_board_f
+                source_start_frame = max(min_clean_frame, freeze_frame_idx - pre_roll_frames)
+                pre_roll_speed = 1.0
+                pre_roll_url = f"{asset_base_url}/clips/{pre_clip_name}"
+            else:
+                pre_roll_frames = 0
+                freeze_frames = seg_frames
+                source_start_frame = freeze_frame_idx
             resume_frames = 0
-            source_start_frame = freeze_frame_idx
             resume_start_frame = freeze_frame_idx
             source_end_frame = freeze_frame_idx
             local_target_sec = freeze_frame_idx / float(fps)
@@ -1549,7 +1629,7 @@ def build_director_v2_remotion_payload(
             used_source_intervals.append((source_start_frame, source_end_frame))
 
         elif beat_role == "causal_freeze":
-            # Beat C: Causal Freeze + Progressive Reveal on EXACT decision frame F (matching Beat B end!)
+            # Beat C: Surgical Causal Freeze (hard cap <= 7.5s) on EXACT decision frame F (matching Beat B end!)
             plan_4 = preplanned_4beat.get(idx - 1)
             if plan_4 is not None:
                 freeze_frame_idx = int(plan_4["f_dec"])
@@ -1564,9 +1644,20 @@ def build_director_v2_remotion_payload(
                 else:
                     freeze_frame_idx = int(cand_f)
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
-            freeze_frames = seg_frames
+            cap_causal_f = int(round(min(5.5, float(beat.get("freeze_max_sec", 5.5) or 5.5)) * fps))
+            if seg_frames > cap_causal_f:
+                # Route any narration tail into moving PRE-ROLL ending at F (ZERO post-F spoiler or Beat D overlap!)
+                pre_roll_frames = seg_frames - cap_causal_f
+                freeze_frames = cap_causal_f
+                source_start_frame = max(min_clean_frame, int(freeze_frame_idx) - pre_roll_frames)
+                pre_roll_speed = 1.0
+                if pre_roll_frames >= 12:
+                    pre_roll_url = f"{asset_base_url}/clips/{pre_clip_name}"
+            else:
+                pre_roll_frames = 0
+                freeze_frames = seg_frames
+                source_start_frame = freeze_frame_idx
             resume_frames = 0
-            source_start_frame = freeze_frame_idx
             resume_start_frame = freeze_frame_idx
             source_end_frame = freeze_frame_idx
             local_target_sec = freeze_frame_idx / float(fps)
@@ -1574,7 +1665,7 @@ def build_director_v2_remotion_payload(
             prev_was_what_if = bool(beat.get("is_what_if") or "ghost_simulation" in layers)
 
         elif beat_role == "unfrozen_payoff":
-            # Beat D: Unfrozen Payoff — strict F+1 resume from causal_freeze; capped <= 3.0s post-What-If!
+            # Beat D: Unfrozen Payoff — strict F+1 resume at crisp 1.0x live speed (>= 4.0s)!
             plan_4 = preplanned_4beat.get(idx - 1)
             f_anchor = int(plan_4["f_dec"]) if plan_4 is not None else (prev_causal_freeze_frame if prev_causal_freeze_frame is not None else max(min_clean_frame, last_used_end))
             freeze_frame_idx = int(f_anchor)
@@ -1588,14 +1679,9 @@ def build_director_v2_remotion_payload(
             if prev_was_what_if:
                 post_whatif_sec_this_beat = round(seg_sec_exact, 3)
                 max_post_whatif_sec = max(max_post_whatif_sec, post_whatif_sec_this_beat)
-                video_speed = 1.0
-                span_f = max(20, min(eff_hi - rs_f, int(round(seg_sec_exact * fps))))
-            else:
-                resume_slowmo_sec = min(2.0, seg_sec_exact)
-                slow_src_f = int(round(resume_slowmo_sec * resume_slowmo_speed * fps))
-                norm_src_f = int(round(max(0.0, seg_sec_exact - resume_slowmo_sec) * resume_normal_speed * fps))
-                span_f = max(20, min(eff_hi - rs_f, slow_src_f + norm_src_f))
-                video_speed = resume_normal_speed
+            resume_slowmo_sec = 0.0
+            video_speed = 1.0
+            span_f = max(20, min(eff_hi - rs_f, int(round(seg_sec_exact * fps))))
             re_f = min(eff_hi, rs_f + span_f)
             source_start_frame = rs_f
             resume_start_frame = rs_f
@@ -2126,6 +2212,7 @@ def build_director_v2_remotion_payload(
                 "subtitle": "LE COACH · TACTICAL BREAKDOWN",
                 "statChips": list(focus.get("stat_chips") or []),
                 "backgroundFrameUrl": freeze_url,
+                "backgroundVideoUrl": f"{asset_base_url}/clips/{clip_name}",
             }
 
         if "spotlight_loupe" in layers or beat_role == "loupe_motion":
@@ -2623,7 +2710,17 @@ def build_director_v2_remotion_payload(
                     out_mp4=assets_clips / clip_name,
                     fps=fps,
                 )
-            elif resume_frames > 0:
+            elif pre_roll_frames >= 12 and pre_roll_url and freeze_frame_idx is not None:
+                _extract_speed_ramped_subclip(
+                    raw_video_path=raw_video_path,
+                    clip_start_sec=source_start_frame / float(fps),
+                    raw_dur_sec=max(0.4, (int(freeze_frame_idx) - source_start_frame) / float(fps)),
+                    target_out_sec=(pre_roll_frames / float(fps)) + 0.15,
+                    playback_speed=pre_roll_speed,
+                    out_mp4=assets_clips / pre_clip_name,
+                    fps=fps,
+                )
+            if (not is_continuous_chapter) and resume_frames > 0:
                 exact_span_sec = max(0.15, (source_end_frame - resume_start_frame) / float(fps))
                 _extract_speed_ramped_subclip(
                     raw_video_path=raw_video_path,
@@ -2861,9 +2958,9 @@ def build_director_v2_remotion_payload(
                 "endFrame": t_end_m,
             }
 
-        # Milestone F1: Cap any freeze beat with < 2 progressive visual reveals to <= 8.0s
+        # Milestone F1/Pacing: Cap any freeze beat with < 2 progressive visual reveals to <= 7.5s
         # (ONLY when `resume_frames > 0`, so we never leave a tail past freeze without an extracted `.mp4`!)
-        if freeze_frames > int(round(8.0 * fps)) and resume_frames > 0:
+        if freeze_frames > int(round(7.5 * fps)) and resume_frames > 0:
             prog_cnt = count_progressive_visual_reveals({
                 "lightBeams": light_beams,
                 "structureGeometry": structure_geometry,
@@ -2871,8 +2968,8 @@ def build_director_v2_remotion_payload(
                 "ghostSimulation": ghost_sim,
             })
             if prog_cnt < 2:
-                logger.warning("[F1] %s has only %d progressive reveals -> capping freeze to 8.0s", bid, prog_cnt)
-                freeze_frames = int(round(8.0 * fps))
+                logger.warning("[Pacing] %s has only %d progressive reveals -> capping freeze to 7.5s", bid, prog_cnt)
+                freeze_frames = int(round(7.5 * fps))
 
         # Safety assertion: never emit a non-zero tail past freeze without a real extracted video file
         if extract_media and (pre_roll_frames + rewind_flash_frames + freeze_frames) < seg_frames and not is_fullscreen_card:
@@ -3074,7 +3171,21 @@ def build_director_v2_remotion_payload(
     }
 
     out_json = run_dir / "remotion_director_v2_payload.json"
+    pacing_audit = compute_pacing_audit(payload, fps=float(fps))
+    payload["metadata"]["pacing_audit"] = pacing_audit
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info(
+        "[Pacing] total=%.2fs | moving=%.1f%% (%.2fs) | frozen=%.1f%% (%.2fs) | max_freeze=%.2fs | intro=%.2fs | outro=%.2fs | gate=%s",
+        pacing_audit["total_duration_sec"],
+        pacing_audit["moving_pct"],
+        pacing_audit["moving_duration_sec"],
+        pacing_audit["frozen_pct"],
+        pacing_audit["frozen_duration_sec"],
+        pacing_audit["max_single_freeze_sec"],
+        pacing_audit["intro_duration_sec"],
+        pacing_audit["outro_duration_sec"],
+        pacing_audit["passed_pacing_gate"],
+    )
     logger.info(
         "[B5] Saved %s (%d beats, %.2fs, %d captions, preflight_issues=%d)",
         out_json,

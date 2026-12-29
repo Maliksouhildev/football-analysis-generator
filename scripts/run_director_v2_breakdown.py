@@ -37,6 +37,7 @@ from vision_pipeline.director_remotion_builder import (
     active_overlay_layer_keys,
     build_director_v2_remotion_payload,
     compute_max_post_freeze_overlap_sec,
+    compute_pacing_audit,
     count_progressive_visual_reveals,
     is_generic_role_label,
     validate_livetag_pro_props,
@@ -46,12 +47,12 @@ from vision_pipeline.tactical_detectors import analyze_match_tactics
 from vision_pipeline.tactical_director import (
     find_meta_narration_violations,
     find_outcome_contradictions,
+    find_textbook_definition_violations,
     generate_chronological_clip_documentary,
     generate_le_coach_documentary,
     is_player_mentioned_in_narration,
     synthesize_storyboard_audio,
     validate_concept_grounding,
-    validate_teach_as_you_go,
 )
 from vision_pipeline.tactical_event_timeline import export_tactical_event_timeline
 from vision_pipeline.timeline_to_remotion_adapter import DEFAULT_DOCKER_RENDERS_DIR
@@ -145,6 +146,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     complexity_budget_violations = int(meta_info.get("complexity_budget_violations", 0))
     outro_flash_violations = int(meta_info.get("outro_flash_violations", 0))
     meta_narration_violations = 0
+    textbook_definition_violations = 0
     outcome_contradiction_violations = 0
     ref_connector_violations = int(meta_info.get("ref_connector_violations", 0))
     zone_badge_y_violations = int(meta_info.get("zone_badge_y_violations", 0))
@@ -159,6 +161,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         d_cur = segs[si].get("director_data") or {}
         if find_meta_narration_violations(str(d_cur.get("narrationText") or "")):
             meta_narration_violations += 1
+        if find_textbook_definition_violations(str(d_cur.get("narrationText") or "")):
+            textbook_definition_violations += 1
         if "0 active pressers" in str(d_cur.get("narrationText") or "").lower():
             robotic_zero_presser_strings += 1
         if find_outcome_contradictions(str(d_cur.get("narrationText") or ""), d_cur.get("verifiedOutcome")):
@@ -249,6 +253,8 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         issues.append(f"Found {outro_flash_violations} unmerged Proof->Debate outro transitions risking raw flash")
     if meta_narration_violations > 0:
         issues.append(f"Found {meta_narration_violations} robotic meta-narration stage directions")
+    if textbook_definition_violations > 0:
+        issues.append(f"Found {textbook_definition_violations} bolted textbook definitions or raw detector names")
     if outcome_contradiction_violations > 0:
         issues.append(f"Found {outcome_contradiction_violations} outcome-contradiction narrations (TURNOVER_LOST praised as press-break)")
     if ref_connector_violations > 0:
@@ -264,22 +270,26 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
     if thin_long_freezes > 0:
         issues.append(f"Found {thin_long_freezes} freeze beats > 8.0s with < 2 progressive visual reveals")
 
-    # Milestone U3/U4: Verify concept grounding & Teach-As-You-Go clarity on the active LE COACH storyboard
+    # Milestone U3/U4: Verify concept grounding & zero textbook filler on the active LE COACH storyboard
     concept_grounding_violations = 0
-    teach_as_you_go_violations = 0
+    pacing_audit = compute_pacing_audit(payload, fps=30.0)
+    if pacing_audit["frozen_pct"] > 45.0:
+        issues.append(f"Pacing gate FAILED: frozen_pct={pacing_audit['frozen_pct']:.1f}% > 45.0%")
+    if pacing_audit["max_single_freeze_sec"] > 8.0:
+        issues.append(f"Pacing gate FAILED: max_single_freeze_sec={pacing_audit['max_single_freeze_sec']:.2f}s > 8.0s")
+    if pacing_audit["intro_duration_sec"] > 10.5:
+        issues.append(f"Pacing gate FAILED: intro_duration_sec={pacing_audit['intro_duration_sec']:.2f}s > 10.5s")
+    if pacing_audit["outro_duration_sec"] > 14.5:
+        issues.append(f"Pacing gate FAILED: outro_duration_sec={pacing_audit['outro_duration_sec']:.2f}s > 14.5s")
     sb_p_str = str(meta_info.get("storyboard_path") or "")
     if sb_p_str and Path(sb_p_str).is_file():
         try:
             sb_obj = json.loads(Path(sb_p_str).read_text(encoding="utf-8"))
             if isinstance(sb_obj, dict) and sb_obj.get("schema_version") == "3.0_le_coach":
                 cg_errs = validate_concept_grounding(sb_obj)
-                tg_errs = validate_teach_as_you_go(sb_obj)
                 concept_grounding_violations = len(cg_errs)
-                teach_as_you_go_violations = len(tg_errs)
                 if cg_errs:
                     issues.append(f"Concept grounding violations ({len(cg_errs)}): {cg_errs[:2]}")
-                if tg_errs:
-                    issues.append(f"Teach-as-you-go violations ({len(tg_errs)}): {tg_errs[:2]}")
         except Exception:
             pass
 
@@ -314,6 +324,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "complexity_budget_violations": complexity_budget_violations,
         "outro_flash_violations": outro_flash_violations,
         "meta_narration_violations": meta_narration_violations,
+        "textbook_definition_violations": textbook_definition_violations,
         "outcome_contradiction_violations": outcome_contradiction_violations,
         "ref_connector_violations": ref_connector_violations,
         "zone_badge_y_violations": zone_badge_y_violations,
@@ -322,7 +333,7 @@ def run_preflight_audit(payload: Dict[str, Any], require_chronological: bool = T
         "robotic_zero_presser_strings": robotic_zero_presser_strings,
         "thin_long_freezes": thin_long_freezes,
         "concept_grounding_violations": concept_grounding_violations,
-        "teach_as_you_go_violations": teach_as_you_go_violations,
+        "pacing_audit": pacing_audit,
         "spoken_tags_bound": int(meta_info.get("spoken_tags_bound", 0)),
         "max_post_freeze_overlap_sec": max_overlap_sec,
         "beats": len(payload.get("segments", [])),
@@ -505,6 +516,19 @@ def main() -> int:
 
     preview_mp4 = run_dir / args.preview_name
     prev_mb = export_preview_with_audio(final_mp4, preview_mp4, target_max_mb=12.0)
+
+    pa = compute_pacing_audit(payload, fps=30.0)
+    print(
+        f"[PACING AUDIT] total_duration_sec={pa['total_duration_sec']:.2f} | "
+        f"moving_pct={pa['moving_pct']:.1f}% ({pa['moving_duration_sec']:.2f}s) | "
+        f"frozen_pct={pa['frozen_pct']:.1f}% ({pa['frozen_duration_sec']:.2f}s) | "
+        f"max_single_freeze_sec={pa['max_single_freeze_sec']:.2f}s | "
+        f"intro_sec={pa['intro_duration_sec']:.2f}s | outro_sec={pa['outro_duration_sec']:.2f}s | "
+        f"director_mode={pa['director_mode']} | gate={'PASS' if pa['passed_pacing_gate'] else 'FAIL'}"
+    )
+    if pa["frozen_pct"] > 45.0 or pa["max_single_freeze_sec"] > 8.0:
+        logger.error("Post-render pacing audit FAILED: %s", pa)
+        return 3
 
     logger.info(
         "[DONE] Rendered in %.1fs | final=%.2f MB (%s) | preview=%.2f MB (%s)",
