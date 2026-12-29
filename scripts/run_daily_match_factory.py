@@ -239,6 +239,77 @@ def select_and_slice_tactical_windows(
     }
 
 
+def track_sliced_climax_windows(
+    slice_info: Dict[str, Any],
+    events_json_path: Path,
+    out_dir: Path,
+    ball_json_path: Optional[Path] = None,
+    stride: int = 2,
+) -> Dict[str, Any]:
+    """
+    True Data-First, Track-Last Stage 3 runner:
+    Executes `scripts/run_match_pipeline.py --skip-video` + 8-lens math + A1 event timeline
+    + U1 5-detector engine ONLY on each pre-sliced clean climax `.mp4` window (never on the
+    full 90-120 min broadcast). Crash-resumable per slice.
+    """
+    out_dir = Path(out_dir)
+    tracks_root = out_dir / "slice_tracks"
+    tracks_root.mkdir(parents=True, exist_ok=True)
+    tracked_windows: List[Dict[str, Any]] = []
+
+    for idx, win in enumerate(slice_info.get("windows") or [], 1):
+        sp = win.get("slice_path")
+        if not sp or not Path(sp).is_file():
+            continue
+        w_dir = tracks_root / f"slice_{idx:02d}_{win.get('story_id', 'win')}"
+        w_dir.mkdir(parents=True, exist_ok=True)
+        w_tl = w_dir / "tactical_timeline.json"
+        w_en = w_dir / "tactical_analysis_enriched.json"
+        w_et = w_dir / "tactical_event_timeline.json"
+        w_det = w_dir / "universal_tactical_detections.json"
+
+        if not w_tl.is_file():
+            cmd = [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "run_match_pipeline.py"),
+                "--video", str(sp),
+                "--whoscored", str(events_json_path),
+                "--out", str(w_dir),
+                "--start-sec", str(float(win.get("abs_start_sec", 0.0))),
+                "--stride", str(int(stride)),
+                "--skip-video",
+            ]
+            if ball_json_path and Path(ball_json_path).is_file():
+                cmd.extend(["--ball-json", str(ball_json_path)])
+            logger.info("[Stage 3 Slice %d] Tracking %s (%.1fs, match %s)", idx, Path(sp).name, float(win.get("duration_sec", 0.0)), win.get("clock_range"))
+            subprocess.run(cmd, check=True)
+        if w_tl.is_file():
+            if not w_en.is_file():
+                enrich_tactical_timeline(w_tl, out_path=w_en)
+            if not w_et.is_file():
+                export_tactical_event_timeline(w_tl, out_path=w_et)
+            if not w_det.is_file():
+                analyze_match_tactics(json.loads(w_tl.read_text(encoding="utf-8")), out_path=w_det)
+        tracked_windows.append({
+            **win,
+            "track_dir": str(w_dir),
+            "tactical_timeline": str(w_tl) if w_tl.is_file() else None,
+            "tactical_analysis_enriched": str(w_en) if w_en.is_file() else None,
+            "tactical_event_timeline": str(w_et) if w_et.is_file() else None,
+            "universal_tactical_detections": str(w_det) if w_det.is_file() else None,
+        })
+
+    manifest = {
+        "tracked_count": len(tracked_windows),
+        "total_tracked_sec": round(sum(float(w.get("duration_sec", 0.0)) for w in tracked_windows), 2),
+        "estimated_cpu_speedup_x": slice_info.get("estimated_cpu_speedup_x"),
+        "windows": tracked_windows,
+    }
+    manifest_p = out_dir / "slice_tracking_manifest.json"
+    manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
 def generate_publish_pack(
     rich_dossier: Dict[str, Any],
     storyboard: Dict[str, Any],
@@ -498,46 +569,62 @@ def run_daily_match_factory(
     else:
         slice_info = json.loads(slices_manifest_p.read_text(encoding="utf-8"))
 
-    # STAGE 3: Tracking + 8-Lens Math (reuses tactical_timeline.json when already computed)
-    if "tracking_and_math" not in done or not enriched_p.is_file():
-        if not timeline_p.is_file():
-            cmd = [
-                sys.executable,
-                str(REPO_ROOT / "scripts" / "run_match_pipeline.py"),
-                "--video", str(video_path),
-                "--whoscored", str(resolved_events_p),
-                "--out", str(out_dir),
-                "--start-sec", str(video_start_sec),
-                "--stride", "2",
-            ]
-            if ball_json_path and Path(ball_json_path).is_file():
-                cmd.extend(["--ball-json", str(ball_json_path)])
-            subprocess.run(cmd, check=True)
-        enrich_tactical_timeline(timeline_p, out_path=enriched_p)
-        et_p = out_dir / "tactical_event_timeline.json"
-        det_p = out_dir / "universal_tactical_detections.json"
-        dna_p = out_dir / "match_tactical_dna.json"
-        if timeline_p.is_file():
-            export_tactical_event_timeline(timeline_p, out_path=et_p)
-            tl_obj = json.loads(timeline_p.read_text(encoding="utf-8"))
-            analyze_match_tactics(tl_obj, out_path=det_p)
-        if resolved_events_p.is_file():
-            export_match_tactical_dna(
-                ws_json_path=resolved_events_p,
-                out_path=dna_p,
-                tactical_detections_path=det_p if det_p.is_file() else None,
+    # STAGE 3: Data-First Tracking + 8-Lens Math (tracks ONLY sliced climax windows when >= 2 slices exist!)
+    slice_files = [w for w in (slice_info.get("windows") or []) if w.get("slice_path") and Path(str(w["slice_path"])).is_file()]
+    if "tracking_and_math" not in done or (not enriched_p.is_file() and not (out_dir / "slice_tracking_manifest.json").is_file()):
+        if not timeline_p.is_file() and len(slice_files) >= 2:
+            slice_track_manifest = track_sliced_climax_windows(
+                slice_info=slice_info,
+                events_json_path=resolved_events_p,
+                out_dir=out_dir,
+                ball_json_path=ball_json_path,
+                stride=2,
             )
-        state = save_checkpoint(
-            out_dir,
-            state,
-            "tracking_and_math",
-            {
-                "enriched": str(enriched_p),
-                "event_timeline": str(et_p),
-                "tactical_detections": str(det_p),
-                "match_tactical_dna": str(dna_p),
-            },
-        )
+            state = save_checkpoint(
+                out_dir,
+                state,
+                "tracking_and_math",
+                {"slice_tracking_manifest": str(out_dir / "slice_tracking_manifest.json"), "tracked_slices": slice_track_manifest["tracked_count"]},
+            )
+        else:
+            if not timeline_p.is_file():
+                cmd = [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "run_match_pipeline.py"),
+                    "--video", str(video_path),
+                    "--whoscored", str(resolved_events_p),
+                    "--out", str(out_dir),
+                    "--start-sec", str(video_start_sec),
+                    "--stride", "2",
+                ]
+                if ball_json_path and Path(ball_json_path).is_file():
+                    cmd.extend(["--ball-json", str(ball_json_path)])
+                subprocess.run(cmd, check=True)
+            enrich_tactical_timeline(timeline_p, out_path=enriched_p)
+            et_p = out_dir / "tactical_event_timeline.json"
+            det_p = out_dir / "universal_tactical_detections.json"
+            dna_p = out_dir / "match_tactical_dna.json"
+            if timeline_p.is_file():
+                export_tactical_event_timeline(timeline_p, out_path=et_p)
+                tl_obj = json.loads(timeline_p.read_text(encoding="utf-8"))
+                analyze_match_tactics(tl_obj, out_path=det_p)
+            if resolved_events_p.is_file():
+                export_match_tactical_dna(
+                    ws_json_path=resolved_events_p,
+                    out_path=dna_p,
+                    tactical_detections_path=det_p if det_p.is_file() else None,
+                )
+            state = save_checkpoint(
+                out_dir,
+                state,
+                "tracking_and_math",
+                {
+                    "enriched": str(enriched_p),
+                    "event_timeline": str(et_p),
+                    "tactical_detections": str(det_p),
+                    "match_tactical_dna": str(dna_p),
+                },
+            )
 
     # STAGE 4: LE COACH 4-Beat Director + Phonetic Kokoro TTS + Tactical SFX Bank (L3 + L4 + U3)
     et_p = out_dir / "tactical_event_timeline.json"
