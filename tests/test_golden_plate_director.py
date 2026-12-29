@@ -17,6 +17,8 @@ from vision_pipeline.tactical_director import (
     find_bias_violations,
     find_climax_spoiler_violations,
     generate_golden_plate_director_script,
+    load_out_of_roster_players,
+    resolve_climax_scorer_from_metadata,
     validate_golden_plate_director_script,
 )
 
@@ -173,6 +175,44 @@ class TestGoldenPlateDirector(unittest.TestCase):
                 keyframes=json.loads(tl_p.read_text(encoding="utf-8"))["keyframes_1hz"],
             )
             self.assertEqual(len(tags), 2)
+
+    def test_climax_scorer_fallback_and_subbed_off_roster_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rep_p = td_p / "tracking_report.json"
+            rep_p.write_text(
+                json.dumps({
+                    "anchor_records": [
+                        {"status": "LOCKED", "clock": "86:44", "t_ws": 5204, "player": "Jude Bellingham", "team_short": "REA", "type": "TakeOn"},
+                        {"status": "AMBIGUOUS_CLUSTER", "clock": "86:54", "t_ws": 5214, "player": "Kylian Mbappé", "team_short": "REA", "type": "Goal"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            ws_p = td_p / "whoscored_raw.json"
+            ws_p.write_text(
+                json.dumps({
+                    "home": {"players": [{"name": "Xavi Espart", "isFirstEleven": True, "subbedOutExpandedMinute": 29}]},
+                    "away": {
+                        "players": [
+                            {"name": "Bernardo Silva", "isFirstEleven": True, "subbedOutExpandedMinute": 82},
+                            {"name": "Eduardo Camavinga", "isFirstEleven": False, "subbedInExpandedMinute": 82, "subbedOutExpandedMinute": None},
+                            {"name": "Kylian Mbappé", "isFirstEleven": True, "subbedOutExpandedMinute": None},
+                        ]
+                    },
+                }),
+                encoding="utf-8",
+            )
+            scorer = resolve_climax_scorer_from_metadata(tracking_report_path=rep_p)
+            self.assertIsNotNone(scorer)
+            self.assertEqual(scorer["name"], "Kylian Mbappé")
+            self.assertEqual(scorer["pass2b_status"], "AMBIGUOUS_CLUSTER")
+
+            out_set = load_out_of_roster_players(ws_p, clip_minute=86.5)
+            self.assertIn("bernardo silva", out_set)
+            self.assertIn("xavi espart", out_set)
+            self.assertNotIn("eduardo camavinga", out_set)
+            self.assertNotIn("kylian mbappe", out_set)
 
 
 if __name__ == "__main__":

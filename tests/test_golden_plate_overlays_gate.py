@@ -173,15 +173,18 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 self.assertEqual(len(res["spokenTags"]), 1)
                 self.assertEqual(len(res["spokenTags"][0]["trajectory"]), 120)
                 self.assertEqual(len(res["spokenTags"][0]["visibility"]), 120)
-                self.assertIsNotNone(res["structureGeometry"])
-                self.assertGreater(len(res["structureGeometry"][expected_key]), 0)
-                self.assertIn("structure_geometry", res["visualLayers"])
                 if btype == "freeze":
+                    self.assertIsNotNone(res["structureGeometry"])
+                    self.assertGreater(len(res["structureGeometry"][expected_key]), 0)
+                    self.assertIn("structure_geometry", res["visualLayers"])
                     self.assertIsNotNone(res["lightBeams"])
                     self.assertEqual(len(res["lightBeams"]["beams"]), 1)
                     self.assertIn("light_beam", res["visualLayers"])
                 else:
+                    # Live moving beats render ONLY per-frame tracked player rings/pills (no static floating arrows!)
+                    self.assertIsNone(res["structureGeometry"])
                     self.assertIsNone(res["lightBeams"])
+                    self.assertNotIn("structure_geometry", res["visualLayers"])
 
     def test_gate_passes_valid_payload(self) -> None:
         gate = validate_golden_plate_render_gate(_valid_base_payload(), fps=30.0)
@@ -258,6 +261,21 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
             self.assertIsNotNone(payload["metadata"]["goal_rendered_video_ts_s"])
             clip_names = [Path(s["videoUrl"]).name for s in payload["segments"] if s.get("videoUrl")]
             self.assertEqual(len(clip_names), len(set(clip_names)), f"Duplicate segment URLs would be dropped by Remotion: {clip_names}")
+
+            # Verify live moving beats have ZERO static floating arrows/beams; freeze beats retain them
+            for seg in payload["segments"]:
+                dd = seg["director_data"]
+                if dd.get("beatRole") == "paradox_hook":
+                    self.assertLessEqual(seg["duration"], 2.55)
+                elif dd.get("beatRole") == "stats_proof_outro":
+                    self.assertLessEqual(seg["duration"], 3.1)
+                    self.assertEqual(dd["statsProofCard"]["comparisonRows"], [])
+                elif dd.get("beatType") == "live":
+                    self.assertIsNone(dd.get("structureGeometry"), f"{seg['id']} leaked static structureGeometry on live beat!")
+                    self.assertIsNone(dd.get("lightBeams"), f"{seg['id']} leaked lightBeams on live beat!")
+                elif dd.get("beatType") == "freeze":
+                    self.assertIsNotNone(dd.get("structureGeometry"), f"{seg['id']} missing freeze structureGeometry!")
+                    self.assertIsNotNone(dd.get("lightBeams"), f"{seg['id']} missing freeze lightBeams!")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,8 @@ from vision_pipeline.tactical_director import (
     _emit_live_director_stdout,
     _estimate_beat_duration_sec,
     _extract_gemini_token_usage,
+    _find_clean_freeze_sec,
+    _normalize_ascii,
     _raise_live_llm_gate_error,
     build_chapter_contact_sheet,
     find_jargon_violations,
@@ -816,7 +818,10 @@ def map_golden_plate_overlays_to_beat(
     structure_geometry: Optional[Dict[str, Any]] = None
     light_beams: Optional[Dict[str, Any]] = None
 
-    if archetype is not None:
+    # Keep static tactical arrows, cones, cages, and gold light beams STRICTLY on freeze-frame beats.
+    # On live moving beats (`beat_type == "live"`), render ONLY per-frame tracked player rings/pills
+    # (`spokenTags`) so static screen-space shapes never drift across moving grass or ad boards.
+    if archetype is not None and beat_type == "freeze":
         spec = archetype.get("overlay_spec") or {}
         prim = str(spec.get("primitive") or "")
         lbl = str(spec.get("label") or archetype.get("archetype_id") or "").upper()
@@ -873,22 +878,21 @@ def map_golden_plate_overlays_to_beat(
             visual_layers.append("structure_geometry")
 
             # Clean max-2 layer restraint on freezes: vertical gold light beam on primary actor
-            if beat_type == "freeze":
-                beam_name = str((archetype.get("involved_players") or [{}])[0].get("name") or "").strip()
-                beam_label = beam_name.split()[-1].upper() if beam_name else None
-                light_beams = {
-                    "beams": [
-                        {
-                            "xPct": pts[0][0],
-                            "yPct": pts[0][1],
-                            "label": beam_label,
-                            "appearAtFrame": 4,
-                            "color": "#FACC15",
-                        }
-                    ]
-                }
-                visual_layers.append("light_beam")
-                overlay_count += 1
+            beam_name = str((archetype.get("involved_players") or [{}])[0].get("name") or "").strip()
+            beam_label = beam_name.split()[-1].upper() if beam_name else None
+            light_beams = {
+                "beams": [
+                    {
+                        "xPct": pts[0][0],
+                        "yPct": pts[0][1],
+                        "label": beam_label,
+                        "appearAtFrame": 4,
+                        "color": "#FACC15",
+                    }
+                ]
+            }
+            visual_layers.append("light_beam")
+            overlay_count += 1
 
     return {
         "spokenTags": spoken_tags_out,
@@ -958,16 +962,24 @@ def build_golden_plate_proof_payload(
     docker_renders_dir: Path,
     fps: float = 30.0,
     asset_base_url: str = DEFAULT_ASSET_BASE_URL,
-    include_intro_sec: float = 7.5,
-    include_outro_sec: float = 6.0,
+    include_intro_sec: float = 2.4,
+    include_outro_sec: float = 3.0,
     extract_media: bool = True,
+    intro_audio_wav_path: Optional[Path | str] = None,
+    intro_narration_text: Optional[str] = None,
+    outro_audio_wav_path: Optional[Path | str] = None,
+    outro_narration_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Builds a crisp ~45–65s 1-chapter Golden-Plate Remotion proof payload with:
-      - Optional moving Paradox Hook Intro (`<= 8.0s`, `freezeFrames=0`)
-      - Exact `1.0x` real-time live beats with tracked `playerTags` + archetype arrows
-      - Surgical `4.0s–6.5s` freeze beats with exact frame-`F` archetype overlays + gold beam
-      - Compact ending Proof Card (`<= 7.0s`)
+    Builds a crisp ~38–42s 1-chapter Golden-Plate Remotion proof payload with:
+      - Tight moving Paradox Hook Intro (`2.0s–2.5s`, `freezeFrames=0`, immediate hook VO,
+        ending well before any `t=5.0s` broadcast logo transition)
+      - Exact `1.0x` real-time live beats with ONLY per-frame tracked `playerTags`
+        (ZERO static screen-locked arrows drifting over moving footage!)
+      - Surgical `4.0s–6.5s` freeze beats with clean broadcast-graphic-free frame-`F`
+        archetype overlays + gold beam
+      - Clean 3.0s ending Proof Card (`comparisonRows=[]` so zero text collides behind
+        the summary banner, with closing VO/sting)
       - Hard Pre-Render Safety Gate enforced before returning!
     """
     sc = json.loads(Path(director_script_path).read_text(encoding="utf-8"))
@@ -994,12 +1006,7 @@ def build_golden_plate_proof_payload(
     finish_type = str(sc.get("finish_type") or "finish")
     att_team = str(gp.get("attack_team") or "ATT")
     def_team = str(gp.get("defend_team") or "DEF")
-
-    # Select live-beat runner/switch arrows strictly from golden_plate.json for subtle motion overlays
-    live_arch_pool = [
-        a for a in (gp.get("archetypes") or [])
-        if (a.get("overlay_spec") or {}).get("primitive") in ("curved_arrow", "pass_vector", "pressing_cage")
-    ]
+    excluded_norm = {_normalize_ascii(x) for x in (sc.get("out_of_roster_excluded") or []) if x}
 
     segments: List[Dict[str, Any]] = []
     subtitles: List[Dict[str, Any]] = []
@@ -1011,14 +1018,36 @@ def build_golden_plate_proof_payload(
     total_segs = len(raw_beats) + (1 if include_intro_sec > 0 else 0) + (1 if include_outro_sec > 0 else 0)
     seg_idx = 0
 
-    # 1) Moving Hook Intro (<= 8.0s, freezeFrames=0)
+    # Auto-discover intro/outro Kokoro audio files next to director_script if not explicitly passed
+    sc_dir = Path(director_script_path).parent
+    eff_intro_wav = Path(intro_audio_wav_path) if intro_audio_wav_path else (
+        Path(str(sc.get("intro_audio_wav_path"))) if sc.get("intro_audio_wav_path") else (sc_dir / "proof_audio" / "gp_00_intro.wav")
+    )
+    if not eff_intro_wav.is_file():
+        eff_intro_wav = None
+    eff_intro_text = str(intro_narration_text or sc.get("intro_narration_text") or "").strip()
+
+    eff_outro_wav = Path(outro_audio_wav_path) if outro_audio_wav_path else (
+        Path(str(sc.get("outro_audio_wav_path"))) if sc.get("outro_audio_wav_path") else (sc_dir / "proof_audio" / "gp_99_outro.wav")
+    )
+    if not eff_outro_wav.is_file():
+        eff_outro_wav = None
+    eff_outro_text = str(outro_narration_text or sc.get("outro_narration_text") or "").strip()
+
+    # 1) Tight Moving Hook Intro (2.0s–2.5s, freezeFrames=0, stops well before t=5.0s broadcast logo!)
     if include_intro_sec > 0:
         seg_idx += 1
-        intro_dur = min(INTRO_MAX_SEC, float(include_intro_sec))
+        intro_dur = max(2.0, min(2.5, float(include_intro_sec)))
         intro_f = int(round(intro_dur * fps))
         intro_clip = "gp_proof_intro.mp4"
         if extract_media and vid_p.is_file():
             _extract_speed_ramped_subclip(vid_p, 0.0, min(src_dur, intro_dur), intro_dur + 0.15, 1.0, assets_clips / intro_clip, fps=int(fps))
+        intro_aud_url: Optional[str] = None
+        if eff_intro_wav is not None:
+            intro_aud_name = "gp_00_intro.wav"
+            if extract_media:
+                shutil.copy2(str(eff_intro_wav), assets_audio / intro_aud_name)
+            intro_aud_url = f"{asset_base_url}/audio/director_v2/{intro_aud_name}"
         segments.append({
             "id": "gp_00_intro",
             "type": "clip",
@@ -1040,17 +1069,18 @@ def build_golden_plate_proof_payload(
                 "totalBeats": total_segs,
                 "title": "GOLDEN PLATE BREAKDOWN",
                 "clock": "LIVE 1.0x",
-                "narrationText": "",
+                "narrationText": eff_intro_text,
                 "playbackMode": "normal_1.0x",
                 "playbackRate": 1.0,
                 "videoUrl": f"{asset_base_url}/clips/{intro_clip}",
+                "audioUrl": intro_aud_url,
                 "freezeFrames": 0,
                 "resumeFrames": intro_f,
                 "durationInFrames": intro_f,
                 "visualLayers": ["paradox_hook"],
                 "overlayCount": 1,
                 "chapterBannerPosition": "top-center",
-                "chapterBannerDurationSec": 2.5,
+                "chapterBannerDurationSec": 2.0,
                 "paradoxHookIntro": {
                     "homeTeam": def_team,
                     "awayTeam": att_team,
@@ -1066,6 +1096,12 @@ def build_golden_plate_proof_payload(
                 },
             },
         })
+        if eff_intro_text:
+            i_toks = _tokenize_caption_text(eff_intro_text)
+            if i_toks:
+                i_step = max(0.4, (intro_f / fps) - 0.15) / float(len(i_toks))
+                for ti, tok in enumerate(i_toks):
+                    subtitles.append({"text": tok, "start": round(cursor_s + ti * i_step, 3), "end": round(cursor_s + (ti + 1) * i_step, 3)})
         cursor_s += intro_f / fps
 
     # 2) Chronological 1.0x Real-Time Golden Plate Beats
@@ -1090,7 +1126,8 @@ def build_golden_plate_proof_payload(
             freeze_name = f"gp_{bid}_freeze.jpg"
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             if extract_media and vid_p.is_file():
-                _extract_sharp_freeze_jpg(vid_p, int(round(float(beat.get("freeze_at_s", p_start)) * src_fps)), assets_frames / freeze_name, window=3)
+                clean_fz_s = _find_clean_freeze_sec(vid_p, float(beat.get("freeze_at_s", p_start)))
+                _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
             video_url = None
             audio_name = f"gp_{bid}.wav"
             if extract_media and beat.get("audio_wav_path") and Path(str(beat["audio_wav_path"])).is_file():
@@ -1101,12 +1138,8 @@ def build_golden_plate_proof_payload(
             seg_f = int(round(dur_s * fps))
             freeze_f = 0
             resume_f = seg_f
-            # Attach subtle matching live archetype arrow only when peak_t_s matches beat framing
-            in_win = [
-                a for a in live_arch_pool
-                if p_start - 0.5 <= float(a.get("peak_t_s", -99.0)) <= p_start + 1.0
-            ]
-            arch_obj = min(in_win, key=lambda a: abs(float(a.get("peak_t_s", 0.0)) - p_start)) if in_win else None
+            # Never attach static screen-locked arrows/polygons on multi-second live moving beats!
+            arch_obj = None
             clip_name = f"gp_{bid}.mp4"
             freeze_url = None
             video_url = f"{asset_base_url}/clips/{clip_name}"
@@ -1118,9 +1151,13 @@ def build_golden_plate_proof_payload(
             if p_start <= t_climax_s <= p_end:
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
 
+        beat_tags = [
+            pt for pt in (beat.get("playerTags") or [])
+            if _normalize_ascii(pt.get("name") or "") not in excluded_norm
+        ]
         ov = map_golden_plate_overlays_to_beat(
             beat_type=btype,
-            player_tags=beat.get("playerTags") or [],
+            player_tags=beat_tags,
             archetype=arch_obj,
             seg_frames=seg_f,
             beat_play_start_s=p_start,
@@ -1182,11 +1219,11 @@ def build_golden_plate_proof_payload(
                 subtitles.append({"text": tok, "start": round(cursor_s + ti * step, 3), "end": round(cursor_s + (ti + 1) * step, 3)})
         cursor_s += seg_f / fps
 
-    # 3) Compact Proof Card Outro (<= 7.0s) — MUST use a unique filename so
-    # TacticalMasterclass.tsx `sanitizeAndDeduplicateSegments` never drops it!
+    # 3) Clean 3.0s Summary Proof Card Outro — unique clip URL so Remotion dedup never drops it,
+    #    empty background `comparisonRows` so zero text collides behind `debatePhase`!
     if include_outro_sec > 0:
         seg_idx += 1
-        out_f = int(round(min(7.0, float(include_outro_sec)) * fps))
+        out_f = int(round(min(3.5, float(include_outro_sec)) * fps))
         outro_clip = "gp_proof_outro.mp4"
         if extract_media:
             src_intro = assets_clips / "gp_proof_intro.mp4"
@@ -1194,8 +1231,16 @@ def build_golden_plate_proof_payload(
             if src_intro.is_file():
                 shutil.copy2(src_intro, dst_outro)
             elif vid_p.is_file():
-                _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - 6.0), min(src_dur, 6.0), 6.15, 1.0, dst_outro, fps=int(fps))
-        top_names = ", ".join(str(a.get("archetype_id", "")).replace("_", " ") for a in (gp.get("archetypes") or [])[:4])
+                _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - 3.0), min(src_dur, 3.0), 3.15, 1.0, dst_outro, fps=int(fps))
+        outro_aud_url: Optional[str] = None
+        if eff_outro_wav is not None:
+            outro_aud_name = "gp_99_outro.wav"
+            if extract_media:
+                shutil.copy2(str(eff_outro_wav), assets_audio / outro_aud_name)
+            outro_aud_url = f"{asset_base_url}/audio/director_v2/{outro_aud_name}"
+        elif extract_media:
+            outro_aud_url = f"{asset_base_url}/audio/impact.mp3"
+        top_names = " · ".join(str(a.get("archetype_id", "")).replace("_", " ") for a in (gp.get("archetypes") or [])[:4])
         segments.append({
             "id": "gp_99_outro",
             "type": "clip",
@@ -1217,10 +1262,11 @@ def build_golden_plate_proof_payload(
                 "totalBeats": total_segs,
                 "title": "GOLDEN PLATE SUMMARY",
                 "clock": "FT",
-                "narrationText": "",
+                "narrationText": eff_outro_text,
                 "playbackMode": "normal_1.0x",
                 "playbackRate": 1.0,
                 "videoUrl": f"{asset_base_url}/clips/{outro_clip}",
+                "audioUrl": outro_aud_url,
                 "freezeFrames": 0,
                 "resumeFrames": out_f,
                 "durationInFrames": out_f,
@@ -1229,20 +1275,27 @@ def build_golden_plate_proof_payload(
                 "chapterBannerPosition": "top-center",
                 "backdropDimOpacity": 0.88,
                 "statsProofCard": {
-                    "title": "GOLDEN PLATE VERIFIED ARCHETYPES",
+                    "title": "CAUSAL CHAIN VERIFIED",
                     "homeTeam": def_team,
                     "awayTeam": att_team,
                     "scoreline": f"{len(gp.get('archetypes', []))} DETECTED",
                     "seamlessEdge": True,
-                    "comparisonRows": [
-                        {"label": "ARCHETYPES", "homeValue": str(gp.get("high_confidence_count", 0)), "awayValue": str(len(gp.get("archetypes", []))), "homeNumeric": float(gp.get("high_confidence_count", 0)), "awayNumeric": float(len(gp.get("archetypes", [])))},
-                        {"label": "OVERLAYS", "homeValue": str(total_overlay_count), "awayValue": str(total_overlay_count), "homeNumeric": float(total_overlay_count), "awayNumeric": float(total_overlay_count)},
-                        {"label": "REFS EXCLUDED", "homeValue": str(gp.get("referees_excluded_count", 0)), "awayValue": "0 LEAKS", "homeNumeric": float(gp.get("referees_excluded_count", 0)), "awayNumeric": 0.0},
-                    ],
-                    "debatePhase": {"startFrame": 0, "title": "CAUSAL CHAIN VERIFIED", "question": top_names, "subtitle": "1.0x REAL-TIME · GEMINI 2.5 FLASH"},
+                    "comparisonRows": [],
+                    "debatePhase": {
+                        "startFrame": 0,
+                        "title": "CAUSAL CHAIN VERIFIED",
+                        "question": top_names,
+                        "subtitle": "1.0x REAL-TIME · GEMINI 2.5 FLASH",
+                    },
                 },
             },
         })
+        if eff_outro_text:
+            o_toks = _tokenize_caption_text(eff_outro_text)
+            if o_toks:
+                o_step = max(0.5, (out_f / fps) - 0.2) / float(len(o_toks))
+                for ti, tok in enumerate(o_toks):
+                    subtitles.append({"text": tok, "start": round(cursor_s + ti * o_step, 3), "end": round(cursor_s + (ti + 1) * o_step, 3)})
         cursor_s += out_f / fps
 
     payload: Dict[str, Any] = {
@@ -1258,6 +1311,7 @@ def build_golden_plate_proof_payload(
             "engine": "golden_plate_proof_v1",
             "director_mode": str(sc.get("director_mode") or "unknown"),
             "t_climax_s": round(t_climax_s, 2),
+            "climax_scorer": sc.get("climax_scorer"),
             "slice_duration_s": round(src_dur, 2),
             "goal_rendered_video_ts_s": goal_video_ts_s,
             "total_overlay_count": int(total_overlay_count),

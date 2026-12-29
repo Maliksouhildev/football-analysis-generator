@@ -32,7 +32,7 @@ export interface ParadoxHookIntroProps {
  * ParadoxHookIntro (Moving-Footage Lower-Third Broadcast Hook)
  *
  * Plays crisp full-bleed moving highlight/build-up footage underneath a sleek dark-glass
- * lower-third title card (<= 10.0s; ZERO static dark wall!).
+ * lower-third title card (2.0s–2.5s tight hook; ZERO static dark wall and ZERO dip-to-black!).
  */
 export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
   homeTeam,
@@ -43,13 +43,14 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
   statChips = [],
   backgroundFrameUrl,
   backgroundVideoUrl,
-  durationFrames = 270,
+  durationFrames = 72,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
 
-  const dur = Math.max(60, Math.min(Math.round(fps * 10.0), durationFrames));
-  const fadeOut = interpolate(frame, [Math.max(20, dur - 14), dur], [1, 0], {
+  const dur = Math.max(30, Math.min(Math.round(fps * 10.0), durationFrames));
+  // Fade ONLY the HUD card out at the end — NEVER dip the underlying moving video to black!
+  const hudFadeOut = interpolate(frame, [Math.max(12, dur - 8), dur], [1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
@@ -59,17 +60,18 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
     fps,
     config: { damping: 16, stiffness: 120, mass: 0.8 },
   });
-  const slideP = Math.min(1, slidePop);
-  const chipAlpha = interpolate(frame, [8, 22], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-    easing: Easing.out(Easing.cubic),
-  });
+  const slideP = Math.min(1, slidePop) * hudFadeOut;
+  const chipAlpha =
+    interpolate(frame, [6, 16], [0, 1], {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: Easing.out(Easing.cubic),
+    }) * hudFadeOut;
 
   return (
-    <AbsoluteFill style={{ overflow: 'hidden', opacity: fadeOut, zIndex: 60, pointerEvents: 'none' }}>
+    <AbsoluteFill style={{ overflow: 'hidden', zIndex: 60, pointerEvents: 'none' }}>
       {/* Crisp moving football footage full-bleed (video first; frame fallback only if missing) */}
-      <AbsoluteFill style={{ filter: 'brightness(0.92) contrast(1.04) saturate(1.06)' }}>
+      <AbsoluteFill style={{ filter: 'brightness(0.94) contrast(1.04) saturate(1.06)' }}>
         {backgroundVideoUrl ? (
           <OffthreadVideo src={backgroundVideoUrl} muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
         ) : backgroundFrameUrl ? (
@@ -80,6 +82,7 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
       {/* Subtle bottom gradient scrim ONLY behind lower-third card (top 60% pitch stays wide open!) */}
       <AbsoluteFill
         style={{
+          opacity: hudFadeOut,
           background:
             'linear-gradient(180deg, rgba(4,8,16,0.0) 0%, rgba(4,8,16,0.0) 52%, rgba(4,8,16,0.68) 78%, rgba(4,8,16,0.88) 100%)',
         }}
@@ -91,7 +94,7 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
           position: 'absolute',
           top: 26,
           left: '50%',
-          transform: `translate(-50%, ${((1 - slideP) * -14).toFixed(1)}px)`,
+          transform: `translate(-50%, ${((1 - Math.min(1, slidePop)) * -14).toFixed(1)}px)`,
           opacity: slideP,
           padding: '6px 18px',
           borderRadius: 999,
@@ -118,7 +121,7 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
           bottom: 126,
           width: '84%',
           maxWidth: 1460,
-          transform: `translate(-50%, ${((1 - slideP) * 28).toFixed(1)}px)`,
+          transform: `translate(-50%, ${((1 - Math.min(1, slidePop)) * 28).toFixed(1)}px)`,
           opacity: slideP,
           padding: '18px 28px',
           borderRadius: 16,

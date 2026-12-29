@@ -90,6 +90,7 @@ export interface ChapterTimelineSpec {
 export interface DirectorBeatSegmentData {
   beatId: string;
   beatRole?: string | null;
+  beatType?: 'live' | 'freeze' | 'outro' | string;
   beatIndex: number;
   totalBeats: number;
   title: string;
@@ -250,6 +251,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
   const hardFreezeCapF = isStructuredL3Freeze ? Math.round(fps * 7.5) : Math.round(fps * 4.5);
   const maxFreezeF = Math.min(hardFreezeCapF, Math.max(0, data.freezeFrames ?? ct?.freezeFrames ?? 0));
   const hasFreezePhase = maxFreezeF > 0 && Boolean(data.freezeFrameUrl);
+  const isLiveMovingBeat = data.beatType === 'live' && !hasFreezePhase;
   const freezeStartF = preRollF + rewindF;
   const freezeEndF = freezeStartF + (hasFreezePhase ? maxFreezeF : 0);
   const resumeStartCompF = freezeEndF;
@@ -605,8 +607,9 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           />
         )}
 
-        {/* LiveTag Pro Overlay B: Formation Bars, Sub-Units, Pressing Cages, Hatched Pockets & Arrow Grammar */}
-        {data.structureGeometry && (!hasFreezePhase || inFreeze) && (
+        {/* LiveTag Pro Overlay B: Formation Bars, Sub-Units, Pressing Cages, Hatched Pockets & Arrow Grammar
+            Strictly suppressed on live moving beats so static screen-space arrows never drift over moving grass/boards. */}
+        {data.structureGeometry && !isLiveMovingBeat && (!hasFreezePhase || inFreeze) && (
           <StructureGeometryOverlay
             {...data.structureGeometry}
             startFrame={hasFreezePhase ? freezeStartF : 0}
@@ -616,8 +619,8 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           />
         )}
 
-        {/* LiveTag Pro Overlay C: Vertical Yellow Light-Beam Spotlight Cylinder */}
-        {data.lightBeams && (data.lightBeams.beams?.length || 0) > 0 && (!hasFreezePhase || inFreeze) && (
+        {/* LiveTag Pro Overlay C: Vertical Yellow Light-Beam Spotlight Cylinder (freeze frames only) */}
+        {data.lightBeams && (data.lightBeams.beams?.length || 0) > 0 && !isLiveMovingBeat && (!hasFreezePhase || inFreeze) && (
           <LightBeamOverlay
             {...data.lightBeams}
             startFrame={hasFreezePhase ? freezeStartF : 0}

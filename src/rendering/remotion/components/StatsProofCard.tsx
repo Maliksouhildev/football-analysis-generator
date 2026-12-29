@@ -156,7 +156,8 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
         </div>
       </div>
 
-      {/* Main Two-Column Proof Layout */}
+      {/* Main Two-Column Proof Layout (hidden completely when no comparison rows or when debate card is full opacity) */}
+      {(rows.length > 0 || hasPlayerPanel) && debateP < 0.99 && (
       <div
         style={{
           width: '100%',
@@ -164,7 +165,7 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
           display: 'flex',
           gap: 28,
           alignItems: 'stretch',
-          opacity: 1 - debateP * 0.58,
+          opacity: Math.max(0, 1 - debateP),
           transform: `translateY(${((1 - Math.min(1, cardPop)) * 22).toFixed(1)}px) scale(${(1 - debateP * 0.03).toFixed(4)})`,
         }}
       >
@@ -346,26 +347,45 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
           </div>
         )}
       </div>
+      )}
 
-      {/* Seamless Binary Debate CTA Overlay (cross-fades inside the same continuous card) */}
+      {/* Seamless Binary Debate CTA Overlay (flows cleanly below Header Bar when no comparison rows exist; otherwise cross-fades cleanly) */}
       {debatePhase && debateP > 0.01 && (
         <div
-          style={{
-            position: 'absolute',
-            left: '50%',
-            top: '50%',
-            transform: `translate(-50%, ${(-50 + (1 - debateP) * 14).toFixed(1)}%) scale(${(0.95 + 0.05 * debateP).toFixed(4)})`,
-            opacity: debateP,
-            width: '78%',
-            maxWidth: 1220,
-            padding: '38px 46px',
-            borderRadius: 24,
-            background: 'rgba(8, 13, 24, 0.96)',
-            border: '2px solid rgba(250, 204, 21, 0.65)',
-            boxShadow: '0 30px 70px rgba(0,0,0,0.75), 0 0 42px rgba(250, 204, 21, 0.18)',
-            textAlign: 'center',
-            zIndex: 4,
-          }}
+          style={
+            rows.length === 0 && !hasPlayerPanel
+              ? {
+                  position: 'relative',
+                  marginTop: 8,
+                  transform: `translateY(${((1 - debateP) * 18).toFixed(1)}px) scale(${(0.95 + 0.05 * debateP).toFixed(4)})`,
+                  opacity: debateP,
+                  width: '100%',
+                  maxWidth: 1460,
+                  padding: '42px 52px',
+                  borderRadius: 24,
+                  background: 'rgba(8, 13, 24, 0.96)',
+                  border: '2px solid rgba(250, 204, 21, 0.65)',
+                  boxShadow: '0 30px 70px rgba(0,0,0,0.75), 0 0 42px rgba(250, 204, 21, 0.18)',
+                  textAlign: 'center',
+                  zIndex: 4,
+                }
+              : {
+                  position: 'absolute',
+                  left: '50%',
+                  top: '54%',
+                  transform: `translate(-50%, ${(-50 + (1 - debateP) * 14).toFixed(1)}%) scale(${(0.95 + 0.05 * debateP).toFixed(4)})`,
+                  opacity: debateP,
+                  width: '78%',
+                  maxWidth: 1220,
+                  padding: '38px 46px',
+                  borderRadius: 24,
+                  background: 'rgba(8, 13, 24, 0.96)',
+                  border: '2px solid rgba(250, 204, 21, 0.65)',
+                  boxShadow: '0 30px 70px rgba(0,0,0,0.75), 0 0 42px rgba(250, 204, 21, 0.18)',
+                  textAlign: 'center',
+                  zIndex: 4,
+                }
+          }
         >
           <div
             style={{
