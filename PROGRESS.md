@@ -695,3 +695,17 @@
 - **Verification**:
   - New `tests/test_golden_plate_director.py`: **`5/5` OK** (`27/27` OK combined across 4 suites in `10.15s`, verifying `playbackRate == 1.0`, zero spoilers, zero bias, strict live gate, `playerTag` emission, and `director_mode=gemini_2.5_flash`).
   - Live `gemini-2.5-flash` run on `output/golden_plate_mbappe88/`: **`3534` tokens**, `5` beats (`[0..6]` live `1.0x`, `6.0s` freeze `5.0s` `FALSE_9_DROP`, `[6..12]` live `1.0x`, `12.0s` freeze `5.0s` `COVER_SHADOW`, `[12..24]` live `1.0x` climax spanning `t_climax_s=20.0s`), **`5` `playerTag` events** (`Arda Güler` x2, `Bernardo Silva`, `Jude Bellingham` x2), `0` spoilers, `0` bias violations.
+
+## Golden-Plate Archetype Overlays, Hard Safety Gate & 1-Chapter Proof Render (`output/proof_ch_mbappe_88.mp4`)
+- **`vision_pipeline/fullmatch_documentary_builder.py`**:
+  - Added `map_golden_plate_overlays_to_beat()` mapping `golden_plate.json` `overlay_spec` (`pressing_cage`, `cover_shadow_cone`, `pass_vector`, `curved_arrow`, `hatched_zone`, `formation_line`, `offside_line`, `spotlight_ring`) + spoken-name `playerTags` directly into Remotion `DirectorBeatView.tsx` props (`spokenTags`, `structureGeometry`, `lightBeams`, `visualLayers`, `overlayCount`).
+  - Added `validate_golden_plate_render_gate()` Hard Pre-Render Safety Gate aborting loudly before calling Remotion on `overlay_count == 0`, live `playbackRate < 0.90`, `t_climax_s` outside slice bounds, `director_mode != "gemini_2.5_flash"`, single freeze `> 7.0s`, or `frozen_pct > 45.0%`.
+  - Added `build_golden_plate_proof_payload()` using `DEFAULT_ASSET_BASE_URL`, unique segment clip filename `gp_proof_outro.mp4` (so `TacticalMasterclass.tsx`'s `sanitizeAndDeduplicateSegments()` preserves `gp_99_outro`), and `[p_start - 0.5, p_start + 1.0]` live archetype framing alignment.
+  - Fixed empty-name `IndexError` when `involved_players[0]["name"]` is `None`.
+- **`tests/test_golden_plate_overlays_gate.py` [NEW]**: **`10/10` OK** combined with `tests/test_fullmatch_documentary_builder.py` (`0.084s`), covering all 7 overlay primitives, all 5 safety gate failure modes, real cached Mbappé payload build, and unique segment URL assertion.
+- **Final Proof Render (`output/proof_ch_mbappe_88.mp4`)**:
+  - `director_mode=gemini_2.5_flash`, `job=fd399206-f61c-47af-996d-6ea14e40cd9b`, `46.16 MB` (`1920x1080`, `30 fps`, **`48.60s`** / `1458` frames, audio `48.70s` `48kHz stereo AAC`, `max_vol=-1.0 dB`, `zero_clipping=True`), preview `6.15 MB`.
+  - Pacing: **`65.4%` moving / `34.6%` frozen**, `max_single_freeze=5.63s`, live `playbackRate=1.0` (`0.957x` micro-fit on `gp_03_live_transition`).
+  - `t_climax_s=20.0s` (`5863s` broadcast) -> rendered **`goal_ts=38.6s`** (visually verified at `t=39.0s` squared across goal for the close-range tap-in).
+  - `total_overlay_count=13` across all 7 rendered segments including `gp_99_outro` summary card (`GULER`, `OVERLOAD TO ISOLATE`, `FALSE 9 DROP` + gold beam, `COVER SHADOW` cone + gold beam + `BELLINGHAM`, `RUN IN BEHIND`, `BELLINGHAM` on tap-in).
+  - Known notes: upstream Pass 2B abstained Kylian Mbappé as `AMBIGUOUS_CLUSTER` at `86:54` (so cached `golden_plate_director_script.json` credited `Jude Bellingham` on the tap-in), and `gp_99_outro`'s `debatePhase.startFrame=0` immediately overlays comparison rows (cosmetic polish).
