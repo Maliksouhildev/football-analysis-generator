@@ -1148,27 +1148,27 @@ def map_golden_plate_overlays_to_beat(
         })
         overlay_count += 1
 
-    structure_geometry: Optional[Dict[str, Any]] = None
-    light_beams: Optional[Dict[str, Any]] = None
+    dk_falcon: Optional[Dict[str, Any]] = None
     zoom_target: Optional[Dict[str, Any]] = None
     spotlight_actors: List[Dict[str, Any]] = []
     backdrop_dim: float = 0.0
 
-    # Keep static tactical arrows, back-line chains, shaded gaps, zoom, and multi-actor spotlights
-    # STRICTLY on freeze-frame beats (never drifting over live moving footage!).
+    # DK FALCON Pitch-Grounded Neon Editorial Freeze Composition
+    # Strict 3-Color Semantic Palette: Lemon-Yellow (#EEFF41), Pure White (#FFFFFF), Crimson-Red (#FF2E2E).
+    # ZERO vertical beams, ZERO diagonally hatched polygons, ZERO dark rectangular pill boxes!
     if beat_type == "freeze" and (archetype is not None or causal_context is not None):
-        connectors: List[Dict[str, Any]] = []
-        pressing_cages: List[Dict[str, Any]] = []
-        hatched_pockets: List[Dict[str, Any]] = []
-        weak_isos: List[Dict[str, Any]] = []
+        discs: List[Dict[str, Any]] = []
+        zones: List[Dict[str, Any]] = []
+        webs: List[Dict[str, Any]] = []
         arrows: List[Dict[str, Any]] = []
-        beams_list: List[Dict[str, Any]] = []
+        radars: List[Dict[str, Any]] = []
+        tags: List[Dict[str, Any]] = []
 
-        # Staggered VO-synced timing milestones across 0% -> 58% of freeze duration
+        # Smooth staggered animation cadence across 0% -> 56% of freeze duration
         f_t1 = 4
-        f_t2 = max(14, int(round(seg_frames * 0.22)))
-        f_t3 = max(26, int(round(seg_frames * 0.38)))
-        f_t4 = max(42, int(round(seg_frames * 0.56)))
+        f_t2 = max(14, int(round(seg_frames * 0.20)))
+        f_t3 = max(25, int(round(seg_frames * 0.36)))
+        f_t4 = max(38, int(round(seg_frames * 0.52)))
 
         snap = list(freeze_snapshot_players or [])
         phase = str((causal_context or {}).get("phase") or "")
@@ -1184,24 +1184,37 @@ def map_golden_plate_overlays_to_beat(
                     return sp
             return None
 
-        # 1) LAYER 1: Connected Red Dashed Back-Line Chain from real freeze defenders (if snapshot available)
+        def _bearing_deg(from_pct: Sequence[float], to_pct: Sequence[float]) -> float:
+            dx = (float(to_pct[0]) - float(from_pct[0])) * float(src_w) / 100.0
+            dy = (float(to_pct[1]) - float(from_pct[1])) * float(src_h) / 100.0
+            return round(math.degrees(math.atan2(dy, dx)), 1)
+
+        # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") + subtle crimson GroundDiscs on defenders
         def_outfield = [p for p in snap if str(p.get("team") or "") == defend_team and not p.get("is_gk")]
         if len(def_outfield) >= 2:
-            # Select the 3–4 deepest defenders (closest to defended right goal: highest xPct) and sort top->bottom
             deepest = sorted(def_outfield, key=lambda p: -float(p["pct"][0]))[:4]
             deepest.sort(key=lambda p: float(p["pct"][1]))
             chain_pts = [p["pct"] for p in deepest]
-            connectors.append({
+            webs.append({
+                "id": "def_threat_line",
                 "pointsPct": chain_pts,
-                "color": "#EF4444",
+                "variant": "threat_link",
                 "dashed": True,
-                "label": "BAR HIGH LINE" if phase == "throughball_splits_high_line" else "BACK LINE",
                 "appearAtFrame": f_t1 + 2,
-                "drawRings": True,
             })
+            for di, dp in enumerate(deepest):
+                discs.append({
+                    "id": f"def_disc_{di}",
+                    "trackId": dp["track_id"],
+                    "xPct": dp["pct"][0],
+                    "yPct": dp["pct"][1],
+                    "variant": "threat",
+                    "appearAtFrame": f_t1 + di * 2,
+                    "radiusScale": 0.92,
+                })
             overlay_count += 1
 
-        # 2) Rich Causal Freeze Compositions (Freeze 1: 30m Through-Ball Behind High Line | Freeze 2: 1v1 Box Cut-Back Lane)
+        # 2) Rich DK FALCON Causal Freeze Compositions
         if phase == "throughball_splits_high_line" and snap:
             cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or next(
                 (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
@@ -1211,61 +1224,78 @@ def map_golden_plate_overlays_to_beat(
             mbp_sp = _find_snap_by_name("Kylian Mbappé")
             gul_sp = _find_snap_by_name((causal_context or {}).get("passer"))
 
-            # Shaded open channel behind stretched high line (ahead of Camavinga toward the right penalty area)
             if cam_sp is not None:
                 cx_p, cy_p = cam_sp["pct"]
-                gap_poly = [
-                    [round(min(92.0, cx_p + 2.0), 2), round(max(24.0, cy_p - 12.0), 2)],
-                    [round(min(94.0, cx_p + 18.0), 2), round(max(24.0, cy_p - 10.0), 2)],
-                    [round(min(94.0, cx_p + 19.0), 2), round(min(74.0, cy_p + 11.0), 2)],
-                    [round(min(92.0, cx_p + 2.0), 2), round(min(74.0, cy_p + 9.0), 2)],
+                # Rounded perspective-projected NeonZone on grass behind the high line (ZERO hatching!)
+                gap_quad = [
+                    [round(min(91.0, cx_p + 4.0), 2), round(max(24.0, cy_p - 11.0), 2)],
+                    [round(min(94.0, cx_p + 18.0), 2), round(max(24.0, cy_p - 9.5), 2)],
+                    [round(min(95.0, cx_p + 20.0), 2), round(min(74.0, cy_p + 10.5), 2)],
+                    [round(min(91.0, cx_p + 2.5), 2), round(min(74.0, cy_p + 9.0), 2)],
                 ]
-                hatched_pockets.append({
-                    "polygonPct": gap_poly,
+                zones.append({
+                    "id": "exposed_channel_zone",
+                    "quadPct": gap_quad,
                     "label": "EXPOSED CHANNEL",
-                    "strokeColor": "#FACC15",
                     "appearAtFrame": f_t2,
+                    "cornerRadiusPx": 26,
                 })
                 overlay_count += 1
 
-                # Curved gold through-ball arrow from Güler's origin (or right-midfield origin) slicing into Camavinga's stride
+                # Focus GroundDiscs + Borderless FloatingTags (ZERO vertical beams, ZERO pill boxes!)
+                discs.append({"id": "cam_focus_disc", "trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.12})
+                tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "label": "CAMAVINGA", "variant": "player", "appearAtFrame": f_t1 + 3})
+                focus_nodes = [[cx_p, cy_p]]
+
+                if mbp_sp is not None:
+                    discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.05})
+                    tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": "MBAPPÉ", "variant": "player", "appearAtFrame": f_t3 + 3})
+                    focus_nodes.append(mbp_sp["pct"])
+                    # Thin glowing lemon-yellow attacking web linking runner -> far-post threat
+                    webs.append({"id": "att_focus_web", "pointsPct": focus_nodes, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
+                    overlay_count += 1
+
+                if cub_sp is not None:
+                    # 360° VisionRadar + crimson blind-spot cone on the dilemma defender!
+                    p_origin = gul_sp["pct"] if gul_sp is not None else [max(16.0, cx_p - 26.0), min(78.0, cy_p + 12.0)]
+                    face_deg = _bearing_deg(cub_sp["pct"], p_origin)
+                    radars.append({
+                        "id": "cubarsi_dilemma_radar",
+                        "trackId": cub_sp["track_id"],
+                        "xPct": cub_sp["pct"][0],
+                        "yPct": cub_sp["pct"][1],
+                        "facingDeg": face_deg,
+                        "fovDeg": 82,
+                        "blindDeg": 120,
+                        "radiusPx": 136,
+                        "appearAtFrame": f_t2,
+                    })
+                    tags.append({"id": "cub_tag", "trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "variant": "player", "appearAtFrame": f_t2 + 2})
+                    tags.append({"id": "dilemma_callout", "xPct": round(min(90.0, cub_sp["pct"][0] + 6.5), 2), "yPct": cub_sp["pct"][1], "label": "+1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
+                    overlay_count += 2
+
+                # Sleek pure-white fading-tail through-ball pass arrow + sprint arrow
                 p_from = gul_sp["pct"] if gul_sp is not None else [max(18.0, cx_p - 26.0), min(78.0, cy_p + 14.0)]
-                p_to = [round(min(90.0, cx_p + 10.0), 2), round(cy_p, 2)]
+                p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
                 arrows.append({
+                    "id": "throughball_arrow",
                     "fromXPct": p_from[0],
                     "fromYPct": p_from[1],
                     "toXPct": p_to[0],
                     "toYPct": p_to[1],
-                    "kind": "ball_curved",
-                    "color": "#FACC15",
-                    "curveLiftPx": 44,
-                    "label": "30M THROUGH-BALL",
+                    "curveLiftPx": 38,
                     "appearAtFrame": f_t3,
                 })
-                # Dashed cyan sprint arrow for Camavinga attacking the box
                 arrows.append({
+                    "id": "runner_sprint_arrow",
                     "fromXPct": cx_p,
                     "fromYPct": cy_p,
-                    "toXPct": round(min(91.0, cx_p + 14.0), 2),
-                    "toYPct": round(max(26.0, cy_p - 4.0), 2),
-                    "kind": "run_dashed",
-                    "color": "#38BDF8",
-                    "label": "RUN IN BEHIND",
+                    "toXPct": round(min(92.0, cx_p + 15.0), 2),
+                    "toYPct": round(max(26.0, cy_p - 3.5), 2),
+                    "curveLiftPx": 0,
                     "appearAtFrame": f_t4,
                 })
-                overlay_count += 2
-
-                # Multi-actor spotlight beams (Camavinga + Cubarsí + Mbappé); suppress duplicate spotlightActors foot pills
-                beams_list.append({"xPct": cx_p, "yPct": cy_p, "trackId": cam_sp["track_id"], "label": "CAMAVINGA", "appearAtFrame": f_t1, "color": "#FACC15"})
-                spotlight_actors.append({"trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "label": "CAMAVINGA", "role": "carrier", "color": "#FACC15", "showPill": False})
-                if cub_sp is not None:
-                    beams_list.append({"xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "trackId": cub_sp["track_id"], "label": "CUBARSÍ", "appearAtFrame": f_t2, "color": "#EF4444"})
-                    spotlight_actors.append({"trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "role": "defender", "color": "#EF4444", "showPill": False})
-                if mbp_sp is not None:
-                    beams_list.append({"xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "trackId": mbp_sp["track_id"], "label": "MBAPPÉ", "appearAtFrame": f_t3, "color": "#38BDF8"})
-                    spotlight_actors.append({"trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": "MBAPPÉ", "role": "receiver", "color": "#38BDF8", "showPill": False})
-                overlay_count += len(beams_list)
-                # Focal zoom centered on the right-channel split
+                overlay_count += 3
                 zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
 
         elif phase == "box_1v1_cutback_lane" and snap:
@@ -1280,148 +1310,165 @@ def map_golden_plate_overlays_to_beat(
             if cam_sp is not None and mbp_sp is not None:
                 cx_c, cy_c = cam_sp["pct"]
                 mx_p, my_p = mbp_sp["pct"]
-                # Open central 6-yard cut-back target pocket between Mbappé and the empty goal-mouth
                 target_x = round(min(78.0, max(mx_p + 12.0, (mx_p + cx_c) * 0.54)), 2)
                 target_y = round(max(36.0, min(58.0, my_p + 2.5)), 2)
-                gap_poly = [
-                    [round(target_x - 7.5, 2), round(target_y - 7.0, 2)],
-                    [round(target_x + 7.5, 2), round(target_y - 7.0, 2)],
-                    [round(target_x + 7.5, 2), round(target_y + 7.0, 2)],
-                    [round(target_x - 7.5, 2), round(target_y + 7.0, 2)],
+                # Perspective-tapered rounded NeonZone in the 6-yard cut-back corridor (ZERO hatching!)
+                gap_quad = [
+                    [round(target_x - 6.8, 2), round(target_y - 6.8, 2)],
+                    [round(target_x + 6.8, 2), round(target_y - 6.8, 2)],
+                    [round(target_x + 8.0, 2), round(target_y + 7.2, 2)],
+                    [round(target_x - 8.0, 2), round(target_y + 7.2, 2)],
                 ]
-                hatched_pockets.append({
-                    "polygonPct": gap_poly,
-                    "label": "EMPTY 6-YARD LANE",
-                    "strokeColor": "#38BDF8",
+                zones.append({
+                    "id": "cutback_pocket_zone",
+                    "quadPct": gap_quad,
+                    "label": "OPEN 6-YARD POCKET",
                     "appearAtFrame": f_t2,
+                    "cornerRadiusPx": 24,
                 })
-                # Crisp gold cut-back pass arrow from Camavinga to the open 6-yard lane
+
+                # Ball-carrier pure-white pool (Camavinga) + luminous yellow focus disc (Mbappé)
+                discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
+                tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "label": "CAMAVINGA", "variant": "player", "appearAtFrame": f_t1 + 3})
+                discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
+                tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "label": "MBAPPÉ", "variant": "player", "appearAtFrame": f_t3 + 3})
+
+                # Dashed white sightline connecting carrier -> unmarked back-post finisher
+                webs.append({"id": "cutback_sightline", "pointsPct": [[cx_c, cy_c], [mx_p, my_p]], "variant": "sightline", "dashed": True, "appearAtFrame": f_t2 + 4})
+
+                # Dilemma defender 360° VisionRadar + crimson blind-spot behind him toward Mbappé!
+                dilemma_sp = cub_sp or gk_sp
+                if dilemma_sp is not None:
+                    d_lbl = "CUBARSÍ" if cub_sp is not None else "GARCÍA"
+                    face_deg = _bearing_deg(dilemma_sp["pct"], [cx_c, cy_c])
+                    radars.append({
+                        "id": "box_dilemma_radar",
+                        "trackId": dilemma_sp["track_id"],
+                        "xPct": dilemma_sp["pct"][0],
+                        "yPct": dilemma_sp["pct"][1],
+                        "facingDeg": face_deg,
+                        "fovDeg": 80,
+                        "blindDeg": 122,
+                        "radiusPx": 134,
+                        "appearAtFrame": f_t2,
+                    })
+                    tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
+                    tags.append({"id": "box_1v1_callout", "xPct": round(min(90.0, dilemma_sp["pct"][0] + 6.5), 2), "yPct": dilemma_sp["pct"][1], "label": "1V1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
+
+                # Sleek pure-white fading-tail cut-back pass arrow + Mbappé arrival arrow
                 arrows.append({
+                    "id": "cutback_pass_arrow",
                     "fromXPct": cx_c,
                     "fromYPct": cy_c,
                     "toXPct": target_x,
                     "toYPct": target_y,
-                    "kind": "ball_straight",
-                    "color": "#FACC15",
-                    "label": "CUT-BACK ASSIST",
+                    "curveLiftPx": 14,
                     "appearAtFrame": f_t3,
                 })
-                # Dashed cyan unmarked sprint arrow from Mbappé directly into the cut-back pocket
                 arrows.append({
+                    "id": "mbappe_arrival_arrow",
                     "fromXPct": mx_p,
                     "fromYPct": my_p,
                     "toXPct": round(target_x - 2.0, 2),
                     "toYPct": target_y,
-                    "kind": "run_dashed",
-                    "color": "#38BDF8",
-                    "label": "UNMARKED RUN",
+                    "curveLiftPx": 0,
                     "appearAtFrame": f_t4,
                 })
-                overlay_count += 3
-
-                beams_list.append({"xPct": cx_c, "yPct": cy_c, "trackId": cam_sp["track_id"], "label": "CAMAVINGA", "appearAtFrame": f_t1, "color": "#FACC15"})
-                spotlight_actors.append({"trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "label": "CAMAVINGA", "role": "carrier", "color": "#FACC15", "showPill": False})
-                if cub_sp is not None:
-                    beams_list.append({"xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "trackId": cub_sp["track_id"], "label": "CUBARSÍ", "appearAtFrame": f_t2, "color": "#EF4444"})
-                    spotlight_actors.append({"trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "role": "defender", "color": "#EF4444", "showPill": False})
-                elif gk_sp is not None:
-                    beams_list.append({"xPct": gk_sp["pct"][0], "yPct": gk_sp["pct"][1], "trackId": gk_sp["track_id"], "label": "GARCÍA", "appearAtFrame": f_t2, "color": "#EF4444"})
-                    spotlight_actors.append({"trackId": gk_sp["track_id"], "xPct": gk_sp["pct"][0], "yPct": gk_sp["pct"][1], "label": "GARCÍA", "role": "defender", "color": "#EF4444", "showPill": False})
-                beams_list.append({"xPct": mx_p, "yPct": my_p, "trackId": mbp_sp["track_id"], "label": "MBAPPÉ", "appearAtFrame": f_t3, "color": "#38BDF8"})
-                spotlight_actors.append({"trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "label": "MBAPPÉ", "role": "receiver", "color": "#38BDF8", "showPill": False})
-                overlay_count += len(beams_list)
-                # Focal zoom centered on the penalty box between Mbappé and Camavinga
+                overlay_count += 6
                 zx = round(min(76.0, max(46.0, (mx_p + cx_c) * 0.5)), 1)
                 zy = round(min(64.0, max(38.0, (my_p + cy_c) * 0.5)), 1)
                 zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.32}
 
         else:
-            # Generic archetype layered freeze (backwards-compatible with all unit test primitives + upgraded with zoom/dim/stagger!)
+            # Generic DK FALCON archetype freeze (zero hardcoding, 100% perspective-projected neon editorial!)
             spec = (archetype or {}).get("overlay_spec") or {}
             prim = str(spec.get("primitive") or "")
             lbl = str(spec.get("label") or (archetype or {}).get("archetype_id") or "").upper()
-            col = str(spec.get("color") or "#FACC15")
             pts = _archetype_coords_pct(archetype or {}, src_w, src_h)
 
             if pts:
                 if prim == "pressing_cage" and len(pts) >= 3:
-                    pressing_cages.append({"polygonPct": pts, "color": col, "label": lbl, "appearAtFrame": f_t2})
-                    overlay_count += 1
+                    webs.append({"id": "press_web", "pointsPct": pts + [pts[0]], "variant": "threat_link", "dashed": False, "appearAtFrame": f_t2})
+                    zones.append({"id": "press_zone", "quadPct": _inflate_quad_pct(pts, pad_x=4.5, pad_y=4.0), "label": lbl, "appearAtFrame": f_t2})
+                    overlay_count += 2
                 elif prim == "cover_shadow_cone" and len(pts) >= 2:
                     p0, p1 = pts[0], pts[1]
                     p2 = pts[2] if len(pts) >= 3 else [min(92.0, p1[0] + 10.0), max(12.0, p1[1] - 4.0)]
-                    hatched_pockets.append({"polygonPct": [p0, p1, p2], "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
-                    arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p2[0], "toYPct": p2[1], "kind": "ball_straight", "color": col, "label": lbl, "appearAtFrame": f_t4})
-                    overlay_count += 2
+                    radars.append({"id": "shadow_radar", "xPct": p1[0], "yPct": p1[1], "facingDeg": _bearing_deg(p1, p0), "fovDeg": 82, "blindDeg": 116, "radiusPx": 130, "appearAtFrame": f_t2})
+                    webs.append({"id": "shadow_sightline", "pointsPct": [p0, p2], "variant": "sightline", "dashed": True, "appearAtFrame": f_t3})
+                    arrows.append({"id": "shadow_pass_arrow", "fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p2[0], "toYPct": p2[1], "curveLiftPx": 0, "appearAtFrame": f_t4})
+                    overlay_count += 3
                 elif prim in ("pass_vector", "curved_arrow") and len(pts) >= 2:
                     p0, p1 = pts[0], pts[-1]
-                    kind = "ball_curved" if prim == "curved_arrow" else "ball_straight"
-                    hatched_pockets.append({"polygonPct": _inflate_quad_pct([p1], pad_x=5.0, pad_y=4.5), "label": "TARGET ZONE", "strokeColor": "#38BDF8", "appearAtFrame": f_t2})
-                    arrows.append({"fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "kind": kind, "color": col, "curveLiftPx": 44 if kind == "ball_curved" else 0, "label": lbl, "appearAtFrame": f_t4})
+                    zones.append({"id": "target_neon_zone", "quadPct": _inflate_quad_pct([p1], pad_x=5.5, pad_y=4.8), "label": lbl or "TARGET ZONE", "appearAtFrame": f_t2})
+                    arrows.append({"id": "vector_arrow", "fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "curveLiftPx": 38 if prim == "curved_arrow" else 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim in ("pass_vector", "curved_arrow"):
-                    # 1-actor pass/curve fallback without empty-grass synthetic offset: shade target pocket + spotlight actor
-                    hatched_pockets.append({"polygonPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.0), "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
-                    arrows.append({"fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": min(92.0, pts[0][0] + 10.0), "toYPct": max(14.0, pts[0][1] - 3.0), "kind": "run_dashed", "color": col, "label": lbl, "appearAtFrame": f_t4})
+                    zones.append({"id": "target_neon_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.0), "label": lbl, "appearAtFrame": f_t2})
+                    arrows.append({"id": "vector_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": min(92.0, pts[0][0] + 10.0), "toYPct": max(14.0, pts[0][1] - 3.0), "curveLiftPx": 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim == "hatched_zone":
-                    hatched_pockets.append({"polygonPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.5), "label": lbl, "strokeColor": col, "appearAtFrame": f_t2})
-                    overlay_count += 1
+                    zones.append({"id": "neon_pocket_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.2), "label": lbl, "appearAtFrame": f_t2})
+                    if len(pts) >= 2:
+                        webs.append({"id": "pocket_link", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
+                    overlay_count += 2
                 elif prim in ("formation_line", "offside_line") and len(pts) >= 2:
-                    connectors.append({"pointsPct": pts, "color": col, "dashed": True, "label": lbl, "appearAtFrame": f_t2, "drawRings": True})
-                    overlay_count += 1
+                    webs.append({"id": "formation_web", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t2})
+                    zones.append({"id": "formation_zone", "quadPct": _inflate_quad_pct(pts, pad_x=4.0, pad_y=4.0), "label": lbl, "appearAtFrame": f_t3})
+                    overlay_count += 2
                 else:
-                    weak_isos.append({"centerXPct": pts[0][0], "centerYPct": min(78.0, pts[0][1]), "radiusPx": 96, "label": lbl, "color": col, "appearAtFrame": f_t2})
-                    overlay_count += 1
+                    zones.append({"id": "iso_neon_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.5, pad_y=5.5), "label": lbl, "appearAtFrame": f_t2})
+                    if len(pts) >= 2:
+                        arrows.append({"id": "iso_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": pts[-1][0], "toYPct": pts[-1][1], "curveLiftPx": 22, "appearAtFrame": f_t3})
+                    overlay_count += 2
 
-                # Multi-actor spotlight beams (up to 3 involved players staggered across freeze)
                 inv_pl = (archetype or {}).get("involved_players") or []
-                beam_colors = ["#FACC15", "#EF4444", "#38BDF8"]
-                beam_frames = [f_t1, f_t2, f_t3]
+                disc_variants = ["focus", "threat", "focus"]
+                disc_frames = [f_t1, f_t2, f_t3]
                 for bi_idx, pt_b in enumerate(pts[:3]):
                     b_nm = str((inv_pl[bi_idx] if bi_idx < len(inv_pl) else {}).get("name") or "").strip()
                     b_lbl = b_nm.split()[-1].upper() if b_nm else None
-                    beams_list.append({
+                    discs.append({
+                        "id": f"arch_disc_{bi_idx}",
                         "xPct": pt_b[0],
                         "yPct": pt_b[1],
-                        "label": b_lbl,
-                        "appearAtFrame": beam_frames[bi_idx],
-                        "color": beam_colors[bi_idx],
+                        "variant": disc_variants[bi_idx],
+                        "appearAtFrame": disc_frames[bi_idx],
                     })
-                    spotlight_actors.append({
-                        "xPct": pt_b[0],
-                        "yPct": pt_b[1],
-                        "label": b_lbl or "",
-                        "role": "carrier" if bi_idx == 0 else ("defender" if bi_idx == 1 else "receiver"),
-                        "color": beam_colors[bi_idx],
-                        "showPill": False,
-                    })
-                overlay_count += len(beams_list)
+                    if b_lbl:
+                        tags.append({
+                            "id": f"arch_tag_{bi_idx}",
+                            "xPct": pt_b[0],
+                            "yPct": pt_b[1],
+                            "label": b_lbl,
+                            "variant": "player",
+                            "appearAtFrame": disc_frames[bi_idx] + 2,
+                        })
+                # Guarantee at least 2 ground discs for DK FALCON structural balance
+                if len(discs) < 2 and len(pts) >= 1:
+                    discs.append({"id": "arch_disc_anchor", "xPct": min(92.0, pts[0][0] + 8.0), "yPct": pts[0][1], "variant": "carrier", "appearAtFrame": f_t2})
+                overlay_count += len(discs)
                 zx = round(sum(p[0] for p in pts) / float(len(pts)), 1)
                 zy = round(sum(p[1] for p in pts) / float(len(pts)), 1)
                 zoom_target = {"xPct": max(24.0, min(76.0, zx)), "yPct": max(24.0, min(72.0, zy)), "maxScale": 1.32}
 
-        if connectors or pressing_cages or hatched_pockets or weak_isos or arrows:
-            structure_geometry = {
-                "connectors": connectors,
-                "pressingCages": pressing_cages,
-                "hatchedPockets": hatched_pockets,
-                "weakSideIsolations": weak_isos,
+        if discs or zones or webs or arrows or radars or tags:
+            dk_falcon = {
+                "discs": discs,
+                "zones": zones,
+                "webs": webs,
                 "arrows": arrows,
+                "radars": radars,
+                "tags": tags,
             }
-            visual_layers.append("structure_geometry")
-
-        if beams_list:
-            light_beams = {"beams": beams_list}
-            visual_layers.append("light_beam")
-        if spotlight_actors:
-            visual_layers.append("spotlight")
-        backdrop_dim = 0.42
+            visual_layers.append("dk_falcon_pitch")
+        backdrop_dim = 0.33  # Mild 33% grass dim preserving mowed zebra stripes
 
     return {
         "spokenTags": spoken_tags_out,
-        "structureGeometry": structure_geometry,
-        "lightBeams": light_beams,
+        "dkFalcon": dk_falcon,
+        "structureGeometry": None,  # Legacy hatched polygons & flat bars permanently discarded
+        "lightBeams": None,  # Legacy vertical yellow spotlight columns permanently discarded
         "spotlightActors": spotlight_actors,
         "zoomTarget": zoom_target,
         "backdropDimOpacity": backdrop_dim,
@@ -1503,23 +1550,28 @@ def validate_golden_plate_render_gate(
         fz_s = float(dd.get("freezeFrames", 0) or 0) / max(1.0, float(fps))
         if fz_s > 7.0 + 1e-6:
             errors.append(f"{dd.get('beatId')}: single freeze={fz_s:.2f}s > 7.0s")
-        # Gate G5: On v2 broadcast freeze beats, enforce zoom + pitch dim + layered geometry + staggered reveal
+        # Gate G5 (DK FALCON): Zero tolerance for legacy beams/hatches; verify zoom + mild grass dim + >=2 pitch primitives + >=2 discs
+        if dd.get("lightBeams"):
+            errors.append(f"{dd.get('beatId')}: DK FALCON zero-tolerance violated — legacy lightBeams must be removed")
+        if isinstance(dd.get("structureGeometry"), dict) and len((dd["structureGeometry"].get("hatchedPockets") or [])) > 0:
+            errors.append(f"{dd.get('beatId')}: DK FALCON zero-tolerance violated — legacy hatchedPockets must be removed")
         if is_v2_broadcast and dd.get("beatType") == "freeze":
             zt = dd.get("zoomTarget") or {}
             if float(zt.get("maxScale", 1.0) or 1.0) < 1.25:
                 errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze zoomTarget.maxScale < 1.25")
-            if float(dd.get("backdropDimOpacity", 0.0) or 0.0) < 0.35:
-                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze backdropDimOpacity < 0.35")
-            sg = dd.get("structureGeometry") or {}
-            active_geom_types = sum(
-                1 for k in ("connectors", "pressingCages", "hatchedPockets", "weakSideIsolations", "arrows")
-                if len(sg.get(k) or []) > 0
+            dim_val = float(dd.get("backdropDimOpacity", 0.0) or 0.0)
+            if dim_val < 0.25 or dim_val > 0.45:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze backdropDimOpacity={dim_val:.2f} outside [0.25, 0.45]")
+            dkf = dd.get("dkFalcon") or {}
+            active_dk_layers = sum(
+                1 for k in ("discs", "zones", "webs", "arrows", "radars")
+                if len(dkf.get(k) or []) > 0
             )
-            if active_geom_types < 2:
-                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze has only {active_geom_types} geometry layer(s) (< 2)")
-            beams_n = len((dd.get("lightBeams") or {}).get("beams") or [])
-            if beams_n < 2:
-                errors.append(f"{dd.get('beatId')}: Gate G5 failed — freeze spotlights only {beams_n} actor(s) (< 2)")
+            if active_dk_layers < 2:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — DK FALCON freeze has only {active_dk_layers} floor layer(s) (< 2)")
+            discs_n = len(dkf.get("discs") or [])
+            if discs_n < 2:
+                errors.append(f"{dd.get('beatId')}: Gate G5 failed — DK FALCON freeze has only {discs_n} ground disc(s) (< 2)")
 
     if total_overlays <= 0:
         errors.append("Chapter overlay_count == 0 (no rendered archetype shapes or playerTags)")
@@ -1760,6 +1812,7 @@ def build_golden_plate_proof_payload(
         freeze_snap: Optional[List[Dict[str, Any]]] = None
         cap_lift_px: int = 0
 
+        freeze_fg_cutout_url: Optional[str] = None
         if btype == "freeze":
             f_dur = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             if aud_sec > 0:
@@ -1769,6 +1822,7 @@ def build_golden_plate_proof_payload(
             resume_f = 0
             arch_obj = arch_by_id.get(str(beat.get("archetype_id") or ""))
             freeze_name = f"{asset_prefix}{bid}_freeze.jpg"
+            cutout_name = f"{asset_prefix}{bid}_fg_cutout.png"
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             clean_fz_s = float(beat.get("freeze_at_s", p_start))
             t_pr_cap = (float(causal_ctx["t_pass_release_s"]) + 0.50) if (causal_ctx and causal_ctx.get("t_pass_release_s") is not None) else None
@@ -1777,6 +1831,19 @@ def build_golden_plate_proof_payload(
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
                 cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=124)
             freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
+            if extract_media and (assets_frames / freeze_name).is_file():
+                try:
+                    from vision_pipeline.freeze_rotoscope import extract_freeze_player_cutout_png
+                    extract_freeze_player_cutout_png(
+                        freeze_jpg_path=assets_frames / freeze_name,
+                        out_png_path=assets_frames / cutout_name,
+                        snapshot_players=freeze_snap,
+                    )
+                    freeze_fg_cutout_url = f"{asset_base_url}/frames/{cutout_name}"
+                except Exception as exc:
+                    logger.warning("[Rotoscope] Could not generate freeze foreground cutout for %s: %s", bid, exc)
+            else:
+                freeze_fg_cutout_url = f"{asset_base_url}/frames/{cutout_name}"
             video_url = None
             audio_name = f"{asset_prefix}{bid}.wav"
         else:
@@ -1865,11 +1932,11 @@ def build_golden_plate_proof_payload(
             if btype == "freeze":
                 beat_sfx.append({"sfx_key": "freeze_whoosh", "time_ms": 0, "beat_id": bid})
                 beat_sfx.append({"sfx_key": "spotlight_swell", "time_ms": 140, "beat_id": bid})
-                sg_ov = ov.get("structureGeometry") or {}
+                dk_ov = ov.get("dkFalcon") or {}
                 draw_fs = sorted({
                     int(item.get("appearAtFrame", 24) or 24)
-                    for key_g in ("hatchedPockets", "arrows")
-                    for item in (sg_ov.get(key_g) or [])
+                    for key_g in ("zones", "arrows", "radars")
+                    for item in (dk_ov.get(key_g) or [])
                 })[:2]
                 for df in draw_fs:
                     beat_sfx.append({"sfx_key": "draw_tick", "time_ms": int(round((df / max(1.0, fps)) * 1000.0)), "beat_id": bid})
@@ -1919,6 +1986,7 @@ def build_golden_plate_proof_payload(
             "videoUrl": video_url,
             "preRollVideoUrl": None,
             "freezeFrameUrl": freeze_url,
+            "freezeFgCutoutUrl": freeze_fg_cutout_url,
             "preRollFrames": 0,
             "freezeFrames": freeze_f,
             "resumeFrames": resume_f,
@@ -1927,9 +1995,10 @@ def build_golden_plate_proof_payload(
             "visualLayers": ov["visualLayers"],
             "overlayCount": ov["overlayCount"],
             "spokenTags": ov["spokenTags"],
+            "dkFalcon": ov["dkFalcon"],
             "spotlightActors": ov["spotlightActors"],
-            "structureGeometry": ov["structureGeometry"],
-            "lightBeams": ov["lightBeams"],
+            "structureGeometry": None,
+            "lightBeams": None,
             "zoomTarget": ov["zoomTarget"],
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.2,

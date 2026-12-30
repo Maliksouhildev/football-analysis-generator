@@ -103,7 +103,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                     {"name": "B", "px": [600, 380]},
                     {"name": "C", "px": [520, 620]},
                 ],
-                "pressingCages",
+                "webs",
             ),
             (
                 "cover_shadow_cone",
@@ -113,7 +113,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                     {"name": "Def", "px": [1050, 670]},
                     {"name": "Rec", "px": [520, 620]},
                 ],
-                "hatchedPockets",
+                "radars",
             ),
             (
                 "pass_vector",
@@ -134,7 +134,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 "hatched_zone",
                 "freeze",
                 [{"name": "Midfielder", "px": [850, 550]}],
-                "hatchedPockets",
+                "zones",
             ),
             (
                 "formation_line",
@@ -143,13 +143,13 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                     {"name": "CB1", "px": [600, 400]},
                     {"name": "CB2", "px": [620, 620]},
                 ],
-                "connectors",
+                "webs",
             ),
             (
                 "spotlight_ring",
                 "freeze",
                 [{"name": "Pin", "px": [1100, 520]}],
-                "weakSideIsolations",
+                "zones",
             ),
         ]
 
@@ -158,7 +158,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 arch = {
                     "archetype_id": f"TEST_{prim.upper()}",
                     "involved_players": players,
-                    "overlay_spec": {"primitive": prim, "label": prim.upper(), "color": "#FACC15"},
+                    "overlay_spec": {"primitive": prim, "label": prim.upper(), "color": "#EEFF41"},
                 }
                 res = map_golden_plate_overlays_to_beat(
                     beat_type=btype,
@@ -173,18 +173,18 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 self.assertEqual(len(res["spokenTags"]), 1)
                 self.assertEqual(len(res["spokenTags"][0]["trajectory"]), 120)
                 self.assertEqual(len(res["spokenTags"][0]["visibility"]), 120)
+                # Zero tolerance: legacy beams and hatched structureGeometry never emitted!
+                self.assertIsNone(res["structureGeometry"])
+                self.assertIsNone(res["lightBeams"])
                 if btype == "freeze":
-                    self.assertIsNotNone(res["structureGeometry"])
-                    self.assertGreater(len(res["structureGeometry"][expected_key]), 0)
-                    self.assertIn("structure_geometry", res["visualLayers"])
-                    self.assertIsNotNone(res["lightBeams"])
-                    self.assertGreaterEqual(len(res["lightBeams"]["beams"]), 1)
-                    self.assertIn("light_beam", res["visualLayers"])
+                    self.assertIsNotNone(res["dkFalcon"])
+                    self.assertGreater(len(res["dkFalcon"][expected_key]), 0)
+                    self.assertGreaterEqual(len(res["dkFalcon"]["discs"]), 2)
+                    self.assertIn("dk_falcon_pitch", res["visualLayers"])
                 else:
-                    # Live moving beats render ONLY per-frame tracked player rings/pills (no static floating arrows!)
-                    self.assertIsNone(res["structureGeometry"])
-                    self.assertIsNone(res["lightBeams"])
-                    self.assertNotIn("structure_geometry", res["visualLayers"])
+                    # Live moving beats render ONLY per-frame tracked player ground discs + borderless tags
+                    self.assertIsNone(res["dkFalcon"])
+                    self.assertNotIn("dk_falcon_pitch", res["visualLayers"])
 
     def test_gate_passes_valid_payload(self) -> None:
         gate = validate_golden_plate_render_gate(_valid_base_payload(), fps=30.0)
@@ -273,9 +273,12 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 elif dd.get("beatType") == "live":
                     self.assertIsNone(dd.get("structureGeometry"), f"{seg['id']} leaked static structureGeometry on live beat!")
                     self.assertIsNone(dd.get("lightBeams"), f"{seg['id']} leaked lightBeams on live beat!")
+                    self.assertIsNone(dd.get("dkFalcon"), f"{seg['id']} leaked static dkFalcon on live beat!")
                 elif dd.get("beatType") == "freeze":
-                    self.assertIsNotNone(dd.get("structureGeometry"), f"{seg['id']} missing freeze structureGeometry!")
-                    self.assertIsNotNone(dd.get("lightBeams"), f"{seg['id']} missing freeze lightBeams!")
+                    self.assertIsNone(dd.get("structureGeometry"), f"{seg['id']} leaked legacy structureGeometry!")
+                    self.assertIsNone(dd.get("lightBeams"), f"{seg['id']} leaked legacy lightBeams!")
+                    self.assertIsNotNone(dd.get("dkFalcon"), f"{seg['id']} missing DK FALCON freeze scene!")
+                    self.assertTrue(dd.get("freezeFgCutoutUrl"), f"{seg['id']} missing freezeFgCutoutUrl!")
 
 
 if __name__ == "__main__":

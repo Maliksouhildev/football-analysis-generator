@@ -175,19 +175,24 @@ class TestAuditGatesG1toG7(unittest.TestCase):
             defend_team="BAR",
         )
         self.assertGreaterEqual(ov["zoomTarget"]["maxScale"], 1.25)
-        self.assertGreaterEqual(ov["backdropDimOpacity"], 0.35)
-        self.assertGreaterEqual(len(ov["lightBeams"]["beams"]), 3)
-        sg = ov["structureGeometry"]
-        self.assertGreaterEqual(len(sg["connectors"]), 1)
-        self.assertGreaterEqual(len(sg["hatchedPockets"]), 1)
-        self.assertGreaterEqual(len(sg["arrows"]), 2)
+        self.assertGreaterEqual(ov["backdropDimOpacity"], 0.28)
+        self.assertLessEqual(ov["backdropDimOpacity"], 0.38)
+        self.assertIsNone(ov["lightBeams"])
+        self.assertIsNone(ov["structureGeometry"])
+        dkf = ov["dkFalcon"]
+        self.assertIsNotNone(dkf)
+        self.assertGreaterEqual(len(dkf["discs"]), 3)
+        self.assertGreaterEqual(len(dkf["webs"]), 1)
+        self.assertGreaterEqual(len(dkf["zones"]), 1)
+        self.assertGreaterEqual(len(dkf["arrows"]), 2)
+        self.assertGreaterEqual(len(dkf["radars"]), 1)
         appear_frames = [
-            sg["connectors"][0]["appearAtFrame"],
-            sg["hatchedPockets"][0]["appearAtFrame"],
-            sg["arrows"][0]["appearAtFrame"],
-            sg["arrows"][1]["appearAtFrame"],
+            dkf["webs"][0]["appearAtFrame"],
+            dkf["zones"][0]["appearAtFrame"],
+            dkf["arrows"][0]["appearAtFrame"],
+            dkf["arrows"][1]["appearAtFrame"],
         ]
-        self.assertGreaterEqual(max(appear_frames) - min(appear_frames), 60)
+        self.assertGreaterEqual(max(appear_frames) - min(appear_frames), 50)
 
     # --- GATE G6 & G7: Subtitle Schema, Pronunciation Lexicon, SFX Bank & Public Hygiene Gate ---
     def test_gate_g6_g7_subtitles_hygiene_pronunciation_and_sfx(self) -> None:
