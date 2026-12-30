@@ -705,15 +705,20 @@ _BANNED_PUBLIC_DEBUG_RE = re.compile(
 )
 
 
+OUTRO_TAIL_PAD_SEC = 0.55
+
+
 def _append_kinetic_subtitle_words(
     subtitles: List[Dict[str, Any]],
     text: str,
     start_sec: float,
     span_sec: float,
+    beat_id: Optional[str] = None,
+    beat_end_ms: Optional[int] = None,
 ) -> None:
     """
     Appends word-level kinetic subtitles matching `DynamicSubtitles.tsx` exact schema:
-      `{ word: string, startMs: number, endMs: number, highlight?: boolean }`.
+      `{ word: string, startMs: number, endMs: number, highlight?: boolean, beatId?: string, beatEndMs?: number }`.
     """
     toks = _tokenize_caption_text(text)
     if not toks:
@@ -723,17 +728,25 @@ def _append_kinetic_subtitle_words(
     weights = [max(2.0, float(len(re.sub(r"[^A-Za-z0-9]", "", t)))) for t in toks]
     total_w = sum(weights) or float(len(toks))
     t_cur = float(start_sec)
+    cap_end_ms = int(beat_end_ms) if beat_end_ms is not None else int(round((float(start_sec) + eff_span) * 1000.0))
     for tok, w in zip(toks, weights):
         dur_w = eff_span * (w / total_w)
         s_ms = int(round(t_cur * 1000.0))
         e_ms = max(s_ms + 60, int(round((t_cur + dur_w) * 1000.0)))
+        if beat_end_ms is not None:
+            e_ms = min(max(s_ms + 60, cap_end_ms), e_ms)
         norm_tok = re.sub(r"[^a-z0-9\-]", "", _normalize_ascii(tok))
-        subtitles.append({
+        item: Dict[str, Any] = {
             "word": tok,
             "startMs": s_ms,
             "endMs": e_ms,
             "highlight": bool(norm_tok in _HIGHLIGHT_SUBTITLE_TOKENS),
-        })
+        }
+        if beat_id:
+            item["beatId"] = str(beat_id)
+        if beat_end_ms is not None:
+            item["beatEndMs"] = int(beat_end_ms)
+        subtitles.append(item)
         t_cur += dur_w
 
 
@@ -1669,7 +1682,7 @@ def build_golden_plate_proof_payload(
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav
-                    master_audio_wav(str(eff_intro_wav), assets_audio / intro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.2, (intro_f / fps) - 0.15))
+                    master_audio_wav(str(eff_intro_wav), assets_audio / intro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.0, (intro_f / fps) - 0.04))
                 except Exception:
                     shutil.copy2(str(eff_intro_wav), assets_audio / intro_aud_name)
             intro_aud_url = f"{asset_base_url}/audio/director_v2/{intro_aud_name}"
@@ -1722,8 +1735,15 @@ def build_golden_plate_proof_payload(
             },
         })
         if eff_intro_text:
-            eff_i_span = min((intro_f / fps) - 0.15, intro_aud_d if intro_aud_d > 0.2 else (intro_f / fps) - 0.15)
-            _append_kinetic_subtitle_words(subtitles, eff_intro_text, cursor_s, eff_i_span)
+            eff_i_span = min((intro_f / fps) - 0.10, intro_aud_d if intro_aud_d > 0.2 else (intro_f / fps) - 0.10)
+            _append_kinetic_subtitle_words(
+                subtitles,
+                eff_intro_text,
+                cursor_s,
+                eff_i_span,
+                beat_id="gp_00_intro",
+                beat_end_ms=int(round((cursor_s + intro_f / fps) * 1000.0)),
+            )
         cursor_s += intro_f / fps
 
     # 2) Chronological 1.0x Real-Time Beats with Layered Freeze Telestration & Dense Live Tracking
@@ -1779,11 +1799,41 @@ def build_golden_plate_proof_payload(
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
 
         # Compute exact word-level kinetic subtitle timings FIRST so live spokenTags trigger at exact word startMs!
+        # When time-anchored `sub_segments` exist, anchor each sub-segment's captions to its exact audio window!
         beat_sub_words: List[Dict[str, Any]] = []
-        if narr:
-            max_seg_span = max(0.5, (seg_f / fps) - 0.15)
+        seg_dur_s = seg_f / float(fps)
+        beat_end_ms_val = int(round((cursor_s + seg_dur_s) * 1000.0))
+        sub_segs = beat.get("sub_segments") if isinstance(beat.get("sub_segments"), list) else []
+        if sub_segs:
+            for si, ss in enumerate(sub_segs):
+                s_txt = str(ss.get("text") or ss.get("narration_text") or "").strip()
+                if not s_txt:
+                    continue
+                s_off = max(0.0, float(ss.get("actual_start_s", ss.get("start_s", 0.0)) or 0.0))
+                e_off = float(ss.get("actual_end_s", ss.get("end_s", s_off + 2.0)) or (s_off + 2.0))
+                e_off = min(seg_dur_s - 0.04, max(s_off + 0.45, e_off))
+                s_span = max(0.45, e_off - s_off)
+                sub_end_ms = min(beat_end_ms_val, int(round((cursor_s + e_off + 0.20) * 1000.0)))
+                _append_kinetic_subtitle_words(
+                    beat_sub_words,
+                    s_txt,
+                    cursor_s + s_off,
+                    s_span,
+                    beat_id=f"{bid}_sub{si}",
+                    beat_end_ms=sub_end_ms,
+                )
+            subtitles.extend(beat_sub_words)
+        elif narr:
+            max_seg_span = max(0.5, seg_dur_s - 0.12)
             span = min(max_seg_span, aud_sec if aud_sec > 0.2 else max_seg_span * 0.92)
-            _append_kinetic_subtitle_words(beat_sub_words, narr, cursor_s, span)
+            _append_kinetic_subtitle_words(
+                beat_sub_words,
+                narr,
+                cursor_s,
+                span,
+                beat_id=bid,
+                beat_end_ms=beat_end_ms_val,
+            )
             subtitles.extend(beat_sub_words)
 
         beat_tags = [
@@ -1834,7 +1884,7 @@ def build_golden_plate_proof_payload(
                     voice_wav=str(beat["audio_wav_path"]),
                     out_wav=assets_audio / audio_name,
                     sfx_cues=beat_sfx,
-                    target_max_duration_sec=max(1.0, (seg_f / fps) - 0.15),
+                    target_max_duration_sec=max(1.0, (seg_f / fps) - 0.04),
                 )
             except Exception as exc:
                 logger.warning("[AudioMaster] Fallback raw copy for %s: %s", bid, exc)
@@ -1903,11 +1953,20 @@ def build_golden_plate_proof_payload(
         })
         cursor_s += seg_f / fps
 
-    # 3) Clean 3.0s–4.0s Broadcast Verdict Outro (zero text collision, zero debug chrome!)
+    # 3) Clean Broadcast Verdict Outro with +0.55s safety tail padding (zero clipped final word!)
     if include_outro_sec > 0:
         seg_idx += 1
         outro_aud_d = float(sc.get("outro_audio_duration_sec") or 0.0)
-        outro_dur = max(2.5, min(6.5, float(include_outro_sec)))
+        if outro_aud_d <= 0.0 and eff_outro_wav is not None and eff_outro_wav.is_file():
+            try:
+                from vision_pipeline.audio_mastering import probe_audio_stream
+                outro_aud_d = float(probe_audio_stream(eff_outro_wav).get("duration_sec") or 0.0)
+            except Exception:
+                outro_aud_d = 0.0
+        if outro_aud_d > 0.2:
+            outro_dur = max(float(include_outro_sec), min(6.5, outro_aud_d + OUTRO_TAIL_PAD_SEC))
+        else:
+            outro_dur = max(2.5, min(6.5, float(include_outro_sec)))
         out_f = int(round(outro_dur * fps))
         outro_clip = f"{asset_prefix}proof_outro.mp4"
         if extract_media:
@@ -1923,7 +1982,7 @@ def build_golden_plate_proof_payload(
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav
-                    master_audio_wav(str(eff_outro_wav), assets_audio / outro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.5, (out_f / fps) - 0.20))
+                    master_audio_wav(str(eff_outro_wav), assets_audio / outro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.5, (out_f / fps) - 0.04))
                 except Exception:
                     shutil.copy2(str(eff_outro_wav), assets_audio / outro_aud_name)
             outro_aud_url = f"{asset_base_url}/audio/director_v2/{outro_aud_name}"
@@ -1980,8 +2039,15 @@ def build_golden_plate_proof_payload(
             },
         })
         if eff_outro_text:
-            eff_o_span = min((out_f / fps) - 0.20, outro_aud_d if outro_aud_d > 0.2 else (out_f / fps) - 0.20)
-            _append_kinetic_subtitle_words(subtitles, eff_outro_text, cursor_s, eff_o_span)
+            eff_o_span = min((out_f / fps) - 0.10, outro_aud_d if outro_aud_d > 0.2 else (out_f / fps) - 0.10)
+            _append_kinetic_subtitle_words(
+                subtitles,
+                eff_outro_text,
+                cursor_s,
+                eff_o_span,
+                beat_id="gp_99_outro",
+                beat_end_ms=int(round((cursor_s + out_f / fps) * 1000.0)),
+            )
         cursor_s += out_f / fps
 
     payload: Dict[str, Any] = {

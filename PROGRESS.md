@@ -724,3 +724,17 @@
 - **Final v2 Proof Render (`output/proof_ch_mbappe_88_v2.mp4`)**:
   - `director_mode=gemini_2.5_flash` (`7015` tokens), `job=f0e38072-34b7-4549-99ab-c4fc4c2b04cd`, `46.30 MB` (`1920x1080`, `30 fps`, **`47.47s`** / `1424` frames, audio `47.60s` `48kHz stereo AAC`, `max_vol=-1.0 dB`, `zero_clipping=True`), preview `6.52 MB`.
   - Pacing: **`62.5%` moving / `37.5%` frozen**, `max_single_freeze=6.50s`, `overlays=20`, `subtitles=122`, `goal_ts=39.37s` (visually verified ball crossing line at `39.6s`), **`0` top-left black-box frames across all gameplay (`144..1280`)**, **`0` stale `GÜLER` pills on Freeze 1**, **`0` subtitle collisions with La Liga `1–1` banner**.
+
+## Sub-Beat Event Sync, Natural Cadence (`<= 1.15x`), Zero-Bleed Captions & Universal Rest-Defense Fix v3 (`output/proof_ch_mbappe_88_v3.mp4`)
+- **`src/rendering/audio_engine.py` & `vision_pipeline/tactical_director.py`**:
+  - Added `AudioEngine.synthesize_sub_beat_track()` stitching time-anchored sub-segments (`gp_01_sub1_pre_event` + `gp_01_sub2_event_action`) into sample-accurate 48kHz stereo WAV with `30ms` fade-outs so live turnover narration lands strictly within `±0.8s` of `t_turnover_s` (eliminating 8s early desync).
+  - Enforced strict word budgets (`compute_max_words_for_duration()`, `floor(dur * 2.35)`), natural `[1.05, 1.12]` Kokoro synthesis speeds, and `find_because_spam_violations(..., max_allowed=1)` (`count("because") <= 1` per chapter) while expanding `_CAUSAL_WHY_CONNECTOR_RE` to accept natural analyst syntax (imperative two-option dilemmas, colon/em-dash pauses, `forces`, `leaves`, `traps`, `opens`, `with X behind the ball`).
+- **`vision_pipeline/audio_mastering.py`, `vision_pipeline/fullmatch_documentary_builder.py` & `src/rendering/remotion/components/DynamicSubtitles.tsx`**:
+  - Capped voice speedup strictly at `MAX_VOICE_ATEMPO = 1.15` (`compute_safe_voice_atempo()`, replacing `1.85x` chipmunk squeeze) and added zero-overlap `atrim` + `50ms` fade-out after `alimiter` in `master_audio_wav()`.
+  - Added `OUTRO_TAIL_PAD_SEC = 0.55` safety tail on `gp_99_outro`, per-sub-segment kinetic subtitle anchoring, and `beatId`/`beatEndMs` stamps on every subtitle word.
+  - Upgraded `DynamicSubtitles.tsx` (synced & bundled into `cursor-mikow-remotion:/app/build/bundle.js` with `beatEndMs` verified) to break pages on `beatId` changes or `> 850ms` pauses and hard-clamp every page at `beatEndMs - 20ms` (zero caption bleed across beat cuts).
+- **`vision_pipeline/tactical_archetypes.py`**:
+  - Fixed `_compute_rest_defense_ratio()` and `REST_DEFENSE` (#10) to trigger ONLY in settled attacking phases (`x_ball > 55m` or `x_def_line > 42m`), counting ONLY `1..4` rest defenders strictly behind `x_ball - 5m` vs `1..4` opponent outlets behind `x_ball` — never flagging `7v7` midfield buildups (`MIDFIELD_BUILDUP`) or `4v9` opponent transitions (`TRANSITION_PHASE`) as `is_exposed=True`.
+- **Verification**:
+  - **`tests/test_sync_cadence_and_logic_v3.py` [NEW]** + 8 active suites: **`51/51` pytest passed** (`7` subtests passed, `0` failures).
+  - Live `gemini-2.5-flash` (`7461` tokens, `total_because_count=0`, `0` spam/bias/spoiler violations) + Kokoro sub-beat TTS (`gp_01_sub2_event_action` `sync_err=0.30s <= 0.80s`) + Remotion render `output/proof_ch_mbappe_88_v3.mp4` (`43.53 MB`, `44.54s`, `1920x1080`, `48kHz stereo AAC`, `60.7%` moving / `39.3%` frozen, `max_freeze=5.50s`, `overlays=18`, `subtitles=76`, `rest_def=2v4`, `0` subtitle bleed across `gp_01 -> gp_02` cut verified visually).

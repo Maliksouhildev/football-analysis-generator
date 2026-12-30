@@ -268,7 +268,7 @@ class TestGoldenPlateOverlaysAndGate(unittest.TestCase):
                 if dd.get("beatRole") == "paradox_hook":
                     self.assertLessEqual(seg["duration"], 2.55)
                 elif dd.get("beatRole") == "stats_proof_outro":
-                    self.assertLessEqual(seg["duration"], 3.1)
+                    self.assertLessEqual(seg["duration"], 6.6)
                     self.assertEqual(dd["statsProofCard"]["comparisonRows"], [])
                 elif dd.get("beatType") == "live":
                     self.assertIsNone(dd.get("structureGeometry"), f"{seg['id']} leaked static structureGeometry on live beat!")

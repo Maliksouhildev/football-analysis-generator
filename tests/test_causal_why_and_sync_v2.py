@@ -60,14 +60,16 @@ class TestCausalWhyAndSyncV2(unittest.TestCase):
             frames = [
                 {
                     "sec": 5.0,
-                    "ball": {"x_m": 60.0, "y_m": 34.0},
+                    "ball": {"x_m": 68.0, "y_m": 34.0},
                     "players": [
-                        {"track_id": 1, "team": "AWA", "is_gk": False, "x_m": 58.0, "y_m": 34.0},
-                        {"track_id": 2, "team": "AWA", "is_gk": False, "x_m": 65.0, "y_m": 20.0},
-                        {"track_id": 3, "team": "AWA", "is_gk": False, "x_m": 68.0, "y_m": 46.0},
-                        {"track_id": 4, "team": "HOM", "is_gk": False, "x_m": 72.0, "y_m": 25.0},
-                        {"track_id": 5, "team": "HOM", "is_gk": False, "x_m": 73.0, "y_m": 38.0},
-                        {"track_id": 6, "team": "HOM", "is_gk": False, "x_m": 74.0, "y_m": 52.0},
+                        # 3 AWA rest defenders strictly behind x_ball - 5m (63m)
+                        {"track_id": 1, "team": "AWA", "is_gk": False, "x_m": 46.0, "y_m": 34.0},
+                        {"track_id": 2, "team": "AWA", "is_gk": False, "x_m": 48.0, "y_m": 20.0},
+                        {"track_id": 3, "team": "AWA", "is_gk": False, "x_m": 50.0, "y_m": 46.0},
+                        # 3 HOM counter-attack outlets behind x_ball (68m)
+                        {"track_id": 4, "team": "HOM", "is_gk": False, "x_m": 54.0, "y_m": 25.0},
+                        {"track_id": 5, "team": "HOM", "is_gk": False, "x_m": 58.0, "y_m": 38.0},
+                        {"track_id": 6, "team": "HOM", "is_gk": False, "x_m": 62.0, "y_m": 52.0},
                     ],
                 }
             ]
@@ -203,9 +205,9 @@ class TestCausalWhyAndSyncV2(unittest.TestCase):
                 return {
                     "narrations": {
                         "gp_01_live_buildup": "Barcelona push high in a tied late game, leaving space behind midfield for Arda Güler.",
-                        "gp_02_freeze_cause1": "Arda Güler releases early because the line sits flat, which forces Pau Cubarsí into a dilemma over Eduardo Camavinga.",
-                        "gp_03_live_transition": "Fresh-legged Eduardo Camavinga outpaces Pau Cubarsí because his legs are fresher after eighty-seven minutes.",
-                        "gp_04_freeze_cause2": "Eduardo Camavinga isolates Pau Cubarsí 1v1, which forces the defender to step and leaves Kylian Mbappé open centrally.",
+                        "gp_02_freeze_cause1": "Arda Güler releases early — the flat line forces Pau Cubarsí into a dilemma over Eduardo Camavinga.",
+                        "gp_03_live_transition": "Fresh-legged Eduardo Camavinga outpaces Pau Cubarsí with fresher legs after eighty-seven minutes.",
+                        "gp_04_freeze_cause2": "Eduardo Camavinga isolates Pau Cubarsí 1v1, forcing the defender to step and leaving Kylian Mbappé open centrally.",
                         "gp_05_live_climax": "Because the central lane is vacated, Kylian Mbappé arrives cleanly to convert the close-range tap-in.",
                     }
                 }

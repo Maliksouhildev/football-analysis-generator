@@ -313,6 +313,174 @@ class AudioEngine:
 
         return self.get_audio_duration(out_p)
 
+    def synthesize_sub_beat_track(
+        self,
+        sub_segments: List[Dict[str, Any]],
+        output_path: Union[str, Path],
+        beat_duration_s: float,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        max_silence_s: float = 1.2,
+        synth_fn: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        Synthesizes time-anchored sub-segments of a live build-up beat and stitches them
+        into ONE sample-accurate 48kHz stereo WAV:
+          - Pre-event sub-segment (`0.0s .. t_turnover - 0.5s`) plays during visible circulation.
+          - Event sub-segment (`t_turnover - 0.3s .. t_end`) lands strictly within `±0.8s` of
+            `event_anchor_s` (NEVER dumping the turnover sentence at `t=0.0s`!).
+          - Zero overlap between adjacent sub-segments, `atempo <= 1.15x`, and minimizes
+            internal dead silence (`<= max_silence_s` when text fills the budget).
+        """
+        import numpy as np
+        import wave
+
+        sr = 48000
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        eff_speed = max(1.05, min(1.12, float(speed if speed is not None else self.speed)))
+        eff_beat_dur = max(0.5, float(beat_duration_s))
+
+        raw_clips: List[Tuple[Dict[str, Any], np.ndarray, float]] = []
+        for idx, sub in enumerate(sub_segments or []):
+            sub_txt = str(sub.get("tts_text") or sub.get("text") or sub.get("narration_text") or "").strip()
+            if not sub_txt:
+                continue
+            sub_wav = out_p.with_name(f"_sub_{idx}_{out_p.name}")
+            if synth_fn is not None:
+                dur = float(synth_fn(sub_txt, sub_wav))
+            else:
+                dur = float(self.synthesize_commentary_clip(sub_txt, sub_wav, voice=voice, speed=eff_speed, response_format="wav"))
+            # Read 48kHz stereo int16 PCM samples
+            arr = self._read_pcm48k_stereo(sub_wav, sr=sr)
+            sub_wav.unlink(missing_ok=True)
+            actual_dur = len(arr) / float(sr) if len(arr) > 0 else max(0.2, dur)
+            raw_clips.append((dict(sub), arr, actual_dur))
+
+        if not raw_clips:
+            self._generate_fallback_wav(" ", out_p)
+            return {"wav_path": str(out_p), "duration_sec": 0.0, "max_internal_silence_s": 0.0, "sub_segments": []}
+
+        # Compute non-overlapping, event-anchored start times:
+        # Place event-anchored segments first (anchored to target start_s within ±0.8s of event_anchor_s),
+        # then position preceding segments to end cleanly right before the next segment (<= 1.2s gap!).
+        placements: List[List[float]] = []
+        for sub, _arr, dur in raw_clips:
+            s0 = max(0.0, float(sub.get("start_s", 0.0)))
+            e0 = min(eff_beat_dur, s0 + dur)
+            placements.append([s0, e0, dur])
+
+        # Adjust gaps between consecutive sub-segments so:
+        # 1) Never overlap (`prev_end <= next_start - 0.10`)
+        # 2) Never leave > max_silence_s dead gap before an event-anchored segment if shifting
+        #    the earlier segment's start forward by <= 1.0s closes it cleanly
+        for i in range(len(placements) - 1):
+            cur_s, cur_e, cur_d = placements[i]
+            nxt_s, nxt_e, nxt_d = placements[i + 1]
+            # Close excessive internal gap (> max_silence_s) by nudging cur forward if room exists
+            gap = nxt_s - cur_e
+            if gap > max_silence_s:
+                target_cur_s = max(cur_s, nxt_s - cur_d - min(0.6, max_silence_s * 0.5))
+                # Don't push pre-event start past 1.2s from beat start so intro doesn't feel silent
+                cur_s = min(target_cur_s, cur_s + 1.15)
+                cur_e = min(nxt_s - 0.10, cur_s + cur_d)
+                placements[i] = [cur_s, cur_e, cur_d]
+            # Enforce strict zero overlap before next sub-segment starts
+            if placements[i][1] > nxt_s - 0.08:
+                placements[i][1] = max(placements[i][0] + 0.25, nxt_s - 0.08)
+
+        # Ensure final sub-segment ends inside beat_duration_s
+        if placements[-1][1] > eff_beat_dur - 0.04:
+            placements[-1][1] = max(placements[-1][0] + 0.25, eff_beat_dur - 0.04)
+
+        total_samples = max(int(round(eff_beat_dur * sr)), int(round(placements[-1][1] * sr)))
+        canvas = np.zeros((total_samples, 2), dtype=np.float32)
+
+        timed_subs: List[Dict[str, Any]] = []
+        for idx, ((sub, arr, raw_dur), (s0, e0, _d)) in enumerate(zip(raw_clips, placements)):
+            start_i = max(0, int(round(s0 * sr)))
+            max_len = max(1, int(round((e0 - s0) * sr)))
+            seg_arr = arr[:max_len].astype(np.float32)
+            # Apply smooth 30ms fade-out at segment boundary so zero clicks occur on trims
+            fade_n = min(int(0.03 * sr), len(seg_arr) // 3)
+            if fade_n > 1:
+                ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
+                seg_arr[-fade_n:] *= ramp
+            end_i = min(total_samples, start_i + len(seg_arr))
+            if end_i > start_i:
+                canvas[start_i:end_i] += seg_arr[: end_i - start_i]
+            act_end = end_i / float(sr)
+            ev_anchor = sub.get("event_anchor_s")
+            timed_subs.append({
+                **sub,
+                "actual_start_s": round(s0, 3),
+                "actual_end_s": round(act_end, 3),
+                "wav_duration_sec": round(raw_dur, 3),
+                "event_sync_err_s": round(abs(s0 - float(ev_anchor)), 3) if ev_anchor is not None else 0.0,
+            })
+
+        # Compute max internal silence gap across the live beat
+        gaps: List[float] = []
+        if timed_subs:
+            gaps.append(max(0.0, timed_subs[0]["actual_start_s"]))
+            for j in range(len(timed_subs) - 1):
+                gaps.append(max(0.0, timed_subs[j + 1]["actual_start_s"] - timed_subs[j]["actual_end_s"]))
+            gaps.append(max(0.0, eff_beat_dur - timed_subs[-1]["actual_end_s"]))
+        max_sil = max(gaps) if gaps else 0.0
+
+        pcm16 = np.clip(canvas, -32767.0, 32767.0).astype(np.int16)
+        with wave.open(str(out_p), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
+
+        return {
+            "wav_path": str(out_p),
+            "duration_sec": round(total_samples / float(sr), 3),
+            "max_internal_silence_s": round(max_sil, 3),
+            "sub_segments": timed_subs,
+        }
+
+    @staticmethod
+    def _read_pcm48k_stereo(wav_path: Path, sr: int = 48000):
+        import numpy as np
+        import wave
+
+        p = Path(wav_path)
+        if not p.is_file():
+            return np.zeros((0, 2), dtype=np.int16)
+        try:
+            with wave.open(str(p), "rb") as wf:
+                ch = wf.getnchannels()
+                rate = wf.getframerate()
+                sw = wf.getsampwidth()
+                raw = wf.readframes(wf.getnframes())
+            if sw == 2 and rate == sr and ch in (1, 2):
+                arr = np.frombuffer(raw, dtype=np.int16)
+                if ch == 1:
+                    return np.column_stack([arr, arr])
+                return arr.reshape(-1, 2)
+        except Exception:
+            pass
+        # Resample via ffmpeg to 48kHz stereo PCM16
+        tmp = p.with_name(f"_rs48_{p.name}")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(p), "-ar", str(sr), "-ac", "2", "-c:a", "pcm_s16le", str(tmp)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+            )
+            with wave.open(str(tmp), "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+            tmp.unlink(missing_ok=True)
+            return np.frombuffer(raw, dtype=np.int16).reshape(-1, 2)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            return np.zeros((0, 2), dtype=np.int16)
+
     def synthesize_3beat_commentary(
         self,
         beats: Dict[str, Any],

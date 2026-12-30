@@ -35,6 +35,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LEXICON_PATH = REPO_ROOT / "configs" / "pronunciation_overrides.json"
 DEFAULT_SFX_DIR = REPO_ROOT / "output" / "sfx"
 BROADCAST_SAMPLE_RATE = 48000
+MAX_VOICE_ATEMPO = 1.15
+
+
+def compute_safe_voice_atempo(
+    in_dur_sec: float,
+    target_max_sec: Optional[float],
+    max_atempo: float = MAX_VOICE_ATEMPO,
+) -> float:
+    """
+    Computes a natural voice speedup factor strictly capped at `MAX_VOICE_ATEMPO` (1.15x).
+    Never squeezes audio to chipmunk speeds (1.35x–1.85x); any remaining overflow is
+    handled cleanly via word-budgeting + smooth end-trimming rather than pitch-warping.
+    """
+    if target_max_sec is None or float(target_max_sec) <= 0.5 or float(in_dur_sec) <= 0.0:
+        return 1.0
+    if float(in_dur_sec) <= float(target_max_sec):
+        return 1.0
+    cap = min(MAX_VOICE_ATEMPO, max(1.0, float(max_atempo)))
+    return min(cap, float(in_dur_sec) / float(target_max_sec))
 
 
 def load_pronunciation_lexicon(lexicon_path: Optional[Path | str] = None) -> Dict[str, str]:
@@ -298,18 +317,17 @@ def _build_ffmpeg_sfx_loudnorm_filter(
     true_peak_db: float = -1.5,
     lra: float = 11.0,
     voice_atempo: float = 1.0,
+    trim_max_sec: Optional[float] = None,
 ) -> str:
-    """Builds an FFmpeg filter_complex string mixing timed SFX onto input 0:a and applying -14 LUFS loudnorm."""
+    """
+    Builds an FFmpeg filter_complex string mixing timed SFX onto input 0:a, applying
+    -14 LUFS loudnorm, capping voice `atempo <= 1.15x`, and optionally applying a
+    strict zero-overlap end-trim + 50ms fade-out so adjacent beats never double-start.
+    """
     tempo_chain = ""
-    if voice_atempo > 1.02:
-        # Chain atempo filters cleanly if > 1.5 (each filter supports 0.5..2.0)
-        rem = min(1.85, float(voice_atempo))
-        t_parts: List[str] = []
-        while rem > 1.45:
-            t_parts.append("atempo=1.45")
-            rem /= 1.45
-        t_parts.append(f"atempo={rem:.4f}")
-        tempo_chain = "," + ",".join(t_parts)
+    if voice_atempo > 1.01:
+        rem = min(MAX_VOICE_ATEMPO, float(voice_atempo))
+        tempo_chain = f",atempo={rem:.4f}"
     parts: List[str] = [
         f"[0:a]aresample={BROADCAST_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo{tempo_chain}[voice]"
     ]
@@ -330,10 +348,17 @@ def _build_ffmpeg_sfx_loudnorm_filter(
     else:
         in_norm = "[voice]"
 
+    trim_chain = ""
+    if trim_max_sec is not None and float(trim_max_sec) > 0.25:
+        tmax = float(trim_max_sec)
+        fade_d = min(0.05, tmax * 0.2)
+        fade_st = max(0.0, tmax - fade_d)
+        trim_chain = f",atrim=0:{tmax:.4f},asetpts=PTS-STARTPTS,afade=t=out:st={fade_st:.4f}:d={fade_d:.4f}"
+
     parts.append(
         f"{in_norm}loudnorm=I={target_lufs:.1f}:TP={true_peak_db:.1f}:LRA={lra:.1f},"
         f"alimiter=limit=0.95:attack=3:release=40,aresample={BROADCAST_SAMPLE_RATE},"
-        f"aformat=channel_layouts=stereo[aout]"
+        f"aformat=channel_layouts=stereo{trim_chain}[aout]"
     )
     return ";".join(parts)
 
@@ -361,8 +386,7 @@ def master_audio_wav(
         try:
             pr_in = probe_audio_stream(voice_p)
             in_dur = float(pr_in.get("duration_sec") or 0.0)
-            if in_dur > float(target_max_duration_sec):
-                voice_atempo = min(1.85, in_dur / float(target_max_duration_sec))
+            voice_atempo = compute_safe_voice_atempo(in_dur, float(target_max_duration_sec))
         except Exception:
             voice_atempo = 1.0
 
@@ -379,6 +403,7 @@ def master_audio_wav(
         true_peak_db=true_peak_db,
         lra=lra,
         voice_atempo=voice_atempo,
+        trim_max_sec=target_max_duration_sec,
     )
     cmd = [ffmpeg, "-y", "-i", str(voice_p)]
     for sp, _ in sfx_inputs:

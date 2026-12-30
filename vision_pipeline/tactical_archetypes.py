@@ -549,13 +549,19 @@ def _detect_defensive_blocks_and_pressing(
                     pair_close_counts[key] = pair_close_counts.get(key, 0) + 1
                     pair_disps.setdefault(key, []).append(dxy)
 
-        # 10: REST_DEFENSE (attacking defenders protecting behind ball when ball_x >= 58m)
-        if ball is not None and float(ball["x_m"]) >= 58.0 and atts:
+        # 10: REST_DEFENSE (ONLY during a settled attacking phase: x_ball > 55m OR attacking x_def_line > 42m)
+        # Counts ONLY attacking-team defenders strictly behind x_ball - 5m vs <= 4 opponent counter-outlets behind x_ball.
+        # Never flags a crowded midfield buildup (>= 5 defenders behind ball, e.g., 7v7) OR an opponent transition
+        # (>= 5 opponents caught behind the ball, e.g., 4v9) as EXPOSED rest defense.
+        if ball is not None and atts:
             bx = float(ball["x_m"])
-            rest_defs = [a for a in atts if float(a["x_m"]) <= bx - 8.0]
-            opp_outlets = [d for d in defs if float(d["x_m"]) <= bx - 4.0]
-            if rest_defs:
-                rest_samples.append((t_s, len(rest_defs), len(opp_outlets), rest_defs))
+            att_xs_sorted = sorted(float(a["x_m"]) for a in atts)
+            x_def_line = att_xs_sorted[min(1, len(att_xs_sorted) - 1)]
+            if bx > 55.0 or x_def_line > 42.0:
+                rest_defs = [a for a in atts if float(a["x_m"]) < bx - 5.0]
+                opp_outlets = [d for d in defs if float(d["x_m"]) < bx]
+                if rest_defs and len(rest_defs) <= 4 and len(opp_outlets) <= 4:
+                    rest_samples.append((t_s, len(rest_defs), len(opp_outlets), rest_defs))
 
     # Emit consolidated detections
     if low_hits:
@@ -656,12 +662,12 @@ def _detect_defensive_blocks_and_pressing(
             sub_tag=scheme,
         ))
 
-    # 10: REST_DEFENSE
+    # 10: REST_DEFENSE (only emitted when attacking phase has genuine <= 4 rest defenders)
     if rest_samples:
         best = min(rest_samples, key=lambda x: (x[1] - x[2], -x[1]))
         t_pk, n_rest, n_out, rps = best
         balance = n_rest - n_out
-        sub = "EXPOSED" if balance <= 0 else "SECURE"
+        sub = "EXPOSED" if (n_rest <= 4 and n_out >= 1 and balance <= 0) else "SECURE"
         out.append(_make_detection(
             "REST_DEFENSE", "defensive_blocks",
             rest_samples[0][0], rest_samples[-1][0], t_pk,
@@ -1272,14 +1278,16 @@ def _compute_rest_defense_ratio(
     defend_team: str,
 ) -> Dict[str, Any]:
     """
-    Computes `rest_defense_ratio` (defenders goal-side of ball vs attacking outlets high)
-    from 105m x 68m projected frames where `attack_team` ALWAYS attacks toward `+X` (`x=105m`).
-    Samples genuine midfield/transition frames (before the ball enters the 6-yard box) so the
-    ratio reflects real structural rest defense (e.g., `3v3`, `4v3`, `3v4`) rather than a
-    post-throughball `0v1` edge frame.
+    Universal rest-defense analyzer over 105m x 68m projected frames (attack toward `+X`):
+      - ONLY flags `REST_DEFENSE` when the attacking team is genuinely in an attacking phase:
+        `x_ball > 55m` OR attacking defensive line `x_def_line > 42m`.
+      - Counts ONLY rest defenders strictly behind `x_ball - 5m` (`x_m < x_ball - 5.0`)
+        vs. opponent counter-attacking outlets behind `x_ball` (`x_m < x_ball`).
+      - NEVER reports a crowded/balanced midfield buildup (e.g., `7v7` or `>= 5` defenders
+        behind the ball, or `x_ball <= 55m` & `x_def_line <= 42m`) as `"is_exposed": True`.
     """
-    samples: List[Tuple[float, int, int]] = []
-    fallback_samples: List[Tuple[float, int, int]] = []
+    att_phase_samples: List[Tuple[float, int, int, float, float]] = []
+    midfield_samples: List[Tuple[float, int, int, float, float]] = []
     for fr in frames:
         ball = fr.get("ball")
         ps = fr.get("players") or []
@@ -1288,40 +1296,72 @@ def _compute_rest_defense_ratio(
         if not atts or not defs:
             continue
         bx = float(ball["x_m"]) if isinstance(ball, dict) and ball.get("x_m") is not None else float(np.median([float(a["x_m"]) for a in atts]))
-        # Defending team protects x=105m -> goal-side defenders behind the ball sit at x_m >= bx - 4.0
-        defs_behind = sum(1 for d in defs if float(d["x_m"]) >= bx - 4.0)
-        # Attacking outlets high: attackers positioned in or ahead of the ball's line (x_m >= bx - 5.0)
-        atts_high = sum(1 for a in atts if float(a["x_m"]) >= bx - 5.0)
+        att_xs_sorted = sorted(float(a["x_m"]) for a in atts)
+        # 2nd-deepest attacking outfielder represents the attacking team's rest-defense line
+        x_def_line = att_xs_sorted[min(1, len(att_xs_sorted) - 1)]
+        rest_defs = sum(1 for a in atts if float(a["x_m"]) < bx - 5.0)
+        opp_outlets = sum(1 for d in defs if float(d["x_m"]) < bx)
         t_s = float(fr.get("sec", 0.0))
-        if defs_behind >= 1 and atts_high >= 1:
-            fallback_samples.append((t_s, defs_behind, atts_high))
-            # Genuine rest-defense transition window: ball in midfield/approach zone & multiple defenders visible
-            if 20.0 <= bx <= 82.0 and len(defs) >= 3 and len(atts) >= 3 and defs_behind >= 2:
-                samples.append((t_s, defs_behind, atts_high))
 
-    pool = samples or fallback_samples
-    if not pool:
+        in_attacking_phase = (bx > 55.0) or (x_def_line > 42.0)
+        if in_attacking_phase and rest_defs >= 1:
+            att_phase_samples.append((t_s, rest_defs, opp_outlets, bx, x_def_line))
+        else:
+            midfield_samples.append((t_s, max(rest_defs, len(atts)), max(opp_outlets, len(defs)), bx, x_def_line))
+
+    if not att_phase_samples:
+        if midfield_samples:
+            m = midfield_samples[len(midfield_samples) // 2]
+            return {
+                "defenders_behind_ball": int(m[1]),
+                "opponent_outlets_behind_ball": int(m[2]),
+                "attacking_outlets_high": int(m[2]),
+                "ratio_str": f"{int(m[1])}v{int(m[2])}",
+                "numeric_ratio": round(m[1] / max(1.0, float(m[2])), 2),
+                "in_attacking_phase": False,
+                "is_exposed": False,
+                "status": "MIDFIELD_BUILDUP",
+                "x_ball_m": round(float(m[3]), 1),
+                "x_def_line_m": round(float(m[4]), 1),
+                "sample_t_s": round(float(m[0]), 2),
+            }
         return {
             "defenders_behind_ball": 0,
+            "opponent_outlets_behind_ball": 0,
             "attacking_outlets_high": 0,
             "ratio_str": "0v0",
             "numeric_ratio": 1.0,
+            "in_attacking_phase": False,
             "is_exposed": False,
+            "status": "MIDFIELD_BUILDUP",
+            "x_ball_m": None,
+            "x_def_line_m": None,
             "sample_t_s": None,
         }
 
-    # Evaluate the transition / pre-climax window (most exposed structural balance before final shot)
-    mid_slice = pool[len(pool) // 4 :] or pool
-    worst = min(mid_slice, key=lambda s: (s[1] / max(1.0, float(s[2])), -s[2]))
+    # Prefer genuine settled attacking-phase samples (<= 4 rest defenders AND <= 4 opponent outlets).
+    # If >= 5 opponents are behind x_ball (e.g. 4v9), the opponent was just caught high in transition — NOT exposed rest defense!
+    true_rest = [s for s in att_phase_samples if s[1] <= 4 and s[2] <= 4]
+    pool = true_rest or att_phase_samples
+    worst = min(pool, key=lambda s: (s[1] - s[2], s[1] / max(1.0, float(s[2])), -s[2]))
     def_n = int(worst[1])
-    att_n = int(worst[2])
-    ratio_val = round(def_n / max(1.0, float(att_n)), 2)
+    out_n = int(worst[2])
+    ratio_val = round(def_n / max(1.0, float(out_n)), 2) if out_n > 0 else float(def_n)
+    # Never report crowded >= 5 defender buildup (e.g., 7v7) or >= 5 opponent transition (4v9) as exposed rest defense!
+    is_transition_caught_high = out_n >= 5
+    is_exposed = bool((not is_transition_caught_high) and def_n <= 4 and out_n >= 1 and def_n <= out_n)
+    status = "TRANSITION_PHASE" if is_transition_caught_high else ("EXPOSED" if is_exposed else "SECURE")
     return {
         "defenders_behind_ball": def_n,
-        "attacking_outlets_high": att_n,
-        "ratio_str": f"{def_n}v{att_n}",
+        "opponent_outlets_behind_ball": out_n,
+        "attacking_outlets_high": out_n,
+        "ratio_str": f"{def_n}v{out_n}",
         "numeric_ratio": ratio_val,
-        "is_exposed": bool(def_n <= att_n),
+        "in_attacking_phase": True,
+        "is_exposed": is_exposed,
+        "status": status,
+        "x_ball_m": round(float(worst[3]), 1),
+        "x_def_line_m": round(float(worst[4]), 1),
         "sample_t_s": round(float(worst[0]), 2),
     }
 

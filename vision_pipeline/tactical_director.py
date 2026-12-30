@@ -199,6 +199,7 @@ def find_filler_violations(text: str) -> List[str]:
 
 
 _CAUSAL_WHY_CONNECTOR_RE = re.compile(
+    r"(?:"
     r"\b("
     r"because|"
     r"which\s+forces?|"
@@ -212,6 +213,7 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"allowing|"
     r"allows?|"
     r"opening|"
+    r"opens?|"
     r"since|"
     r"meaning|"
     r"as\s+a\s+result|"
@@ -225,10 +227,37 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"exploiting|"
     r"exploits?|"
     r"outpacing|"
-    r"outpaces?"
-    r")\b",
+    r"outpaces?|"
+    r"costing|"
+    r"costs?|"
+    r"fresh\s+legs|"
+    r"tired\s+legs|"
+    r"yet|"
+    r"instead|"
+    r"dilemma|"
+    r"impossible\s+1v1|"
+    r"faces\s+a\s+(?:choice|1v1|test|problem)|"
+    r"caught\s+(?:high|out|flat|narrow)|"
+    r"vacated|"
+    r"unmarked|"
+    r"isolated|"
+    r"outnumbered|"
+    r"outpaces?|"
+    r"punish(?:es|ing)?|"
+    r"exploit(?:s|ing)?|"
+    r"splits?\s+the\s+line|"
+    r"breaks?\s+the\s+line|"
+    r"tied\s+(?:match|game|late)|"
+    r"level\s+late"
+    r")\b"
+    r"|\b(?:step|hold|cover|drop|track|close|stay|press|block|follow|commit|mark|challenge|protect|defend)\b[^.!?;]{2,48}\bor\b"
+    r"|with\s+\w+(?:\s+\w+){0,3}\s+behind\s+the\s+ball"
+    r"|[:—]\s+\w+"
+    r")",
     re.IGNORECASE,
 )
+
+_BECAUSE_WORD_RE = re.compile(r"\bbecause\b", re.IGNORECASE)
 
 _BANNED_EMOTIONAL_OR_FAKE_COMPLEXITY_PATTERNS = [
     re.compile(r"\blost\s+hope\b", re.I),
@@ -246,16 +275,39 @@ _BANNED_EMOTIONAL_OR_FAKE_COMPLEXITY_PATTERNS = [
 ]
 
 
+def compute_max_words_for_duration(duration_s: float, wps: float = 2.35) -> int:
+    """Strict natural cadence word budget (`floor(duration_s * 2.35)`) for 1.05x–1.12x Kokoro TTS."""
+    return max(4, int(math.floor(max(0.5, float(duration_s)) * float(wps))))
+
+
 def find_play_by_play_violations(text: str) -> List[str]:
     """
-    Causal WHY Gate: rejects pure play-by-play lines that only describe what the viewer sees
-    without an explicit causal connector (`because`, `which forces`, `leaving`, `so`, etc.).
+    Causal WHY Gate: rejects pure play-by-play lines that only describe what the viewer sees.
+    Accepts natural analyst phrasing (contrast, colon/em-dash dilemmas, `forces`, `leaves`,
+    `traps`, `opens`, `with X behind the ball`, `fresh legs`, etc.) rather than forcing `'because'`.
     """
     cleaned = str(text or "").strip()
     if not cleaned:
         return ["empty_narration_missing_causal_connector"]
     if _CAUSAL_WHY_CONNECTOR_RE.search(cleaned) is None:
         return ["pure_play_by_play_missing_causal_connector"]
+    return []
+
+
+def find_because_spam_violations(
+    texts_or_beats: Sequence[Any],
+    max_allowed: int = 1,
+) -> List[str]:
+    """Natural Analyst Voice Gate: forbids using `'because'` more than `max_allowed` (1) time across a chapter."""
+    count = 0
+    for item in (texts_or_beats or []):
+        if isinstance(item, dict):
+            txt = str(item.get("narration_text") or item.get("text") or "")
+        else:
+            txt = str(item or "")
+        count += len(_BECAUSE_WORD_RE.findall(txt))
+    if count > int(max_allowed):
+        return [f"because_spam: used {count} times across chapter (max {int(max_allowed)})"]
     return []
 
 
@@ -714,9 +766,21 @@ def validate_golden_plate_director_script(
         if emo_hits:
             errs.append(f"{bid}: emotional_or_fake_complexity={emo_hits}")
         if enforce_why:
-            pbp_hits = find_play_by_play_violations(nt)
+            b_dur_v = float(b.get("freeze_duration_s", 5.0)) if btype == "freeze" else max(0.0, p_end - p_start)
+            needs_why_v = (btype == "freeze") or (b_dur_v >= 6.0)
+            pbp_hits = find_play_by_play_violations(nt) if needs_why_v else []
             if pbp_hits:
                 errs.append(f"{bid}: play_by_play_without_why={pbp_hits}")
+            # Verify sub-beat event alignment (±0.8s of event_anchor_s) when present
+            for sub in (b.get("sub_segments") or []):
+                ev_a = sub.get("event_anchor_s")
+                if ev_a is not None and float(ev_a) > 0.0:
+                    s_start = float(sub.get("actual_start_s", sub.get("start_s", 0.0)))
+                    if abs(s_start - float(ev_a)) > 0.80 + 1e-6:
+                        errs.append(
+                            f"{bid}/{sub.get('sub_id')}: event sync error {abs(s_start - float(ev_a)):.2f}s > 0.80s "
+                            f"(start={s_start:.2f}s vs anchor={float(ev_a):.2f}s)"
+                        )
         spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax)
         if spoiler_hits:
             errs.append(f"{bid}: premature_climax_spoiler={spoiler_hits} (play_end_s={p_end:.2f} < t_climax_s={t_climax:.2f})")
@@ -729,6 +793,8 @@ def validate_golden_plate_director_script(
         tv = find_textbook_definition_violations(nt)
         if tv:
             errs.append(f"{bid}: textbook_definition={tv}")
+
+    errs.extend(find_because_spam_violations(beats, max_allowed=1))
 
     if not has_aligned_climax:
         errs.append(f"No live climax beat aligned within ±1.5s of t_climax_s={t_climax:.2f}")
@@ -2166,19 +2232,45 @@ def synthesize_storyboard_audio(
     total_sec = 0.0
     for idx, beat in enumerate(sb.get("beats", []), 1):
         wav_p = out_dir / f"{beat['beat_id']}.wav"
-        # Vary Kokoro cadence by narrative role: deliberate 1.06x on freezes, energetic 1.16x on climax
+        # Natural broadcast Kokoro cadence strictly within 1.05x–1.12x (zero rushed/chipmunk audio)
         btype = str(beat.get("beat_type") or "")
         if btype == "freeze":
             beat_speed = 1.06
         elif beat.get("is_climax_beat"):
-            beat_speed = 1.16
+            beat_speed = 1.12
         else:
-            beat_speed = min(1.14, max(1.08, base_speed))
-        # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
-        tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
-        dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=beat_speed, response_format="wav"))
-        seg_dur = math.ceil((dur_sec + eff_pad) * 30.0) / 30.0
-        assert seg_dur >= dur_sec + 0.15, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.15s"
+            beat_speed = min(1.12, max(1.05, min(1.10, base_speed)))
+
+        sub_segs = beat.get("sub_segments")
+        if isinstance(sub_segs, list) and len(sub_segs) >= 2 and btype == "live":
+            # Sub-beat event-aligned synthesis: pre-event at 0.0s, event action anchored at t_turnover ±0.8s
+            sub_inputs: List[Dict[str, Any]] = []
+            for s_item in sub_segs:
+                s_copy = dict(s_item)
+                s_copy["tts_text"] = apply_pronunciation_overrides(str(s_item.get("text") or ""), lexicon=lexicon)
+                sub_inputs.append(s_copy)
+            beat_span_s = max(1.0, float(beat.get("play_end_s", 0.0)) - float(beat.get("play_start_s", 0.0)))
+            sb_res = engine.synthesize_sub_beat_track(
+                sub_segments=sub_inputs,
+                output_path=wav_p,
+                beat_duration_s=beat_span_s,
+                voice=voice,
+                speed=beat_speed,
+                max_silence_s=1.2,
+            )
+            dur_sec = float(sb_res["duration_sec"])
+            beat["sub_segments"] = [
+                {k: v for k, v in s_out.items() if k != "tts_text"}
+                for s_out in sb_res["sub_segments"]
+            ]
+            beat["max_internal_silence_s"] = sb_res["max_internal_silence_s"]
+            seg_dur = max(beat_span_s, math.ceil((dur_sec + eff_pad) * 30.0) / 30.0)
+        else:
+            # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
+            tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
+            dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=beat_speed, response_format="wav"))
+            seg_dur = math.ceil((dur_sec + eff_pad) * 30.0) / 30.0
+            assert seg_dur >= dur_sec + 0.15, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.15s"
         beat["audio_wav_path"] = str(wav_p)
         beat["audio_duration_sec"] = round(dur_sec, 3)
         beat["segment_duration_sec"] = round(seg_dur, 3)
@@ -4357,6 +4449,59 @@ def generate_golden_plate_director_script(
     f1_s = _find_clean_freeze_sec(vid_p, float(chosen_freezes[0]["peak_t_s"]), offsets=f1_offsets, max_target_s=f1_max_cap)
     f2_s = _find_clean_freeze_sec(vid_p, float(chosen_freezes[1]["peak_t_s"])) if len(chosen_freezes) >= 2 else None
 
+    # Resolve universal turnover / recovery timestamp inside live build-up [0..f1_s] so
+    # gp_01_live_buildup splits cleanly into pre_event [0 .. t_turnover - 0.5] and
+    # event_action [t_turnover - 0.3 .. f1_s] (eliminating 8s early desync & 5.5s dead silence!).
+    match_ctx = gp.get("match_context") if isinstance(gp.get("match_context"), dict) else {}
+    t_turnover_s: Optional[float] = None
+    att_short_u = str(gp.get("attack_team") or "").upper()
+    for ev_w in (ws_chain.get("events") or []):
+        ev_t = str(ev_w.get("type") or "")
+        ev_tr = float(ev_w.get("t_rel_s", -1.0))
+        if (
+            ev_t in ("BallRecovery", "Interception", "Tackle", "Dispossessed")
+            and (not att_short_u or str(ev_w.get("team") or "").upper() == att_short_u)
+            and 3.0 <= ev_tr <= f1_s - 2.2
+        ):
+            t_turnover_s = round(ev_tr, 2)
+            break
+    if t_turnover_s is None and isinstance(match_ctx.get("turnover_cause"), dict):
+        tc_clk = str(match_ctx["turnover_cause"].get("clock") or "")
+        if ":" in tc_clk and clock_range and clock_range.get("start_sec") is not None:
+            try:
+                mm, ss = tc_clk.split(":", 1)
+                t_tc_rel = (int(mm) * 60 + int(ss)) - float(clock_range["start_sec"]) + float(baseline_offset_s)
+                if 3.0 <= t_tc_rel <= f1_s - 2.2:
+                    t_turnover_s = round(t_tc_rel, 2)
+            except Exception:
+                pass
+    if t_turnover_s is None and f1_s >= 10.0:
+        # Universal midpoint split when no explicit turnover timestamp exists in a long live build-up
+        t_turnover_s = round(f1_s * 0.58, 2)
+
+    buildup_sub_specs: List[Dict[str, Any]] = []
+    if f1_s >= 8.0 and t_turnover_s is not None and 3.0 <= t_turnover_s <= f1_s - 2.2:
+        pre_end_s = round(max(2.5, t_turnover_s - 0.5), 2)
+        ev_start_s = round(max(pre_end_s + 0.1, t_turnover_s - 0.3), 2)
+        buildup_sub_specs = [
+            {
+                "sub_id": "gp_01_sub1_pre_event",
+                "role": "pre_event_circulation",
+                "start_s": 0.0,
+                "end_s": pre_end_s,
+                "event_anchor_s": 0.0,
+                "max_words": compute_max_words_for_duration(pre_end_s, wps=2.35),
+            },
+            {
+                "sub_id": "gp_01_sub2_event_action",
+                "role": "event_turnover_and_release",
+                "start_s": ev_start_s,
+                "end_s": round(f1_s, 2),
+                "event_anchor_s": round(t_turnover_s, 2),
+                "max_words": compute_max_words_for_duration(max(1.5, f1_s - ev_start_s), wps=2.35),
+            },
+        ]
+
     # Build strict 1.0x chronological beat timeline (zero slow-mo, zero F+1 overlap, climax strictly inside final beat!)
     beat_specs: List[Dict[str, Any]] = [
         {
@@ -4367,6 +4512,7 @@ def generate_golden_plate_director_script(
             "playbackRate": 1.0,
             "is_climax_beat": False,
             "archetype_ref": None,
+            "sub_segment_specs": buildup_sub_specs,
         },
         {
             "beat_id": "gp_02_freeze_cause1",
@@ -4374,7 +4520,7 @@ def generate_golden_plate_director_script(
             "play_start_s": round(f1_s, 2),
             "play_end_s": round(f1_s, 2),
             "freeze_at_s": round(f1_s, 2),
-            "freeze_duration_s": 5.3,
+            "freeze_duration_s": 5.5,
             "resume_from_s": round(f1_s, 2),
             "playbackRate": 0.0,
             "is_climax_beat": False,
@@ -4398,7 +4544,7 @@ def generate_golden_plate_director_script(
                 "play_start_s": round(f2_s, 2),
                 "play_end_s": round(f2_s, 2),
                 "freeze_at_s": round(f2_s, 2),
-                "freeze_duration_s": 5.3,
+                "freeze_duration_s": 5.5,
                 "resume_from_s": round(f2_s, 2),
                 "playbackRate": 0.0,
                 "is_climax_beat": False,
@@ -4436,7 +4582,6 @@ def generate_golden_plate_director_script(
         )
 
     # Pull objective match_context (game state, fresh subs, rest defense, turnover cause) from golden_plate.json
-    match_ctx = gp.get("match_context") if isinstance(gp.get("match_context"), dict) else {}
     involved_fatigue: List[Dict[str, Any]] = []
     pf_map = match_ctx.get("player_fatigue") if isinstance(match_ctx.get("player_fatigue"), dict) else {}
     key_nm_set = {
@@ -4451,10 +4596,16 @@ def generate_golden_plate_director_script(
         if _normalize_ascii(pf_item.get("name") or "") in key_nm_set:
             involved_fatigue.append(pf_item)
 
+    def _beat_budget(bs_item: Dict[str, Any]) -> int:
+        if bs_item["beat_type"] == "freeze":
+            return compute_max_words_for_duration(float(bs_item.get("freeze_duration_s", 5.5)), wps=2.35)
+        return compute_max_words_for_duration(float(bs_item["play_end_s"]) - float(bs_item["play_start_s"]), wps=2.35)
+
     prompt_payload = {
         "attack_team": gp.get("attack_team"),
         "defend_team": gp.get("defend_team"),
         "t_climax_s": round(t_climax_s, 2),
+        "t_turnover_s": t_turnover_s,
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
         "match_context": {
@@ -4514,16 +4665,9 @@ def generate_golden_plate_director_script(
                 "freeze_at_s": bs.get("freeze_at_s"),
                 "freeze_duration_s": bs.get("freeze_duration_s"),
                 "is_climax_beat": bs["is_climax_beat"],
-                "target_words": (
-                    "16-21 words"
-                    if bs["beat_type"] == "freeze"
-                    else f"{max(6, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.0)))}-{max(8, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.5)))} words"
-                ),
-                "max_words": (
-                    21
-                    if bs["beat_type"] == "freeze"
-                    else int(max(8, round((bs["play_end_s"] - bs["play_start_s"]) * 2.55)))
-                ),
+                "max_words": _beat_budget(bs),
+                "target_words": f"{max(4, _beat_budget(bs) - 3)}-{_beat_budget(bs)} words",
+                "sub_segments": bs.get("sub_segment_specs") or [],
                 "archetype_focus": (bs["archetype_ref"] or {}).get("archetype_id"),
                 "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
             }
@@ -4534,31 +4678,35 @@ def generate_golden_plate_director_script(
     scorer_rule = ""
     if resolved_climax_scorer and resolved_climax_scorer.get("name"):
         scorer_rule = (
-            f"8. CLIMAX SCORER GROUND TRUTH (CRITICAL): The {resolved_climax_scorer.get('event_type', 'Goal')} at `t={t_climax_s:.1f}s` "
+            f"9. CLIMAX SCORER GROUND TRUTH (CRITICAL): The {resolved_climax_scorer.get('event_type', 'Goal')} at `t={t_climax_s:.1f}s` "
             f"is scored by **{resolved_climax_scorer['name']}** ({resolved_climax_scorer.get('team') or gp.get('attack_team')}). "
             "Inside the climax beat (`is_climax_beat == true`), credit the finish STRICTLY to this ground-truth scorer — "
             "NEVER substitute a nearby tracked teammate as the scorer! Never name any subbed-off player.\n"
         )
 
     prompt = (
-        "You are an objective, zero-hallucination tactical football analyst explaining WHY a decisive play happened — NOT a play-by-play announcer.\n"
+        "You are an objective, natural-sounding tactical football analyst (The Athletic / Tifo cadence) explaining WHY a decisive play happened — NOT a play-by-play announcer.\n"
         f"You are given objective `match_context` (minute, scoreline, game_state, fresh subs vs tired legs, rest_defense_ratio, turnover_cause), "
         f"`whoscored_possession_chain`, `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
         f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
         "STRICT RULES:\n"
-        "1. FORBID PURE PLAY-BY-PLAY (CRITICAL): NEVER write lines that only describe what the viewer already sees ('X passes to Y, who runs into the box'). "
-        "EVERY SINGLE BEAT (live AND freeze) MUST contain a grounded WHY using an explicit causal connector ('because', 'which forces', 'leaving', 'so', 'exposing', 'allowing').\n"
-        "2. GROUNDED IN `match_context` + `golden_plate`: Tie each WHY directly to real telemetry — e.g., late tied game state, fresh sub legs (`is_fresh_sub=true`, `minutes_played`) attacking an 87-minute defender, exposed rest defense (`rest_defense_ratio`), and the exact `turnover_cause`.\n"
-        "3. DEFENDER DILEMMA LENS (FREEZE BEATS): On Freeze 1 and Freeze 2, frame the defender's concrete binary dilemma (e.g., step out to close the ball and leave the lane behind, or hold central ground and concede the 1v1 against fresher legs).\n"
-        "4. HONESTY / ANTI-FORCED-COMPLEXITY RULE (CRITICAL): NEVER invent fake tactical masterplans, secret pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). If the data simply shows a loose recovery, tired legs, or a fresh sub exploiting open grass, state it plainly and honestly.\n"
-        "5. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `target_words` / `max_words` (16–22 punchy words on 5.3s freeze beats; concise 10–14 words on short 3s live transitions so audio never overflows).\n"
-        "6. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
-        "7. OBJECTIVE ANALYST TONE & ZERO JARGON: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions ('freeze the board', 'hold the frame', 'unfreeze it'). Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
+        "1. SUB-BEAT EVENT-ALIGNED SYNC (CRITICAL): Whenever `gp_01_live_buildup` has `sub_segments`, also return `sub_narrations` with keys `gp_01_sub1_pre_event` and `gp_01_sub2_event_action`:\n"
+        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): narrate ONLY what is visibly happening BEFORE the turnover (late-game scoreline context + possession circulation probing for an opening). Fill 75%–95% of `gp_01_sub1_pre_event`'s `max_words` budget so dead silence before `gp_01_sub2_event_action` stays <= 1.2s! NEVER mention the turnover/recovery early!\n"
+        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): narrate the exact recovery/interception and release RIGHT as it happens on screen.\n"
+        "2. NATURAL ANALYST VOICE — KILL 'BECAUSE'-SPAM (CRITICAL): NEVER use the word 'because' MORE THAN ONCE across the ENTIRE chapter! "
+        "Explain WHY using varied, natural broadcast phrasing: active verbs ('forces', 'leaves', 'opens', 'traps', 'commits', 'exploits'), contrast ('yet', 'instead'), colon/em-dash dilemmas ('Step up and leave space behind — hold deep and concede the 1v1'), or spatial setups ('with three defenders behind the ball').\n"
+        "3. FORBID PURE PLAY-BY-PLAY: Every beat MUST explain a grounded tactical WHY tied directly to `match_context` + `golden_plate`. Only cite `rest_defense_ratio` as exposed if `rest_defense_ratio.is_exposed == true` (NEVER call a balanced midfield buildup 'exposed rest defense'!).\n"
+        "4. DEFENDER DILEMMA LENS (FREEZE BEATS): On Freeze 1 and Freeze 2, frame the defender's concrete binary dilemma (step out vs. hold central ground against fresher legs).\n"
+        "5. HONESTY / ANTI-FORCED-COMPLEXITY: NEVER invent fake tactical masterplans, pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). State simple loose recoveries or tired legs plainly.\n"
+        "6. STRICT WORD BUDGETS (`max_words = floor(duration * 2.35)`): Obey EVERY beat and sub-segment's `max_words` strictly so Kokoro TTS speaks naturally at 1.05x–1.12x with ZERO audio rushing or clipping! (Keep 5.5s freezes to 10–13 punchy words; keep 2.7s live transitions to 6 words!)\n"
+        "7. HARD NON-SPOILER SYNC GATE: For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
+        "8. ZERO JARGON OR BIAS: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
         f"{scorer_rule}"
-        'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}}'
+        'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}, "sub_narrations": {"gp_01_sub1_pre_event": "...", "gp_01_sub2_event_action": "..."}}'
     )
 
     llm_narrs: Dict[str, str] = {}
+    llm_sub_narrs: Dict[str, str] = {}
     director_mode = "offline_tactical_analyst"
     director_source = "offline_tactical_analyst"
     token_usage: Optional[Dict[str, int]] = None
@@ -4568,6 +4716,8 @@ def generate_golden_plate_director_script(
         parsed = llm_fn(prompt, Path(strip_meta["path"]) if strip_meta else None)
         if isinstance(parsed, dict) and isinstance(parsed.get("narrations"), dict):
             llm_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+            if isinstance(parsed.get("sub_narrations"), dict):
+                llm_sub_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["sub_narrations"].items()}
             director_mode = "gemini_2.5_flash"
             director_source = "gemini:gemini-2.5-flash"
             token_usage = {"prompt_tokens": 0, "candidates_tokens": 0, "total_tokens": 0}
@@ -4597,23 +4747,49 @@ def generate_golden_plate_director_script(
                         parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
                         if isinstance(parsed.get("narrations"), dict) and len(parsed["narrations"]) >= len(beat_specs):
                             cand_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+                            cand_subs = (
+                                {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["sub_narrations"].items()}
+                                if isinstance(parsed.get("sub_narrations"), dict)
+                                else {}
+                            )
                             why_issues: List[str] = []
                             for bs_chk in beat_specs:
                                 bid_c = bs_chk["beat_id"]
                                 txt_c = cand_narrs.get(bid_c, "")
-                                if find_play_by_play_violations(txt_c):
-                                    why_issues.append(f"{bid_c}: missing causal WHY connector ('because', 'which forces', 'leaving', 'so') -> '{txt_c}'")
+                                if bs_chk.get("sub_segment_specs") and all(cand_subs.get(ss["sub_id"]) for ss in bs_chk["sub_segment_specs"]):
+                                    txt_c = " ".join(cand_subs[ss["sub_id"]] for ss in bs_chk["sub_segment_specs"])
+                                dur_c = float(bs_chk.get("freeze_duration_s", 5.0)) if bs_chk["beat_type"] == "freeze" else max(0.0, float(bs_chk["play_end_s"]) - float(bs_chk["play_start_s"]))
+                                needs_why_c = (bs_chk["beat_type"] == "freeze") or (dur_c >= 6.0)
+                                if needs_why_c and find_play_by_play_violations(txt_c):
+                                    why_issues.append(f"{bid_c}: missing causal WHY phrasing -> '{txt_c}'")
                                 emo_c = find_emotional_or_fake_complexity_violations(txt_c)
                                 if emo_c:
                                     why_issues.append(f"{bid_c}: banned emotional/fake-complexity {emo_c}")
                                 fil_c = find_filler_violations(txt_c)
                                 if fil_c:
                                     why_issues.append(f"{bid_c}: banned filler {fil_c}")
+                                max_w_c = _beat_budget(bs_chk)
+                                if len(txt_c.split()) > max_w_c + 4:
+                                    why_issues.append(f"{bid_c}: {len(txt_c.split())} words exceeds strict budget {max_w_c} words")
+                            # Enforce count("because") <= 1 across ENTIRE chapter!
+                            all_ch_texts = [
+                                (" ".join(cand_subs[ss["sub_id"]] for ss in bs_chk["sub_segment_specs"])
+                                 if (bs_chk.get("sub_segment_specs") and all(cand_subs.get(ss["sub_id"]) for ss in bs_chk["sub_segment_specs"]))
+                                 else cand_narrs.get(bs_chk["beat_id"], ""))
+                                for bs_chk in beat_specs
+                            ]
+                            bec_issues = find_because_spam_violations(all_ch_texts, max_allowed=1)
+                            if bec_issues:
+                                why_issues.extend(bec_issues)
                             if why_issues and attempt + 1 < max_retries:
-                                retry_feedback = "; ".join(why_issues)
-                                logger.warning("[GoldenPlate Director] Retrying Gemini for WHY/Honesty gate (%d/%d): %s", attempt + 1, max_retries, retry_feedback)
+                                retry_feedback = (
+                                    "; ".join(why_issues)
+                                    + " | IMPORTANT: Return the COMPLETE JSON object containing ALL beat keys in 'narrations' AND all keys in 'sub_narrations'."
+                                )
+                                logger.warning("[GoldenPlate Director] Retrying Gemini for WHY/Voice/Budget gate (%d/%d): %s", attempt + 1, max_retries, retry_feedback)
                                 continue
                             llm_narrs = cand_narrs
+                            llm_sub_narrs = cand_subs
                             director_mode = "gemini_2.5_flash"
                             director_source = "gemini:gemini-2.5-flash"
                             _emit_live_director_stdout(token_usage)
@@ -4642,45 +4818,96 @@ def generate_golden_plate_director_script(
             reason=str(fail_reason or "Live gemini-2.5-flash did not succeed"),
         )
 
-    # Assemble final synchronized beats + zero-lag spoken playerTag events (zero stale freeze pills!)
+    # Assemble final synchronized beats + time-anchored sub_segments + zero-lag spoken playerTag events
     beats_out: List[Dict[str, Any]] = []
+    att_full = str((meta.get("away_team") or {}).get("name") or gp.get("attack_team") or "Real Madrid")
+    def_full = str((meta.get("home_team") or {}).get("name") or gp.get("defend_team") or "Barcelona")
+    min_disp = match_ctx.get("minute") or 87
+    sc_disp = match_ctx.get("scoreline") or "1-1"
+
     for bs in beat_specs:
         bid = bs["beat_id"]
         is_c = bool(bs["is_climax_beat"])
         arch_id = str((bs["archetype_ref"] or {}).get("archetype_id") or "").replace("_", " ").lower()
-        if bid in llm_narrs:
+
+        # Build event-aligned sub-segments for long live build-up beats (never dumping turnover at t=0.0s!)
+        sub_segs_out: List[Dict[str, Any]] = []
+        sub_specs = list(bs.get("sub_segment_specs") or [])
+        if sub_specs:
+            pre_spec, ev_spec = sub_specs[0], sub_specs[1]
+            pre_txt = llm_sub_narrs.get(pre_spec["sub_id"])
+            ev_txt = llm_sub_narrs.get(ev_spec["sub_id"])
+            if not pre_txt:
+                pre_txt = f"Tied {sc_disp} in minute {min_disp}, {def_full} circulates patiently, probing for a lane."
+            if not ev_txt:
+                ev_txt = llm_narrs.get(bid) or f"A loose midfield touch hands possession back, opening a direct transition forward."
+            # Prevent premature climax spoilers inside sub-segments too
+            if find_climax_spoiler_violations(pre_txt, play_end_s=pre_spec["end_s"], t_climax_s=t_climax_s):
+                pre_txt = f"Tied {sc_disp} in minute {min_disp}, {def_full} circulates carefully, probing for space."
+            if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
+                ev_txt = f"The recovery flips possession instantly, leaving open grass ahead."
+            sub_segs_out = [
+                {**pre_spec, "text": pre_txt},
+                {**ev_spec, "text": ev_txt},
+            ]
+            nt = f"{pre_txt} {ev_txt}".strip()
+        elif bid in llm_narrs:
             nt = llm_narrs[bid]
         elif is_c:
-            nt = f"Because the back line is already stretched, the cut-back leaves an open finish for a {finish_type}."
+            nt = f"Stretched across the box, the cut-back leaves an open finish for a {finish_type}."
         elif bs["beat_type"] == "freeze":
-            nt = f"This {arch_id} matters because it forces the nearest defender into a dilemma, leaving the central lane open."
+            nt = f"This {arch_id} forces the nearest defender into a dilemma, leaving the central lane open."
         else:
-            nt = f"{gp.get('attack_team', 'Attack')} keeps the ball moving because the defending line is stretched, leaving space in behind."
+            nt = f"{gp.get('attack_team', 'Attack')} circulates quickly, pinning the defensive line and opening space behind."
 
-        # Sanitize any accidental spoiler/bias/emotional mind-reading if LLM slipped through on a beat
+        # Sanitize any accidental spoiler/bias/emotional mind-reading (using natural varied phrasing — zero 'because'-spam!)
         if not is_c and find_climax_spoiler_violations(nt, play_end_s=bs["play_end_s"], t_climax_s=t_climax_s):
-            nt = f"The spacing tightens around the ball because {gp.get('attack_team', 'the attacking side')} pins the back line, leaving a lane behind."
+            nt = f"The spacing tightens around the ball, pinning the back line and leaving a lane behind."
         if find_bias_violations(nt) or find_emotional_or_fake_complexity_violations(nt):
-            nt = f"The decisive separation happens because the defending line is caught high, leaving open grass behind the full-back."
+            nt = f"The defending line steps high, leaving open grass behind the full-back."
 
         beat_verified = list(verified_players)
         if is_c and climax_scorer_tag_candidate is not None and int(climax_scorer_tag_candidate.get("track_id", -1)) >= 0:
             if not any(int(v.get("track_id", -2)) == int(climax_scorer_tag_candidate["track_id"]) for v in beat_verified):
                 beat_verified.append(climax_scorer_tag_candidate)
-        p_tags = emit_spoken_player_tags(
-            narration_text=nt,
-            play_start_s=float(bs["play_start_s"]),
-            play_end_s=float(bs["play_end_s"] if bs["beat_type"] == "live" else (bs["play_start_s"] + bs["freeze_duration_s"])),
-            fps=fps,
-            verified_players=beat_verified,
-            keyframes=kfs,
-            dense_tracks=dense_tracks,
-            player_involvement_windows=ws_chain.get("player_windows"),
-            beat_type=str(bs["beat_type"]),
-            freeze_at_s=bs.get("freeze_at_s"),
-            sync_to_spoken_word=True,
-            max_presence_gap_s=0.65,
-        )
+
+        if sub_segs_out:
+            # Emit spoken player tags strictly anchored to EACH sub-segment's true on-screen time window!
+            p_tags: List[Dict[str, Any]] = []
+            seen_sub_tids: Set[int] = set()
+            for ss_item in sub_segs_out:
+                s_tags = emit_spoken_player_tags(
+                    narration_text=str(ss_item["text"]),
+                    play_start_s=float(ss_item["start_s"]),
+                    play_end_s=float(ss_item["end_s"]),
+                    fps=fps,
+                    verified_players=beat_verified,
+                    keyframes=kfs,
+                    dense_tracks=dense_tracks,
+                    player_involvement_windows=ws_chain.get("player_windows"),
+                    beat_type="live",
+                    sync_to_spoken_word=True,
+                    max_presence_gap_s=0.65,
+                )
+                for st in s_tags:
+                    if int(st["track_id"]) not in seen_sub_tids:
+                        seen_sub_tids.add(int(st["track_id"]))
+                        p_tags.append(st)
+        else:
+            p_tags = emit_spoken_player_tags(
+                narration_text=nt,
+                play_start_s=float(bs["play_start_s"]),
+                play_end_s=float(bs["play_end_s"] if bs["beat_type"] == "live" else (bs["play_start_s"] + bs["freeze_duration_s"])),
+                fps=fps,
+                verified_players=beat_verified,
+                keyframes=kfs,
+                dense_tracks=dense_tracks,
+                player_involvement_windows=ws_chain.get("player_windows"),
+                beat_type=str(bs["beat_type"]),
+                freeze_at_s=bs.get("freeze_at_s"),
+                sync_to_spoken_word=True,
+                max_presence_gap_s=0.65,
+            )
         beat_entry = {
             "beat_id": bid,
             "beat_type": bs["beat_type"],
@@ -4694,20 +4921,18 @@ def generate_golden_plate_director_script(
             "archetype_id": (bs["archetype_ref"] or {}).get("archetype_id"),
             "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
             "narration_text": nt,
+            "sub_segments": sub_segs_out,
+            "max_words": _beat_budget(bs),
             "playerTags": p_tags,
         }
         beats_out.append(beat_entry)
 
-    # Clean broadcast intro & outro copy (objective WHY framing, zero engineering jargon!)
-    att_full = str((meta.get("away_team") or {}).get("name") or gp.get("attack_team") or "Real Madrid")
-    def_full = str((meta.get("home_team") or {}).get("name") or gp.get("defend_team") or "Barcelona")
-    scorer_nm = str((resolved_climax_scorer or {}).get("name") or "Kylian Mbappé")
-    assister_nm = str((as_ev or {}).get("player") or "Eduardo Camavinga")
-    passer_nm = str((tb_ev or {}).get("player") or "Arda Güler")
-    min_disp = match_ctx.get("minute") or 87
-    sc_disp = match_ctx.get("scoreline") or "1-1"
-    intro_hook_txt = f"Tied {sc_disp} in minute {min_disp}: why {def_full}'s high line breaks open in one pass."
-    outro_close_txt = f"Fresh legs against tired legs — {passer_nm}'s release, {assister_nm}'s burst, and {scorer_nm}'s finish."
+    # Clean broadcast intro & outro copy (strict natural word budgets: <= 7w intro fits 3.0s at 1.0x; <= 9w outro fits 4.2s + 0.55s tail with zero clipping)
+    scorer_last = str((resolved_climax_scorer or {}).get("name") or "Mbappé").split()[-1]
+    assister_last = str((as_ev or {}).get("player") or "Camavinga").split()[-1]
+    passer_last = str((tb_ev or {}).get("player") or "Güler").split()[-1]
+    intro_hook_txt = f"Minute {min_disp}, {sc_disp}: how the high line broke."
+    outro_close_txt = f"{passer_last}'s release, {assister_last}'s burst, {scorer_last}'s finish."
 
     script_out = {
         "schema_version": "4.2_causal_why_realtime",
