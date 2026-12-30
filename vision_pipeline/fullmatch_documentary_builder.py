@@ -27,6 +27,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
+import numpy as np
 import requests
 
 from vision_pipeline.director_remotion_builder import (
@@ -834,6 +835,146 @@ def _snapshot_players_at_time(
     return out
 
 
+def detect_bottom_banner_lift_px(
+    media_path: Path | str,
+    lift_px: int = 124,
+    sample_count: int = 16,
+) -> int:
+    """
+    Scans a live subclip `.mp4` or freeze `.jpg` for active bottom-center TV score-wipe /
+    lower-third graphics (`y: 78%..96%, x: 30%..70%`, e.g., La Liga `1–1` banner).
+    Returns `lift_px` (default `124px`, clearing `y=[920, 999]` on 1080p) when active,
+    otherwise `0`.
+    """
+    mp = Path(media_path)
+    if not mp.is_file():
+        return 0
+
+    def _has_banner(fr: np.ndarray) -> bool:
+        h, w = fr.shape[:2]
+        if h < 180 or w < 320:
+            return False
+        bc = fr[int(h * 0.78):int(h * 0.96), int(w * 0.30):int(w * 0.70)]
+        hsv = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
+        bw = (hsv[:, :, 1] < 38) & ((hsv[:, :, 2] > 205) | (hsv[:, :, 2] < 38))
+        return float(bw.mean()) > 0.045
+
+    if mp.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        img = cv2.imread(str(mp))
+        return int(lift_px) if (img is not None and _has_banner(img)) else 0
+
+    cap = cv2.VideoCapture(str(mp))
+    if not cap.isOpened():
+        return 0
+    try:
+        total_f = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+        step = max(1, total_f // max(1, int(sample_count)))
+        idx = 0
+        while True:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            if idx % step == 0 and _has_banner(fr):
+                return int(lift_px)
+            idx += 1
+        return 0
+    finally:
+        cap.release()
+
+
+def _clean_topleft_black_box_clip(clip_path: Path | str) -> int:
+    """
+    Eliminates brief opaque black-box transition artifacts in the top-left scoreboard
+    corner (e.g., DAZN/LaLiga scorebug re-entry black wipe rectangle `[0:16% H, 0:15% W]`
+    appearing on Freeze-to-Live cuts). Patches ONLY affected frames using the nearest clean
+    frame's top-left corner with a soft feathered edge; leaves clean clips untouched (0 cost).
+    """
+    cp = Path(clip_path)
+    if not cp.is_file():
+        return 0
+    cap = cv2.VideoCapture(str(cp))
+    if not cap.isOpened():
+        return 0
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    frames: List[np.ndarray] = []
+    while True:
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            break
+        frames.append(fr)
+    cap.release()
+    if len(frames) < 3:
+        return 0
+
+    h, w = frames[0].shape[:2]
+    bh, bw = int(h * 0.24), int(w * 0.16)
+    y_det0 = int(h * 0.08)
+    if bh < 20 or bw < 16:
+        return 0
+
+    black_ratios: List[float] = []
+    for fr in frames:
+        # Check lower band of top-left corner (over bright LED ad-board / grass) so normal dark crowd
+        # never false-triggers while DAZN/LaLiga opaque black wipe squares spike to 0.25..0.95!
+        roi_det = fr[y_det0:bh, 0:bw]
+        max_ch = roi_det.max(axis=2)
+        black_ratios.append(float((max_ch < 16).mean()))
+
+    # Identify frames with solid/partial opaque top-left black wipe (> 0.18) vs clean frames (< 0.08)
+    bad_idxs = [i for i, r in enumerate(black_ratios) if r > 0.18]
+    clean_idxs = [i for i, r in enumerate(black_ratios) if r < 0.08]
+    if not bad_idxs or not clean_idxs:
+        # Fallback for synthetic narrow-box frames covering y=0..16%
+        full_ratios = [float((fr[0:int(h * 0.16), 0:int(w * 0.15)].max(axis=2) < 18).mean()) for fr in frames]
+        bad_idxs = [i for i, r in enumerate(full_ratios) if r > 0.48]
+        clean_idxs = [i for i, r in enumerate(full_ratios) if r < 0.32]
+        if not bad_idxs or not clean_idxs:
+            return 0
+
+    # Build smooth feathered alpha mask for [0:bh, 0:bw]
+    mask = np.ones((bh, bw), dtype=np.float32)
+    feather = min(10, bh // 4, bw // 4)
+    if feather > 1:
+        ramp = np.linspace(1.0, 0.0, feather, dtype=np.float32)
+        mask[bh - feather :, :] *= ramp[:, None]
+        mask[:, bw - feather :] *= ramp[None, :]
+    mask3 = mask[:, :, None]
+
+    for bi in bad_idxs:
+        nearest_clean = min(clean_idxs, key=lambda ci: abs(ci - bi))
+        patch = frames[nearest_clean][0:bh, 0:bw].astype(np.float32)
+        cur = frames[bi][0:bh, 0:bw].astype(np.float32)
+        blended = np.clip(patch * mask3 + cur * (1.0 - mask3), 0, 255).astype(np.uint8)
+        frames[bi][0:bh, 0:bw] = blended
+
+    # Write cleaned clip via OpenCV -> FFmpeg H.264 (+faststart)
+    tmp_raw = cp.with_suffix(".clean_raw.mp4")
+    tmp_h264 = cp.with_suffix(".clean_h264.mp4")
+    vw = cv2.VideoWriter(str(tmp_raw), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for fr in frames:
+        vw.write(fr)
+    vw.release()
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-i", str(tmp_raw),
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
+                str(tmp_h264),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        tmp_raw.unlink(missing_ok=True)
+        shutil.move(str(tmp_h264), str(cp))
+    else:
+        shutil.move(str(tmp_raw), str(cp))
+    logger.info("[VisualHygiene] Cleaned %d top-left black-box transition frame(s) in %s", len(bad_idxs), cp.name)
+    return len(bad_idxs)
+
+
 def map_golden_plate_overlays_to_beat(
     beat_type: str,
     player_tags: Sequence[Dict[str, Any]],
@@ -848,31 +989,70 @@ def map_golden_plate_overlays_to_beat(
     causal_context: Optional[Dict[str, Any]] = None,
     attack_team: str = "REA",
     defend_team: str = "BAR",
+    beat_subtitle_words: Optional[Sequence[Dict[str, Any]]] = None,
+    beat_start_ms: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
       - Live moving beats (`beat_type == "live"`): ONLY dense per-frame tracked player rings/pills
-        (`spokenTags`), zero floating screen-locked arrows.
+        (`spokenTags`), triggered AT the spoken word's exact `startMs` (zero 3–6s lag!) and dropped
+        immediately when the player leaves the frame (zero floating screen-locked arrows).
       - Freeze beats (`beat_type == "freeze"`): full broadcast Le Coach / Football Meta composition —
         focal `zoomTarget` (1.32x), 42% pitch spotlight dimming (`backdropDimOpacity: 0.42`),
         2–3 spotlighted actors/beams, connected red dashed back-line `connectors`, pulsing
         `hatchedPockets` open corridor, and animated pass/run `arrows` with VO-synced staggered
-        `appearAtFrame` across 0% -> 60% of the freeze!
+        `appearAtFrame` across 0% -> 60% of the freeze, plus strict zero-stale-pill filtering!
     """
     visual_layers: List[str] = []
     spoken_tags_out: List[Dict[str, Any]] = []
     overlay_count = 0
 
     beat_dur_s = max(0.25, float(beat_play_end_s) - float(beat_play_start_s))
+    snap_list = list(freeze_snapshot_players or [])
+    snap_tids = {int(sp.get("track_id", -1)) for sp in snap_list if int(sp.get("track_id", -1)) >= 0}
+    snap_names = {_normalize_ascii(sp.get("name") or "") for sp in snap_list if sp.get("name")}
+    prev_passer_norm = _normalize_ascii((causal_context or {}).get("passer") or "")
+
+    def _find_spoken_word_rel_sec(player_name: str, label: str) -> Optional[float]:
+        if not beat_subtitle_words:
+            return None
+        p_norm = _normalize_ascii(player_name)
+        p_parts = [p for p in p_norm.split() if len(p) >= 3]
+        lbl_norm = _normalize_ascii(label)
+        targets = set(p_parts)
+        if lbl_norm:
+            targets.add(lbl_norm)
+        for sw in beat_subtitle_words:
+            w_clean = re.sub(r"[^a-z0-9]", "", _normalize_ascii(str(sw.get("word") or "")))
+            if not w_clean:
+                continue
+            if w_clean in targets or any(t and len(t) >= 4 and w_clean.startswith(t) for t in targets):
+                return max(0.0, (float(sw.get("startMs", beat_start_ms)) - float(beat_start_ms)) / 1000.0)
+        return None
+
     for pt in (player_tags or []):
         anc_px = pt.get("anchor_px")
         if not (isinstance(anc_px, (list, tuple)) and len(anc_px) >= 2 and anc_px[0] is not None):
             continue
+        pt_tid = int(pt.get("track_id", -1))
+        pt_name = str(pt.get("name") or "")
+        pt_norm = _normalize_ascii(pt_name)
+        pt_label = str(pt.get("label") or (pt_name.split()[-1].upper() if pt_name.split() else ""))
+
+        # STRICT ZERO-STALE-PILL GUARD ON FREEZE BEATS:
+        # Never leak a previous passer's pill onto a freeze duel if the player is NOT in freeze_snapshot_players!
+        if beat_type == "freeze" and snap_list:
+            in_snap = (pt_tid in snap_tids) or (pt_norm and pt_norm in snap_names)
+            if not in_snap:
+                continue
+            # Even if passer's old track exists weakly in freeze, drop previous passer pill once ball
+            # is already past him / spotlighting target duel unless passer is explicitly spotlighted
+            if prev_passer_norm and pt_norm == prev_passer_norm and not any(
+                _normalize_ascii(sp.get("name") or "") == prev_passer_norm for sp in snap_list
+            ):
+                continue
+
         axp, ayp = _px_to_pct(anc_px, src_w, src_h)
-        raw_s = max(0.0, float(pt.get("start_sec", beat_play_start_s)) - float(beat_play_start_s))
-        raw_e = min(beat_dur_s if beat_type == "live" else (seg_frames / fps), max(raw_s + 1.0, float(pt.get("end_sec", beat_play_end_s)) - float(beat_play_start_s)))
-        sf = max(0, min(seg_frames - 1, int(round(raw_s * fps))))
-        ef = max(sf + 1, min(seg_frames - 1, int(round(raw_e * fps))))
 
         # Build dense per-composition-frame trajectory from >=15Hz dense_tracks inside tag
         kf_pts = pt.get("trajectory") or []
@@ -884,13 +1064,42 @@ def map_golden_plate_overlays_to_beat(
                 dense_src.append((float(kp.get("t_s", beat_play_start_s)), kpct[0], kpct[1]))
         dense_src.sort(key=lambda x: x[0])
 
+        # Exact spoken-word `startMs` synchronization (zero 3-6s lag after name is spoken!)
+        spoken_rel_s = _find_spoken_word_rel_sec(pt_name, pt_label)
+        if spoken_rel_s is not None:
+            raw_s = spoken_rel_s
+            raw_e = min(
+                beat_dur_s if beat_type == "live" else (seg_frames / fps),
+                max(raw_s + 1.2, raw_s + 2.8),
+            )
+            # Immediately drop live pill when the player actually leaves the frame!
+            if beat_type == "live" and dense_src:
+                t_vis_end_rel = max(0.0, float(dense_src[-1][0]) - float(beat_play_start_s))
+                t_vis_start_rel = max(0.0, float(dense_src[0][0]) - float(beat_play_start_s))
+                if raw_s > t_vis_end_rel + 0.50:
+                    # Player left frame before name was spoken -> skip stale pill!
+                    continue
+                if raw_s < t_vis_start_rel:
+                    raw_s = t_vis_start_rel
+                raw_e = min(raw_e, max(raw_s + 0.5, t_vis_end_rel))
+        else:
+            raw_s = max(0.0, float(pt.get("start_sec", beat_play_start_s)) - float(beat_play_start_s))
+            raw_e = min(beat_dur_s if beat_type == "live" else (seg_frames / fps), max(raw_s + 1.0, float(pt.get("end_sec", beat_play_end_s)) - float(beat_play_start_s)))
+
+        sf = max(0, min(seg_frames - 1, int(round(raw_s * fps))))
+        ef = max(sf + 1, min(seg_frames - 1, int(round(raw_e * fps))))
+
         traj: List[List[float]] = []
         vis: List[float] = []
+        t_vis_min = dense_src[0][0] if dense_src else -1e9
+        t_vis_max = dense_src[-1][0] if dense_src else 1e9
         for fi in range(seg_frames):
             if beat_type == "freeze" or len(dense_src) < 2:
                 traj.append([axp, ayp])
+                vis.append(1.0 if sf <= fi <= ef else 0.0)
             else:
                 t_abs = float(beat_play_start_s) + (fi / float(fps))
+                in_track_bounds = (t_vis_min - 0.20) <= t_abs <= (t_vis_max + 0.20)
                 if t_abs <= dense_src[0][0]:
                     traj.append([dense_src[0][1], dense_src[0][2]])
                 elif t_abs >= dense_src[-1][0]:
@@ -907,12 +1116,12 @@ def map_golden_plate_overlays_to_beat(
                             break
                     if not placed:
                         traj.append([axp, ayp])
-            vis.append(1.0 if sf <= fi <= ef else 0.0)
+                vis.append(1.0 if (sf <= fi <= ef and in_track_bounds) else 0.0)
 
         spoken_tags_out.append({
-            "trackId": int(pt.get("track_id", -1)),
-            "playerName": str(pt.get("name") or ""),
-            "label": str(pt.get("label") or str(pt.get("name") or "").split()[-1].upper()),
+            "trackId": pt_tid,
+            "playerName": pt_name,
+            "label": pt_label,
             "team": str(pt.get("team") or ""),
             "color": "#FACC15" if beat_type == "freeze" else "#38BDF8",
             "startFrame": sf,
@@ -1350,6 +1559,7 @@ def build_golden_plate_proof_payload(
     outro_narration_text: Optional[str] = None,
     public_mode: bool = True,
     timeline_path: Optional[Path | str] = None,
+    asset_prefix: str = "gpv2_",
 ) -> Dict[str, Any]:
     """
     Builds a crisp ~38s broadcast-grade 1-chapter Remotion tactical payload with:
@@ -1448,14 +1658,14 @@ def build_golden_plate_proof_payload(
     if include_intro_sec > 0:
         seg_idx += 1
         intro_aud_d = float(sc.get("intro_audio_duration_sec") or 0.0)
-        intro_dur = max(2.0, min(2.5, float(include_intro_sec)))
+        intro_dur = max(2.0, min(6.5, float(include_intro_sec)))
         intro_f = int(round(intro_dur * fps))
-        intro_clip = "gp_proof_intro.mp4"
+        intro_clip = f"{asset_prefix}proof_intro.mp4"
         if extract_media and vid_p.is_file():
             _extract_speed_ramped_subclip(vid_p, 0.0, min(src_dur, intro_dur), intro_dur + 0.15, 1.0, assets_clips / intro_clip, fps=int(fps))
         intro_aud_url: Optional[str] = None
         if eff_intro_wav is not None:
-            intro_aud_name = "gp_00_intro.wav"
+            intro_aud_name = f"{asset_prefix}00_intro.wav"
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav
@@ -1528,6 +1738,7 @@ def build_golden_plate_proof_payload(
         aud_sec = float(beat.get("audio_duration_sec", 0.0) or 0.0)
         causal_ctx = beat.get("causal_context") if isinstance(beat.get("causal_context"), dict) else None
         freeze_snap: Optional[List[Dict[str, Any]]] = None
+        cap_lift_px: int = 0
 
         if btype == "freeze":
             f_dur = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
@@ -1537,15 +1748,17 @@ def build_golden_plate_proof_payload(
             freeze_f = seg_f
             resume_f = 0
             arch_obj = arch_by_id.get(str(beat.get("archetype_id") or ""))
-            freeze_name = f"gp_{bid}_freeze.jpg"
+            freeze_name = f"{asset_prefix}{bid}_freeze.jpg"
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             clean_fz_s = float(beat.get("freeze_at_s", p_start))
+            t_pr_cap = (float(causal_ctx["t_pass_release_s"]) + 0.50) if (causal_ctx and causal_ctx.get("t_pass_release_s") is not None) else None
             if extract_media and vid_p.is_file():
-                clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s)
+                clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s, max_target_s=t_pr_cap)
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
+                cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=124)
             freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
             video_url = None
-            audio_name = f"gp_{bid}.wav"
+            audio_name = f"{asset_prefix}{bid}.wav"
         else:
             raw_span = max(1.0, p_end - p_start)
             dur_s = raw_span / max(0.90, min(1.05, p_rate))
@@ -1554,14 +1767,24 @@ def build_golden_plate_proof_payload(
             resume_f = seg_f
             # Never attach static screen-locked arrows/polygons on multi-second live moving beats!
             arch_obj = None
-            clip_name = f"gp_{bid}.mp4"
+            clip_name = f"{asset_prefix}{bid}.mp4"
             freeze_url = None
             video_url = f"{asset_base_url}/clips/{clip_name}"
             if extract_media and vid_p.is_file():
                 _extract_speed_ramped_subclip(vid_p, p_start, raw_span, dur_s + 0.15, p_rate, assets_clips / clip_name, fps=int(fps))
-            audio_name = f"gp_{bid}.wav"
+                _clean_topleft_black_box_clip(assets_clips / clip_name)
+                cap_lift_px = detect_bottom_banner_lift_px(assets_clips / clip_name, lift_px=124)
+            audio_name = f"{asset_prefix}{bid}.wav"
             if p_start <= t_climax_s <= p_end:
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
+
+        # Compute exact word-level kinetic subtitle timings FIRST so live spokenTags trigger at exact word startMs!
+        beat_sub_words: List[Dict[str, Any]] = []
+        if narr:
+            max_seg_span = max(0.5, (seg_f / fps) - 0.15)
+            span = min(max_seg_span, aud_sec if aud_sec > 0.2 else max_seg_span * 0.92)
+            _append_kinetic_subtitle_words(beat_sub_words, narr, cursor_s, span)
+            subtitles.extend(beat_sub_words)
 
         beat_tags = [
             pt for pt in (beat.get("playerTags") or [])
@@ -1581,6 +1804,8 @@ def build_golden_plate_proof_payload(
             causal_context=causal_ctx,
             attack_team=att_team,
             defend_team=def_team,
+            beat_subtitle_words=beat_sub_words,
+            beat_start_ms=cursor_s * 1000.0,
         )
         total_overlay_count += ov["overlayCount"]
 
@@ -1658,6 +1883,7 @@ def build_golden_plate_proof_payload(
             "zoomTarget": ov["zoomTarget"],
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.2,
+            "captionBottomOffsetPx": int(cap_lift_px),
             "backdropDimOpacity": ov["backdropDimOpacity"],
         }
         segments.append({
@@ -1675,21 +1901,17 @@ def build_golden_plate_proof_payload(
             "director_mode": True,
             "director_data": dd,
         })
-        if narr:
-            max_seg_span = max(0.5, (seg_f / fps) - 0.15)
-            span = min(max_seg_span, aud_sec if aud_sec > 0.2 else max_seg_span * 0.92)
-            _append_kinetic_subtitle_words(subtitles, narr, cursor_s, span)
         cursor_s += seg_f / fps
 
     # 3) Clean 3.0s–4.0s Broadcast Verdict Outro (zero text collision, zero debug chrome!)
     if include_outro_sec > 0:
         seg_idx += 1
         outro_aud_d = float(sc.get("outro_audio_duration_sec") or 0.0)
-        outro_dur = max(2.5, min(3.0, float(include_outro_sec)))
+        outro_dur = max(2.5, min(6.5, float(include_outro_sec)))
         out_f = int(round(outro_dur * fps))
-        outro_clip = "gp_proof_outro.mp4"
+        outro_clip = f"{asset_prefix}proof_outro.mp4"
         if extract_media:
-            src_intro = assets_clips / "gp_proof_intro.mp4"
+            src_intro = assets_clips / f"{asset_prefix}proof_intro.mp4"
             dst_outro = assets_clips / outro_clip
             if src_intro.is_file():
                 shutil.copy2(src_intro, dst_outro)
@@ -1697,7 +1919,7 @@ def build_golden_plate_proof_payload(
                 _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - outro_dur), min(src_dur, outro_dur), outro_dur + 0.15, 1.0, dst_outro, fps=int(fps))
         outro_aud_url: Optional[str] = None
         if eff_outro_wav is not None:
-            outro_aud_name = "gp_99_outro.wav"
+            outro_aud_name = f"{asset_prefix}99_outro.wav"
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav

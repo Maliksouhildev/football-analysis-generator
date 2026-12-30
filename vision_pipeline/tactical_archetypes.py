@@ -1249,15 +1249,419 @@ def _detect_macro_systems(
     return out
 
 
+def _classify_game_state(
+    minute: int,
+    att_goals: int,
+    def_goals: int,
+) -> str:
+    """Universal, zero-hardcoding match game-state classifier."""
+    late = minute >= 75
+    second_half = minute >= 46
+    if att_goals == def_goals:
+        if late:
+            return "tied_late_2h"
+        return "tied_2h" if second_half else "tied_1h"
+    if att_goals < def_goals:
+        return "attack_trailing_late" if late else "attack_trailing"
+    return "attack_protecting_lead_late" if late else "attack_protecting_lead"
+
+
+def _compute_rest_defense_ratio(
+    frames: Sequence[Dict[str, Any]],
+    attack_team: str,
+    defend_team: str,
+) -> Dict[str, Any]:
+    """
+    Computes `rest_defense_ratio` (defenders goal-side of ball vs attacking outlets high)
+    from 105m x 68m projected frames where `attack_team` ALWAYS attacks toward `+X` (`x=105m`).
+    Samples genuine midfield/transition frames (before the ball enters the 6-yard box) so the
+    ratio reflects real structural rest defense (e.g., `3v3`, `4v3`, `3v4`) rather than a
+    post-throughball `0v1` edge frame.
+    """
+    samples: List[Tuple[float, int, int]] = []
+    fallback_samples: List[Tuple[float, int, int]] = []
+    for fr in frames:
+        ball = fr.get("ball")
+        ps = fr.get("players") or []
+        atts = [p for p in ps if p.get("team") == attack_team and not p.get("is_gk")]
+        defs = [p for p in ps if p.get("team") == defend_team and not p.get("is_gk")]
+        if not atts or not defs:
+            continue
+        bx = float(ball["x_m"]) if isinstance(ball, dict) and ball.get("x_m") is not None else float(np.median([float(a["x_m"]) for a in atts]))
+        # Defending team protects x=105m -> goal-side defenders behind the ball sit at x_m >= bx - 4.0
+        defs_behind = sum(1 for d in defs if float(d["x_m"]) >= bx - 4.0)
+        # Attacking outlets high: attackers positioned in or ahead of the ball's line (x_m >= bx - 5.0)
+        atts_high = sum(1 for a in atts if float(a["x_m"]) >= bx - 5.0)
+        t_s = float(fr.get("sec", 0.0))
+        if defs_behind >= 1 and atts_high >= 1:
+            fallback_samples.append((t_s, defs_behind, atts_high))
+            # Genuine rest-defense transition window: ball in midfield/approach zone & multiple defenders visible
+            if 20.0 <= bx <= 82.0 and len(defs) >= 3 and len(atts) >= 3 and defs_behind >= 2:
+                samples.append((t_s, defs_behind, atts_high))
+
+    pool = samples or fallback_samples
+    if not pool:
+        return {
+            "defenders_behind_ball": 0,
+            "attacking_outlets_high": 0,
+            "ratio_str": "0v0",
+            "numeric_ratio": 1.0,
+            "is_exposed": False,
+            "sample_t_s": None,
+        }
+
+    # Evaluate the transition / pre-climax window (most exposed structural balance before final shot)
+    mid_slice = pool[len(pool) // 4 :] or pool
+    worst = min(mid_slice, key=lambda s: (s[1] / max(1.0, float(s[2])), -s[2]))
+    def_n = int(worst[1])
+    att_n = int(worst[2])
+    ratio_val = round(def_n / max(1.0, float(att_n)), 2)
+    return {
+        "defenders_behind_ball": def_n,
+        "attacking_outlets_high": att_n,
+        "ratio_str": f"{def_n}v{att_n}",
+        "numeric_ratio": ratio_val,
+        "is_exposed": bool(def_n <= att_n),
+        "sample_t_s": round(float(worst[0]), 2),
+    }
+
+
+def _extract_turnover_cause(
+    events: Sequence[Dict[str, Any]],
+    passes: Sequence[Dict[str, Any]],
+    attack_team: str,
+    defend_team: str,
+    clip_start_sec: Optional[float],
+    clip_end_sec: Optional[float],
+    pmap: Dict[int, str],
+    tmap: Dict[int, str],
+) -> Dict[str, Any]:
+    """Derives objective `turnover_cause` from match events or tracked pass transitions."""
+    if events and clip_start_sec is not None and clip_end_sec is not None:
+        win_evs: List[Dict[str, Any]] = []
+        for ev in events:
+            t_ev = float(int(ev.get("minute") or 0) * 60 + int(ev.get("second") or 0))
+            if (clip_start_sec - 2.0) <= t_ev <= (clip_end_sec + 1.0):
+                ev_type = str((ev.get("type") or {}).get("displayName") or "")
+                t_short = tmap.get(int(ev["teamId"]), "?") if ev.get("teamId") is not None else "?"
+                pname = pmap.get(int(ev["playerId"])) if ev.get("playerId") is not None else None
+                out_type = str((ev.get("outcomeType") or {}).get("displayName") or "")
+                win_evs.append({
+                    "t_s": t_ev,
+                    "clock": f"{int(ev.get('minute') or 0):02d}:{int(ev.get('second') or 0):02d}",
+                    "team": t_short,
+                    "player": pname,
+                    "type": ev_type,
+                    "outcome": out_type,
+                    "x": ev.get("x"),
+                    "y": ev.get("y"),
+                    "endX": ev.get("endX"),
+                    "endY": ev.get("endY"),
+                })
+
+        # Look for defending team losing possession to attacking team
+        for idx in range(len(win_evs)):
+            ev = win_evs[idx]
+            prev = win_evs[idx - 1] if idx > 0 else None
+            if ev["team"] == attack_team and ev["type"] in ("Interception", "BallRecovery", "Tackle", "Dispossessed"):
+                x_pos = float(ev["x"] or 50.0)
+                high_zone = x_pos >= 60.0
+                if ev["type"] == "Interception":
+                    prev_dx = (
+                        (float(prev["endX"]) - float(prev["x"]))
+                        if (prev and prev.get("endX") is not None and prev.get("x") is not None)
+                        else 0.0
+                    )
+                    prev_dy = (
+                        abs(float(prev["endY"]) - float(prev["y"]))
+                        if (prev and prev.get("endY") is not None and prev.get("y") is not None)
+                        else 0.0
+                    )
+                    if prev and prev["team"] == defend_team and prev["type"] == "Pass":
+                        if abs(prev_dx) < 8.0 and prev_dy >= 12.0:
+                            cause = "unforced_sideways_pass"
+                        else:
+                            cause = "intercepted_vertical_ball"
+                    else:
+                        cause = "high_press_win" if high_zone else "intercepted_vertical_ball"
+                elif ev["type"] == "Tackle":
+                    cause = "high_press_win" if high_zone else "tackled_in_buildup"
+                else:
+                    cause = "high_press_win" if high_zone else "loose_ball_recovery"
+                loser_nm = prev["player"] if (prev and prev["team"] == defend_team) else None
+                return {
+                    "cause_type": cause,
+                    "winner": ev["player"],
+                    "winner_team": ev["team"],
+                    "loser": loser_nm,
+                    "loser_team": defend_team if loser_nm else None,
+                    "clock": ev["clock"],
+                    "zone_x": round(x_pos, 1),
+                    "summary": f"{ev['player'] or attack_team} won possession via {cause.replace('_', ' ')}"
+                    + (f" off {loser_nm}" if loser_nm else ""),
+                }
+            # Also catch an Unsuccessful Pass by defending team followed by an attacking team touch/takeon/pass
+            if (
+                prev is not None
+                and prev["team"] == defend_team
+                and prev["type"] == "Pass"
+                and prev["outcome"] == "Unsuccessful"
+                and ev["team"] == attack_team
+            ):
+                dx = (float(prev["endX"]) - float(prev["x"])) if (prev.get("endX") is not None and prev.get("x") is not None) else 0.0
+                dy = abs(float(prev["endY"]) - float(prev["y"])) if (prev.get("endY") is not None and prev.get("y") is not None) else 0.0
+                cause = "unforced_sideways_pass" if (abs(dx) < 10.0 and dy >= 10.0) else "intercepted_vertical_ball"
+                return {
+                    "cause_type": cause,
+                    "winner": ev["player"],
+                    "winner_team": ev["team"],
+                    "loser": prev["player"],
+                    "loser_team": defend_team,
+                    "clock": prev["clock"],
+                    "zone_x": round(float(prev["x"] or 50.0), 1),
+                    "summary": f"{prev['player'] or defend_team} gave away a {cause.replace('_', ' ')} won by {ev['player'] or attack_team}",
+                }
+
+    # Fallback from tracked pass transitions when no event JSON is available
+    for i in range(1, len(passes)):
+        if (not passes[i - 1]["is_attack_pass"]) and passes[i]["is_attack_pass"]:
+            return {
+                "cause_type": "midfield_turnover",
+                "winner": (passes[i].get("passer") or {}).get("name"),
+                "winner_team": attack_team,
+                "loser": (passes[i - 1].get("passer") or {}).get("name"),
+                "loser_team": defend_team,
+                "clock": None,
+                "zone_x": round(float((passes[i].get("passer") or {}).get("x_m", 50.0)), 1),
+                "summary": f"{attack_team} turned possession over in transition",
+            }
+    return {
+        "cause_type": "open_play_progression",
+        "winner": None,
+        "winner_team": attack_team,
+        "loser": None,
+        "loser_team": None,
+        "clock": None,
+        "zone_x": None,
+        "summary": f"{attack_team} progressed in open play",
+    }
+
+
+def extract_match_context(
+    frames: Sequence[Dict[str, Any]],
+    passes: Sequence[Dict[str, Any]],
+    attack_team: str,
+    defend_team: str,
+    events_json_path: Optional[Path | str] = None,
+    clip_clock_range: Optional[Dict[str, Any]] = None,
+    involved_player_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Universal, zero-hardcoding objective match context extractor for `golden_plate.json`.
+    Pulls `minute`, pre-climax `scoreline`, `game_state`, per-player `minutes_played` &
+    `is_fresh_sub` (subbed in within last 20 mins), `fresh_sub_matchups`,
+    `rest_defense_ratio`, and `turnover_cause` from `whoscored_raw` / `match_events.json`
+    + 105m x 68m projected tracking frames.
+    """
+    rest_def = _compute_rest_defense_ratio(frames, attack_team=attack_team, defend_team=defend_team)
+
+    clip_start_s: Optional[float] = None
+    clip_end_s: Optional[float] = None
+    if isinstance(clip_clock_range, dict):
+        if clip_clock_range.get("start_sec") is not None:
+            clip_start_s = float(clip_clock_range["start_sec"])
+        if clip_clock_range.get("end_sec") is not None:
+            clip_end_s = float(clip_clock_range["end_sec"])
+    minute = int(round((clip_end_s if clip_end_s is not None else (clip_start_s or 0.0)) / 60.0)) if (clip_start_s is not None or clip_end_s is not None) else 0
+    period = "2H" if minute >= 46 else "1H"
+
+    home_name = defend_team
+    away_name = attack_team
+    home_short = defend_team
+    away_short = attack_team
+    home_goals = 0
+    away_goals = 0
+    player_fatigue: Dict[str, Dict[str, Any]] = {}
+    pmap: Dict[int, str] = {}
+    tmap: Dict[int, str] = {}
+    raw_events: List[Dict[str, Any]] = []
+
+    if events_json_path and Path(events_json_path).is_file():
+        try:
+            raw = json.loads(Path(events_json_path).read_text(encoding="utf-8"))
+            pmap = {int(k): str(v) for k, v in (raw.get("playerIdNameDictionary") or {}).items()}
+            home_obj = raw.get("home") or {}
+            away_obj = raw.get("away") or {}
+            home_name = str(home_obj.get("name") or defend_team)
+            away_name = str(away_obj.get("name") or attack_team)
+            home_tid = home_obj.get("teamId")
+            away_tid = away_obj.get("teamId")
+            home_short = home_name[:3].upper()
+            away_short = away_name[:3].upper()
+            if home_tid is not None:
+                tmap[int(home_tid)] = home_short
+            if away_tid is not None:
+                tmap[int(away_tid)] = away_short
+
+            raw_events = list(raw.get("events") or [])
+            # Compute exact pre-climax scoreline strictly BEFORE the end of this clip (excluding a goal at clip_end_s!)
+            cutoff_s = (clip_end_s - 4.0) if clip_end_s is not None else (minute * 60.0 - 4.0)
+            goals_list = raw.get("goals")
+            if isinstance(goals_list, list) and goals_list:
+                for g in goals_list:
+                    gt = float(g.get("t_sec") if g.get("t_sec") is not None else int(g.get("minute") or 0) * 60.0)
+                    if gt < cutoff_s:
+                        if str(g.get("team_side") or "") == "home":
+                            home_goals += 1
+                        elif str(g.get("team_side") or "") == "away":
+                            away_goals += 1
+            else:
+                for ev in raw_events:
+                    ev_type = str((ev.get("type") or {}).get("displayName") or "")
+                    if not (ev.get("isGoal") or ev_type == "Goal"):
+                        continue
+                    t_ev = float(int(ev.get("minute") or 0) * 60 + int(ev.get("second") or 0))
+                    if t_ev >= cutoff_s:
+                        continue
+                    quals = {str((q.get("type") or {}).get("displayName") or "") for q in (ev.get("qualifiers") or []) if isinstance(q, dict)}
+                    is_og = "OwnGoal" in quals
+                    ev_tid = ev.get("teamId")
+                    if home_tid is not None and ev_tid == home_tid:
+                        if is_og:
+                            away_goals += 1
+                        else:
+                            home_goals += 1
+                    elif away_tid is not None and ev_tid == away_tid:
+                        if is_og:
+                            home_goals += 1
+                        else:
+                            away_goals += 1
+
+            # Extract substitution minutes from SubstitutionOn events too (for 1.0_match_events or FotMob)
+            sub_in_by_name: Dict[str, int] = {}
+            for s_ev in (raw.get("substitutions") or []):
+                nm_s = str(s_ev.get("player_on_name") or "").strip()
+                if nm_s and s_ev.get("minute") is not None:
+                    sub_in_by_name[nm_s.lower()] = int(s_ev["minute"])
+
+            # Populate minutes_played & is_fresh_sub for all active players on the pitch at `minute`
+            eff_min = max(1, minute)
+            for side, t_obj, t_short in (("home", home_obj, home_short), ("away", away_obj, away_short)):
+                for p in (t_obj.get("players") or []):
+                    nm = str(p.get("name") or "").strip()
+                    if not nm:
+                        continue
+                    is_starter = bool(p.get("isFirstEleven"))
+                    sub_in = p.get("subbedInExpandedMinute")
+                    if sub_in is None and (not is_starter):
+                        sub_in = sub_in_by_name.get(nm.lower())
+                    sub_out = p.get("subbedOutExpandedMinute")
+
+                    if is_starter:
+                        on_pitch = (sub_out is None) or (float(sub_out) >= eff_min - 1.0)
+                        mins_played = eff_min
+                        fresh = False
+                    elif sub_in is not None:
+                        in_m = int(round(float(sub_in)))
+                        on_pitch = (in_m <= eff_min + 1) and ((sub_out is None) or (float(sub_out) >= eff_min - 1.0))
+                        mins_played = max(0, eff_min - in_m)
+                        fresh = (0 <= mins_played <= 20)
+                    else:
+                        on_pitch = False
+                        mins_played = 0
+                        fresh = False
+
+                    if on_pitch:
+                        player_fatigue[nm] = {
+                            "name": nm,
+                            "team": t_short,
+                            "shirt_no": p.get("shirtNo"),
+                            "position": str(p.get("position") or ""),
+                            "is_starter": is_starter,
+                            "subbed_in_minute": int(round(float(sub_in))) if sub_in is not None else None,
+                            "minutes_played": int(mins_played),
+                            "is_fresh_sub": bool(fresh),
+                        }
+        except Exception as exc:
+            logger.warning("[MatchContext] Could not parse events JSON %s: %s", events_json_path, exc)
+
+    # Identify attacking vs defending scoreline for universal game_state
+    att_is_away = (attack_team.upper() == away_short.upper())
+    att_goals = away_goals if att_is_away else home_goals
+    def_goals = home_goals if att_is_away else away_goals
+    game_state = _classify_game_state(minute=minute, att_goals=att_goals, def_goals=def_goals)
+
+    # Highlight objective fresh-sub vs high-minute opponent fatigue asymmetries
+    fresh_attackers = [
+        pf for pf in player_fatigue.values()
+        if pf["team"].upper() == attack_team.upper() and pf["is_fresh_sub"]
+    ]
+    tired_defenders = [
+        pf for pf in player_fatigue.values()
+        if pf["team"].upper() == defend_team.upper() and (not pf["is_fresh_sub"]) and pf["minutes_played"] >= 65
+    ]
+    fresh_sub_matchups: List[Dict[str, Any]] = []
+    for fa in fresh_attackers:
+        for td in tired_defenders:
+            if td["position"].upper() in ("DC", "DR", "DL", "DMC", "MC", "DEF", "D", ""):
+                fresh_sub_matchups.append({
+                    "fresh_attacker": fa["name"],
+                    "fresh_attacker_minutes": fa["minutes_played"],
+                    "subbed_in_minute": fa["subbed_in_minute"],
+                    "fatigued_defender": td["name"],
+                    "fatigued_defender_minutes": td["minutes_played"],
+                    "minutes_delta": int(td["minutes_played"] - fa["minutes_played"]),
+                })
+    # Prioritize matchups involving players explicitly named in the clip/archetypes
+    inv_set = {str(n).strip().lower() for n in (involved_player_names or []) if n}
+    fresh_sub_matchups.sort(
+        key=lambda m: (
+            0 if (m["fresh_attacker"].lower() in inv_set or m["fatigued_defender"].lower() in inv_set) else 1,
+            -m["minutes_delta"],
+        )
+    )
+
+    turnover_cause = _extract_turnover_cause(
+        events=raw_events,
+        passes=passes,
+        attack_team=attack_team,
+        defend_team=defend_team,
+        clip_start_sec=clip_start_s,
+        clip_end_sec=clip_end_s,
+        pmap=pmap,
+        tmap=tmap,
+    )
+
+    return {
+        "minute": int(minute),
+        "period": period,
+        "home_team": home_name,
+        "away_team": away_name,
+        "home_short": home_short,
+        "away_short": away_short,
+        "scoreline": f"{home_goals}-{away_goals}",
+        "home_goals": int(home_goals),
+        "away_goals": int(away_goals),
+        "game_state": game_state,
+        "rest_defense_ratio": rest_def,
+        "turnover_cause": turnover_cause,
+        "player_fatigue": player_fatigue,
+        "fresh_sub_matchups": fresh_sub_matchups[:6],
+    }
+
+
 def detect_all_tactical_archetypes(
     pitch_data: Dict[str, Any],
     video_path: Optional[Path | str] = None,
     out_path: Optional[Path | str] = None,
     anchor_meta: Optional[Dict[str, Any]] = None,
+    events_json_path: Optional[Path | str] = None,
+    clip_clock_range: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Runs all 28 computable football tactical archetypes over 105m x 68m smoothed tracks
-    with strict HSV kit-outlier referee exclusion, returning ranked `golden_plate.json`.
+    with strict HSV kit-outlier referee exclusion, plus universal objective `match_context`,
+    returning ranked `golden_plate.json`.
     """
     frames, attack_team, defend_team, ref_excluded = _sanitize_frames_and_filter_referees(
         pitch_data, video_path=video_path
@@ -1278,8 +1682,24 @@ def detect_all_tactical_archetypes(
             best_by_id[aid] = det
     ranked = sorted(best_by_id.values(), key=lambda d: (-int(d["confidence"]), float(d["peak_t_s"])))
 
+    inv_names = [
+        str(ip.get("name"))
+        for d in ranked
+        for ip in (d.get("involved_players") or [])
+        if ip.get("name")
+    ]
+    match_context = extract_match_context(
+        frames=frames,
+        passes=passes,
+        attack_team=attack_team,
+        defend_team=defend_team,
+        events_json_path=events_json_path,
+        clip_clock_range=clip_clock_range,
+        involved_player_names=inv_names,
+    )
+
     plate = {
-        "schema_version": "1.0_golden_plate",
+        "schema_version": "1.1_golden_plate",
         "pitch_model": "105m_x_68m_attack_plus_x",
         "supported_archetypes_count": len(ALL_ARCHETYPE_IDS),
         "supported_archetypes": list(ALL_ARCHETYPE_IDS),
@@ -1289,6 +1709,7 @@ def detect_all_tactical_archetypes(
         "passes_detected": len(passes),
         "referees_excluded_count": int(ref_excluded),
         "climax_anchor": anchor_meta,
+        "match_context": match_context,
         "archetypes_detected_count": len(ranked),
         "high_confidence_count": sum(1 for d in ranked if int(d["confidence"]) >= 75),
         "archetypes": ranked,
@@ -1298,12 +1719,15 @@ def detect_all_tactical_archetypes(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(plate, indent=2, ensure_ascii=False), encoding="utf-8")
         logger.info(
-            "[Golden Plate] Saved %s | detected=%d (high_conf=%d) | refs_excluded=%d | top=%s",
+            "[Golden Plate] Saved %s | detected=%d (high_conf=%d) | refs_excluded=%d | state=%s (%s @ %d') | rest_def=%s",
             out_p,
             len(ranked),
             plate["high_confidence_count"],
             ref_excluded,
-            [d["archetype_id"] for d in ranked[:6]],
+            match_context["game_state"],
+            match_context["scoreline"],
+            match_context["minute"],
+            match_context["rest_defense_ratio"]["ratio_str"],
         )
     return plate
 
@@ -1314,15 +1738,19 @@ def build_golden_plate_from_timeline(
     video_path: Optional[Path | str] = None,
     attack_team: Optional[str] = None,
     anchor_meta: Optional[Dict[str, Any]] = None,
+    events_json_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Convenience end-to-end wrapper: `tactical_timeline.json` -> `pitch_homography` -> `golden_plate.json`."""
     tl = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
     pitch_data = project_timeline_to_pitch_meters(tl, video_path=video_path, attack_team=attack_team)
+    clk_range = (tl.get("metadata") or {}).get("match_clock_range")
     return detect_all_tactical_archetypes(
         pitch_data=pitch_data,
         video_path=video_path,
         out_path=out_path,
         anchor_meta=anchor_meta,
+        events_json_path=events_json_path,
+        clip_clock_range=clk_range,
     )
 
 
@@ -1331,6 +1759,7 @@ def main() -> int:
     ap.add_argument("--timeline", required=True, help="Path to tactical_timeline.json")
     ap.add_argument("--video", default=None, help="Optional clean slice .mp4 for homography & HSV ref filtering")
     ap.add_argument("--anchor-json", default=None, help="Optional action_anchor.json metadata to embed")
+    ap.add_argument("--events-json", "--whoscored", dest="events_json", default=None, help="Optional whoscored_raw / match_events.json for objective match_context")
     ap.add_argument("--attack-team", default=None, help="Optional attacking team short code")
     ap.add_argument("--out", required=True, help="Output golden_plate.json path")
     args = ap.parse_args()
@@ -1344,10 +1773,14 @@ def main() -> int:
         video_path=Path(args.video) if args.video else None,
         attack_team=args.attack_team,
         anchor_meta=anchor_meta,
+        events_json_path=Path(args.events_json) if args.events_json else None,
     )
     print(json.dumps({
         "archetypes_detected_count": plate["archetypes_detected_count"],
         "high_confidence_count": plate["high_confidence_count"],
+        "match_context": {
+            k: v for k, v in (plate.get("match_context") or {}).items() if k != "player_fatigue"
+        },
         "top_archetypes": [
             {"id": d["archetype_id"], "sub_tag": d["sub_tag"], "conf": d["confidence"], "peak_t_s": d["peak_t_s"], "metrics": d["metrics"]}
             for d in plate["archetypes"][:10]

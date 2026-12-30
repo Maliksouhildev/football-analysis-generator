@@ -126,11 +126,11 @@ class TestGoldenPlateDirector(unittest.TestCase):
                 self.assertTrue(strip_path.is_file())
                 return {
                     "narrations": {
-                        "gp_01_live_buildup": "AWY moves the ball calmly while Marcus Vance checks the central corridor.",
+                        "gp_01_live_buildup": "AWY moves the ball calmly because Marcus Vance pulls the midfield out, leaving the central corridor open.",
                         "gp_02_freeze_cause1": "A lucky press fails — actually that cover shadow denies the central lane cleanly.",
-                        "gp_03_live_transition": "Play resumes smoothly as Leo Mercer tests the back line ahead of the ball.",
+                        "gp_03_live_transition": "Play resumes smoothly because Leo Mercer pins the back line, forcing defenders deeper ahead of the ball.",
                         "gp_04_freeze_cause2": "Leo Mercer bursts into space before he scores a goal.",  # Intentional spoiler -> must sanitize!
-                        "gp_05_live_climax": "Leo Mercer arrives cleanly at the far post for a close-range tap-in.",
+                        "gp_05_live_climax": "Because the far post is left unmarked, Leo Mercer arrives cleanly for a close-range tap-in.",
                     }
                 }
 

@@ -198,6 +198,76 @@ def find_filler_violations(text: str) -> List[str]:
     return hits
 
 
+_CAUSAL_WHY_CONNECTOR_RE = re.compile(
+    r"\b("
+    r"because|"
+    r"which\s+forces?|"
+    r"forcing|"
+    r"forces?|"
+    r"leaving|"
+    r"leaves?|"
+    r"so|"
+    r"exposing|"
+    r"exposes?|"
+    r"allowing|"
+    r"allows?|"
+    r"opening|"
+    r"since|"
+    r"meaning|"
+    r"as\s+a\s+result|"
+    r"commits?|"
+    r"dilemma|"
+    r"giving|"
+    r"trapping|"
+    r"traps?|"
+    r"pinning|"
+    r"pinned|"
+    r"exploiting|"
+    r"exploits?|"
+    r"outpacing|"
+    r"outpaces?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BANNED_EMOTIONAL_OR_FAKE_COMPLEXITY_PATTERNS = [
+    re.compile(r"\blost\s+hope\b", re.I),
+    re.compile(r"\bmentally\s+(?:broken|defeated|checked\s+out)\b", re.I),
+    re.compile(r"\b(?:given|gave|gives)\s+up\b", re.I),
+    re.compile(r"\bcollapsed\s+emotionally\b", re.I),
+    re.compile(r"\bpanick(?:ed|ing|s)\b", re.I),
+    re.compile(r"\b(?:scared|terrified|heartbroken|demoralized)\b", re.I),
+    re.compile(r"\b4d\s+chess\b", re.I),
+    re.compile(r"\bsecret\s+masterplan\b", re.I),
+    re.compile(r"\bmasterplan\b", re.I),
+    re.compile(r"\bgenius\s+trap\b", re.I),
+    re.compile(r"\btelepathic\b", re.I),
+    re.compile(r"\bmind\s+games\b", re.I),
+]
+
+
+def find_play_by_play_violations(text: str) -> List[str]:
+    """
+    Causal WHY Gate: rejects pure play-by-play lines that only describe what the viewer sees
+    without an explicit causal connector (`because`, `which forces`, `leaving`, `so`, etc.).
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ["empty_narration_missing_causal_connector"]
+    if _CAUSAL_WHY_CONNECTOR_RE.search(cleaned) is None:
+        return ["pure_play_by_play_missing_causal_connector"]
+    return []
+
+
+def find_emotional_or_fake_complexity_violations(text: str) -> List[str]:
+    """Honesty / Anti-Forced-Complexity Gate: flags emotional mind-reading or invented masterplans."""
+    hits: List[str] = []
+    for pat in _BANNED_EMOTIONAL_OR_FAKE_COMPLEXITY_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
 def find_climax_spoiler_violations(
     text: str,
     play_end_s: float,
@@ -294,12 +364,20 @@ def emit_spoken_player_tags(
     keyframes: Sequence[Dict[str, Any]],
     dense_tracks: Optional[Dict[str, List[List[float]]]] = None,
     player_involvement_windows: Optional[Dict[str, Tuple[float, float]]] = None,
+    beat_type: str = "live",
+    freeze_at_s: Optional[float] = None,
+    audio_duration_sec: Optional[float] = None,
+    sync_to_spoken_word: bool = False,
+    max_presence_gap_s: float = 0.65,
 ) -> List[Dict[str, Any]]:
     """
-    Spoken-Name Mandatory Tagging (Gate G3):
-    For EVERY verified player named inside `narration_text`, emits a synchronized
-    `playerTag` event containing dense (>=15Hz) tracked coordinates anchored to their
-    actual possession / off-ball run window (`2.5s–4.5s`) rather than a 1.65s regex blink.
+    Spoken-Name Mandatory Tagging (Gate G3 + Zero-Lag Spoken Sync + Zero Stale Pills):
+      - When `sync_to_spoken_word=True` on live beats, triggers each `playerTag` at the
+        spoken word's exact offset (zero 3–6s lag after the name is spoken!) and drops it
+        immediately once the player leaves the frame (`t_vis1`).
+      - On freeze beats (`beat_type == "freeze"`), strictly requires a real track detection
+        within `max_presence_gap_s` of `freeze_at_s` so stale previous-passer pills NEVER
+        hover over empty grass or another player's duel!
     """
     text_str = str(narration_text or "")
     norm_text = _normalize_ascii(text_str)
@@ -308,6 +386,7 @@ def emit_spoken_player_tags(
         return []
 
     dur_s = max(0.5, float(play_end_s) - float(play_start_s))
+    eff_speech_dur = float(audio_duration_sec) if (audio_duration_sec is not None and float(audio_duration_sec) > 0.25) else dur_s
     eff_fps = max(1.0, float(fps))
     tags: List[Dict[str, Any]] = []
     seen_ids: Set[int] = set()
@@ -333,11 +412,12 @@ def emit_spoken_player_tags(
                 rows.sort(key=lambda r: r["t_s"])
                 kf_by_tid[tid_i] = rows
 
+    dense_tids: Set[int] = set(kf_by_tid.keys())
     for kf in keyframes:
         t_kf = float(kf.get("sec", 0.0))
         for p in kf.get("players") or []:
             tid = int(p.get("track_id", -1))
-            if tid < 0 or tid in kf_by_tid:
+            if tid < 0 or tid in dense_tids:
                 continue
             bbox = p.get("bbox")
             if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
@@ -359,27 +439,47 @@ def emit_spoken_player_tags(
         if isinstance(win_pair, (list, tuple)) and len(win_pair) >= 2:
             inv_win_norm[_normalize_ascii(k_name)] = (float(win_pair[0]), float(win_pair[1]))
 
-    # Pick the single best track per player name inside the player's active involvement window
-    # (prevents duplicate pills and ensures T32 beats early-clip T14 during Bellingham's 9.2–13.7s turnover!)
-    best_vp_by_name: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    # Pick the single best track per player name near the spoken word timestamp (or freeze_at_s)
+    word_weights_pre = [max(2.0, float(len(w))) for w in words]
+    total_weight_pre = sum(word_weights_pre) or 1.0
+    word_starts_pre: List[float] = []
+    acc_pre = 0.0
+    for ww in word_weights_pre:
+        word_starts_pre.append((acc_pre / total_weight_pre) * eff_speech_dur)
+        acc_pre += ww
+
+    best_vp_by_name: Dict[str, Tuple[float, Dict[str, Any]]] = {}
     for vp in verified_players:
         tid = int(vp.get("track_id", -1))
         raw_name = str(vp.get("name") or "").strip()
         if not raw_name or tid < 0:
             continue
         nn = _normalize_ascii(raw_name)
-        parts_nn = [pt for pt in nn.split() if len(pt) >= 3]
-        last_nn = parts_nn[-1] if parts_nn else nn
-        iv = inv_win_norm.get(nn) or inv_win_norm.get(last_nn)
-        chk0 = max(float(play_start_s), float(iv[0])) if iv else float(play_start_s)
-        chk1 = min(float(play_end_s), float(iv[1])) if iv else float(play_end_s)
-        in_win_n = sum(
-            1 for pt in (kf_by_tid.get(tid) or [])
-            if (chk0 - 0.5) <= pt["t_s"] <= (chk1 + 0.5)
-        )
+        pts_tid = kf_by_tid.get(tid) or []
+        if beat_type == "freeze" and freeze_at_s is not None:
+            near_d = min((abs(pt["t_s"] - float(freeze_at_s)) for pt in pts_tid), default=999.0)
+            score_val = -near_d
+        elif sync_to_spoken_word:
+            # Score tracks by proximity to the exact spoken word timestamp (zero 3-6s lag!)
+            parts_nn = [pt for pt in nn.split() if len(pt) >= 3]
+            m_pos = next((wi for wi, w in enumerate(words) if parts_nn and (w == parts_nn[0] or w == parts_nn[-1] or w.startswith(parts_nn[-1]))), 0)
+            t_spoken = float(play_start_s) + word_starts_pre[m_pos]
+            in_spoken = sum(1 for pt in pts_tid if (t_spoken - 0.5) <= pt["t_s"] <= (t_spoken + 3.0))
+            near_sp = min((abs(pt["t_s"] - t_spoken) for pt in pts_tid), default=999.0)
+            score_val = float(in_spoken) * 10.0 - near_sp
+        else:
+            parts_nn = [pt for pt in nn.split() if len(pt) >= 3]
+            last_nn = parts_nn[-1] if parts_nn else nn
+            iv = inv_win_norm.get(nn) or inv_win_norm.get(last_nn)
+            chk0 = max(float(play_start_s), float(iv[0])) if iv else float(play_start_s)
+            chk1 = min(float(play_end_s), float(iv[1])) if iv else float(play_end_s)
+            score_val = float(sum(
+                1 for pt in pts_tid
+                if (chk0 - 0.5) <= pt["t_s"] <= (chk1 + 0.5)
+            ))
         prev = best_vp_by_name.get(nn)
-        if prev is None or in_win_n > prev[0]:
-            best_vp_by_name[nn] = (in_win_n, vp)
+        if prev is None or score_val > prev[0]:
+            best_vp_by_name[nn] = (score_val, vp)
     dedup_verified = [pair[1] for pair in best_vp_by_name.values()]
 
     # Count last-name uniqueness across verified roster so ambiguous surnames don't misfire
@@ -389,6 +489,15 @@ def emit_spoken_player_tags(
         parts = [pt for pt in nm.split() if len(pt) >= 3]
         if parts:
             last_counts[parts[-1]] = last_counts.get(parts[-1], 0) + 1
+
+    # Character-weighted spoken word timestamps (matching _append_kinetic_subtitle_words)
+    word_weights = [max(2.0, float(len(w))) for w in words]
+    total_weight = sum(word_weights) or 1.0
+    word_starts_rel: List[float] = []
+    acc_w = 0.0
+    for ww in word_weights:
+        word_starts_rel.append((acc_w / total_weight) * eff_speech_dur)
+        acc_w += ww
 
     for vp in dedup_verified:
         tid = int(vp.get("track_id", -1))
@@ -401,7 +510,6 @@ def emit_spoken_player_tags(
             continue
         last_tok = parts[-1]
         match_pos: Optional[int] = None
-        # Check exact full-name or first+last occurrence first
         if norm_name in norm_text:
             for wi, w in enumerate(words):
                 if w == parts[0]:
@@ -415,14 +523,80 @@ def emit_spoken_player_tags(
         if match_pos is None:
             continue
 
-        seen_ids.add(tid)
-        # Prefer actual ball-possession / decisive-run involvement window (2.5s–4.5s) when available;
-        # otherwise expand spoken window smoothly to ~3.0s clamped to the beat bounds.
+        all_tid_pts = kf_by_tid.get(tid) or []
+        spoken_rel_s = word_starts_rel[match_pos]
+
+        # FREEZE BEAT STRICT PRESENCE GUARD: NEVER emit a stale pill for a player absent from the freeze frame!
+        if beat_type == "freeze":
+            t_fz = float(freeze_at_s if freeze_at_s is not None else play_start_s)
+            if not all_tid_pts:
+                continue
+            nearest_fz = min(all_tid_pts, key=lambda d: abs(float(d["t_s"]) - t_fz))
+            if abs(float(nearest_fz["t_s"]) - t_fz) > float(max_presence_gap_s):
+                logger.info(
+                    "[SpokenTag] Dropping stale freeze pill for %s (T%d last/nearest at %.2fs vs freeze %.2fs > %.2fs)",
+                    raw_name, tid, float(nearest_fz["t_s"]), t_fz, float(max_presence_gap_s),
+                )
+                continue
+            w_start = float(play_start_s) + spoken_rel_s
+            w_end = min(float(play_end_s), max(w_start + 1.8, w_start + 2.6))
+            w_start = min(w_start, max(float(play_start_s), float(play_end_s) - 1.2))
+            seen_ids.add(tid)
+            tags.append({
+                "event": "playerTag",
+                "track_id": tid,
+                "name": raw_name,
+                "label": last_tok.upper(),
+                "team": str(vp.get("team") or ""),
+                "start_sec": round(w_start, 2),
+                "end_sec": round(w_end, 2),
+                "spoken_offset_s": round(spoken_rel_s, 3),
+                "start_frame": int(round(w_start * eff_fps)),
+                "end_frame": int(round(w_end * eff_fps)),
+                "anchor_px": nearest_fz["px"] if nearest_fz.get("px") else vp.get("px"),
+                "anchor_m": (
+                    [nearest_fz["x_m"], nearest_fz["y_m"]]
+                    if nearest_fz.get("x_m") is not None
+                    else ([vp["x_m"], vp["y_m"]] if vp.get("x_m") is not None else None)
+                ),
+                "trajectory": [nearest_fz],
+            })
+            continue
+
+        # LIVE BEAT TIMING:
+        # When sync_to_spoken_word=True, trigger AT the exact spoken word timestamp (zero 3-6s lag!)
+        # and clamp end strictly to the player's actual track visibility so stale passer pills drop immediately!
         inv_pair = inv_win_norm.get(norm_name) or inv_win_norm.get(last_tok)
-        if inv_pair is not None:
+        if sync_to_spoken_word:
+            spoken_abs_s = float(play_start_s) + spoken_rel_s
+            w_start = max(float(play_start_s), min(float(play_end_s) - 0.4, spoken_abs_s))
+            w_end = min(float(play_end_s), w_start + 2.8)
+            if all_tid_pts:
+                in_beat_pts = [pt for pt in all_tid_pts if (float(play_start_s) - 0.4) <= pt["t_s"] <= (float(play_end_s) + 0.4)]
+                if not in_beat_pts:
+                    continue
+                t_vis0 = float(in_beat_pts[0]["t_s"])
+                t_vis1 = float(in_beat_pts[-1]["t_s"])
+                # If the player already left the frame before their name is spoken, drop the stale pill!
+                if w_start > t_vis1 + float(max_presence_gap_s):
+                    logger.info(
+                        "[SpokenTag] Dropping stale live pill for %s (T%d exited at %.2fs before spoken %.2fs)",
+                        raw_name, tid, t_vis1, w_start,
+                    )
+                    continue
+                # If the player enters slightly after the word starts, snap cleanly to entry within 1.2s; else drop
+                if w_start < t_vis0 - 1.2:
+                    if t_vis0 <= float(play_end_s) - 0.3:
+                        w_start = t_vis0
+                        w_end = min(float(play_end_s), min(t_vis1, w_start + 2.8))
+                    else:
+                        continue
+                else:
+                    w_start = max(w_start, t_vis0)
+                    w_end = min(w_end, max(w_start + 0.5, t_vis1))
+        elif inv_pair is not None:
             w_start = max(float(play_start_s), min(float(play_end_s) - 0.5, float(inv_pair[0])))
             w_end = min(float(play_end_s), max(w_start + 1.5, float(inv_pair[1])))
-            # Cap live persistence to 4.5s so tags never clutter unrelated later play
             if w_end - w_start > 4.5:
                 w_end = w_start + 4.5
         else:
@@ -431,22 +605,30 @@ def emit_spoken_player_tags(
             w_start = max(float(play_start_s), center_s - 0.8)
             w_end = min(float(play_end_s), max(w_start + 2.5, center_s + 2.2))
 
-        track_pts = sorted(kf_by_tid.get(tid) or [], key=lambda d: abs(d["t_s"] - w_start))
+        track_pts = sorted(all_tid_pts, key=lambda d: abs(d["t_s"] - w_start))
+        # Keep full beat-window trajectory so downstream subtitle-startMs re-sync has real
+        # tracked coordinates across the entire beat (never clipping away earlier real points!)
         win_traj = [
-            pt for pt in (kf_by_tid.get(tid) or [])
+            pt for pt in all_tid_pts
+            if (float(play_start_s) - 0.6) <= pt["t_s"] <= (float(play_end_s) + 0.6)
+        ] if sync_to_spoken_word else [
+            pt for pt in all_tid_pts
             if (w_start - 0.6) <= pt["t_s"] <= (w_end + 0.6)
         ]
-        # Ensure trajectory strictly stays within actual track visibility bounds
         if win_traj:
             t_vis0 = float(win_traj[0]["t_s"])
             t_vis1 = float(win_traj[-1]["t_s"])
             if t_vis1 > t_vis0 + 0.3:
                 w_start = max(w_start, t_vis0)
                 w_end = min(w_end, max(w_start + 0.6, t_vis1))
+        elif sync_to_spoken_word and all_tid_pts:
+            # Never emit a ghost pill if zero real detections overlap the spoken window!
+            continue
         anchor = track_pts[0] if track_pts else None
         if not win_traj and anchor is not None:
             win_traj = [anchor]
 
+        seen_ids.add(tid)
         tags.append({
             "event": "playerTag",
             "track_id": tid,
@@ -455,6 +637,7 @@ def emit_spoken_player_tags(
             "team": str(vp.get("team") or ""),
             "start_sec": round(w_start, 2),
             "end_sec": round(w_end, 2),
+            "spoken_offset_s": round(spoken_rel_s, 3),
             "start_frame": int(round(w_start * eff_fps)),
             "end_frame": int(round(w_end * eff_fps)),
             "anchor_px": anchor["px"] if anchor else vp.get("px"),
@@ -468,18 +651,26 @@ def emit_spoken_player_tags(
     return tags
 
 
-def validate_golden_plate_director_script(script: Dict[str, Any]) -> List[str]:
+def validate_golden_plate_director_script(
+    script: Dict[str, Any],
+    strict_why_gate: Optional[bool] = None,
+) -> List[str]:
     """
     Validates ALL Golden-Plate `1.0x` Real-Time Director invariants:
       1. Live beats enforce `0.90 <= playbackRate <= 1.05` (ZERO `0.4x` slow-mo stretching!).
       2. Freeze beats enforce `4.0 <= freeze_duration_s <= 6.5` and continuous `F -> F+1` resume.
       3. Hard Non-Spoiler Sync Gate: zero shot/save/goal spoilers when `play_end_s < t_climax_s`.
       4. Climax alignment: climax beat spans `t_climax_s` (within `±1.5s`).
-      5. Objective Analyst Tone Lock: zero biased/inflammatory punditry phrases.
-      6. Zero banned jargon, meta-narration, or bolted textbook definitions.
+      5. Objective Analyst Tone Lock + Honesty Gate: zero bias, emotional mind-reading, or fake complexity.
+      6. Causal WHY Gate (when `strict_why_gate=True` or schema `>= 4.2`): rejects pure play-by-play
+         beats lacking an explicit causal connector (`because`, `which forces`, `leaving`, `so`, etc.).
+      7. Freeze 1 Timing Gate: when `t_pass_release_s` is present on Freeze 1, asserts `freeze_at_s <= t_pass_release_s + 0.5`.
+      8. Zero banned jargon, meta-narration, or bolted textbook definitions.
     """
     errs: List[str] = []
     t_climax = float(script.get("t_climax_s", 20.0))
+    schema_ver = str(script.get("schema_version") or "")
+    enforce_why = bool(strict_why_gate) if strict_why_gate is not None else schema_ver.startswith("4.2")
     beats = list(script.get("beats") or [])
     if not beats:
         return ["No beats in Golden Plate director script"]
@@ -506,12 +697,26 @@ def validate_golden_plate_director_script(script: Dict[str, Any]) -> List[str]:
                 errs.append(f"{bid}: freeze_duration_s={f_dur:.2f} outside [4.0, 6.5]")
             if b.get("freeze_at_s") is None:
                 errs.append(f"{bid}: freeze beat missing freeze_at_s")
+            else:
+                cc = b.get("causal_context") if isinstance(b.get("causal_context"), dict) else {}
+                t_rel_pass = cc.get("t_pass_release_s")
+                if t_rel_pass is not None and float(b["freeze_at_s"]) > float(t_rel_pass) + 0.50 + 1e-6:
+                    errs.append(
+                        f"{bid}: freeze_at_s={float(b['freeze_at_s']):.2f}s > t_pass_release_s + 0.5s ({float(t_rel_pass) + 0.5:.2f}s)"
+                    )
         else:
             errs.append(f"{bid}: unknown beat_type '{btype}'")
 
         bias_hits = find_bias_violations(nt)
         if bias_hits:
             errs.append(f"{bid}: bias_violations={bias_hits}")
+        emo_hits = find_emotional_or_fake_complexity_violations(nt)
+        if emo_hits:
+            errs.append(f"{bid}: emotional_or_fake_complexity={emo_hits}")
+        if enforce_why:
+            pbp_hits = find_play_by_play_violations(nt)
+            if pbp_hits:
+                errs.append(f"{bid}: play_by_play_without_why={pbp_hits}")
         spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax)
         if spoiler_hits:
             errs.append(f"{bid}: premature_climax_spoiler={spoiler_hits} (play_end_s={p_end:.2f} < t_climax_s={t_climax:.2f})")
@@ -3522,24 +3727,28 @@ def _find_clean_freeze_sec(
     video_path: Path | str,
     target_s: float,
     offsets: Sequence[float] = (0.0, -0.5, -0.4, -0.6, 0.5, -0.75),
+    max_target_s: Optional[float] = None,
 ) -> float:
     """
     Checks whether `target_s` lands on a mid-animation broadcast scorebar stub
     (e.g., DAZN/LaLiga `//` partial graphic at bottom-center or top-left closing box).
-    If so, offsets slightly within `offsets` to pick the cleanest nearby frame.
+    If so, offsets slightly within `offsets` to pick the cleanest nearby frame while
+    strictly respecting `max_target_s` (e.g. `<= t_pass_release + 0.5s` for Freeze 1).
     """
     vid_p = Path(video_path)
+    upper_cap = float(max_target_s) if max_target_s is not None else 1e9
     if not vid_p.is_file():
-        return round(float(target_s), 2)
+        return round(min(upper_cap, float(target_s)), 2)
     import cv2
 
     cap = cv2.VideoCapture(str(vid_p))
     if not cap.isOpened():
-        return round(float(target_s), 2)
+        return round(min(upper_cap, float(target_s)), 2)
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         dur_s = total_f / max(1.0, fps)
+        hi_s = min(max(0.5, dur_s - 0.5), upper_cap)
 
         def _score_frame(t_sec: float) -> Tuple[bool, float]:
             f_idx = max(0, min(max(0, total_f - 1), int(round(t_sec * fps))))
@@ -3568,11 +3777,10 @@ def _find_clean_freeze_sec(
             tl_ratio = float(bw_tl.mean())
 
             is_mid_anim_stub = (0.06 <= bc_ratio <= 0.46) or (tl_ratio >= 0.08)
-            # Lower penalty = cleaner (prefer clean grass bc_ratio < 0.06 & tl_ratio < 0.05)
             penalty = (bc_ratio if bc_ratio <= 0.46 else 0.02) + tl_ratio
             return (not is_mid_anim_stub), penalty
 
-        t0 = max(0.5, min(max(0.5, dur_s - 0.5), float(target_s)))
+        t0 = max(0.5, min(hi_s, float(target_s)))
         ok0, pen0 = _score_frame(t0)
         if ok0:
             return round(t0, 2)
@@ -3582,7 +3790,10 @@ def _find_clean_freeze_sec(
         for off in offsets:
             if abs(off) < 1e-6:
                 continue
-            cand_t = max(0.5, min(max(0.5, dur_s - 0.5), float(target_s) + float(off)))
+            cand_raw = float(target_s) + float(off)
+            if cand_raw > hi_s + 1e-6:
+                continue
+            cand_t = max(0.5, min(hi_s, cand_raw))
             ok_c, pen_c = _score_frame(cand_t)
             if ok_c:
                 logger.info(
@@ -4053,34 +4264,42 @@ def generate_golden_plate_director_script(
     as_ev = ws_chain.get("decisive_assist") or ws_chain.get("decisive_takeon")
     beaten_ev = ws_chain.get("beaten_defender")
     chosen_freezes: List[Dict[str, Any]] = []
+    t_pass_release_s: Optional[float] = None
     if tb_ev is not None and as_ev is not None:
-        t_tb_raw = float(tb_ev.get("t_rel_s", 16.5))
-        t_as_raw = float((ws_chain.get("decisive_takeon") or as_ev).get("t_rel_s", 19.2))
-        # Freeze 1 lands right as the through-ball splits the high line (past DAZN banner outro at 16.9s)
-        t_f1_target = max(4.0, min(t_climax_s - 3.0, t_tb_raw + 1.0))
-        # Freeze 2 lands right as the assister isolates the CB 1v1 / draws GK before the cut-back tap-in (~19.3s)
-        t_f2_target = max(t_f1_target + 1.8, min(t_climax_s - 0.8, t_as_raw + 0.9))
+        t_tb_raw = float(tb_ev.get("t_rel_s", 16.4))
+        t_pass_release_s = round(t_tb_raw, 2)
+        t_as_raw = float((ws_chain.get("decisive_takeon") or as_ev).get("t_rel_s", 18.4))
+        # Freeze 1 MUST anchor BEFORE / AT pass release (ball at passer's feet, runner beginning
+        # to separate from the back line — strictly <= t_pass_release + 0.5s, NEVER after ball beats defender!)
+        t_f1_target = max(4.0, min(t_tb_raw + 0.20, t_tb_raw - 0.55))
+        # Freeze 2 lands right as the assister isolates the defender 1v1 before the cut-back (~19.3s)
+        t_f2_target = max(t_f1_target + 2.0, min(t_climax_s - 0.8, t_as_raw + 0.9))
         chosen_freezes = [
             {
                 "archetype_id": "LINE_BREAKING_PASS",
                 "peak_t_s": round(t_f1_target, 2),
                 "confidence": 98,
-                "metrics": {"pass_dist_m": tb_ev.get("dist_m") or 30.0, "clock": tb_ev.get("clock")},
+                "metrics": {
+                    "pass_dist_m": tb_ev.get("dist_m") or 30.0,
+                    "clock": tb_ev.get("clock"),
+                    "t_pass_release_s": t_pass_release_s,
+                },
                 "involved_players": [
                     vp for vp in verified_players
                     if _normalize_ascii(vp.get("name")) in {
                         _normalize_ascii(tb_ev.get("player") or ""),
                         _normalize_ascii(as_ev.get("player") or ""),
-                        _normalize_ascii((beaten_ev or {}).get("player") or "Pau Cubarsi"),
+                        _normalize_ascii((beaten_ev or {}).get("player") or ""),
                     }
                 ],
                 "causal_context": {
                     "phase": "throughball_splits_high_line",
                     "passer": tb_ev.get("player"),
                     "runner": as_ev.get("player"),
-                    "beaten_defender": (beaten_ev or {}).get("player") or "Pau Cubarsí",
+                    "beaten_defender": (beaten_ev or {}).get("player"),
                     "pass_dist_m": tb_ev.get("dist_m") or 30.0,
                     "clock": tb_ev.get("clock"),
+                    "t_pass_release_s": t_pass_release_s,
                 },
             },
             {
@@ -4092,14 +4311,14 @@ def generate_golden_plate_director_script(
                     vp for vp in verified_players
                     if _normalize_ascii(vp.get("name")) in {
                         _normalize_ascii(as_ev.get("player") or ""),
-                        _normalize_ascii((beaten_ev or {}).get("player") or "Pau Cubarsi"),
+                        _normalize_ascii((beaten_ev or {}).get("player") or ""),
                         _normalize_ascii((resolved_climax_scorer or {}).get("name") or ""),
                     }
                 ],
                 "causal_context": {
                     "phase": "box_1v1_cutback_lane",
                     "carrier": as_ev.get("player"),
-                    "beaten_defender": (beaten_ev or {}).get("player") or "Pau Cubarsí",
+                    "beaten_defender": (beaten_ev or {}).get("player"),
                     "unmarked_runner": (resolved_climax_scorer or {}).get("name"),
                     "clock": as_ev.get("clock"),
                 },
@@ -4133,7 +4352,9 @@ def generate_golden_plate_director_script(
             chosen_freezes.append({"archetype_id": "TRANSITION_SETUP", "peak_t_s": t_alt, "confidence": 75, "metrics": {}, "involved_players": []})
             chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
 
-    f1_s = _find_clean_freeze_sec(vid_p, float(chosen_freezes[0]["peak_t_s"]))
+    f1_max_cap = (t_pass_release_s + 0.50) if t_pass_release_s is not None else None
+    f1_offsets = (0.0, -0.25, 0.20, -0.45, 0.40, -0.65) if t_pass_release_s is not None else (0.0, -0.5, -0.4, -0.6, 0.5, -0.75)
+    f1_s = _find_clean_freeze_sec(vid_p, float(chosen_freezes[0]["peak_t_s"]), offsets=f1_offsets, max_target_s=f1_max_cap)
     f2_s = _find_clean_freeze_sec(vid_p, float(chosen_freezes[1]["peak_t_s"])) if len(chosen_freezes) >= 2 else None
 
     # Build strict 1.0x chronological beat timeline (zero slow-mo, zero F+1 overlap, climax strictly inside final beat!)
@@ -4214,12 +4435,38 @@ def generate_golden_plate_director_script(
             end_s=slice_dur_s,
         )
 
+    # Pull objective match_context (game state, fresh subs, rest defense, turnover cause) from golden_plate.json
+    match_ctx = gp.get("match_context") if isinstance(gp.get("match_context"), dict) else {}
+    involved_fatigue: List[Dict[str, Any]] = []
+    pf_map = match_ctx.get("player_fatigue") if isinstance(match_ctx.get("player_fatigue"), dict) else {}
+    key_nm_set = {
+        _normalize_ascii(p.get("name") or "")
+        for p in verified_players
+        if p.get("name")
+    } | {
+        _normalize_ascii((ws_chain.get(k) or {}).get("player") or "")
+        for k in ("decisive_throughball", "decisive_takeon", "decisive_assist", "beaten_defender", "decisive_goal")
+    }
+    for pf_item in pf_map.values():
+        if _normalize_ascii(pf_item.get("name") or "") in key_nm_set:
+            involved_fatigue.append(pf_item)
+
     prompt_payload = {
         "attack_team": gp.get("attack_team"),
         "defend_team": gp.get("defend_team"),
         "t_climax_s": round(t_climax_s, 2),
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
+        "match_context": {
+            "minute": match_ctx.get("minute"),
+            "period": match_ctx.get("period"),
+            "scoreline": match_ctx.get("scoreline"),
+            "game_state": match_ctx.get("game_state"),
+            "rest_defense_ratio": match_ctx.get("rest_defense_ratio"),
+            "turnover_cause": match_ctx.get("turnover_cause"),
+            "involved_player_fatigue": involved_fatigue,
+            "fresh_sub_matchups": (match_ctx.get("fresh_sub_matchups") or [])[:4],
+        },
         "whoscored_possession_chain": [
             {
                 "t_rel_s": e.get("t_rel_s"),
@@ -4268,14 +4515,14 @@ def generate_golden_plate_director_script(
                 "freeze_duration_s": bs.get("freeze_duration_s"),
                 "is_climax_beat": bs["is_climax_beat"],
                 "target_words": (
-                    "16-22 words"
+                    "16-21 words"
                     if bs["beat_type"] == "freeze"
-                    else f"{max(10, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.2)))}-{max(14, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.7)))} words"
+                    else f"{max(6, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.0)))}-{max(8, int(round((bs['play_end_s'] - bs['play_start_s']) * 2.5)))} words"
                 ),
                 "max_words": (
-                    22
+                    21
                     if bs["beat_type"] == "freeze"
-                    else int(max(12, round((bs["play_end_s"] - bs["play_start_s"]) * 2.75)))
+                    else int(max(8, round((bs["play_end_s"] - bs["play_start_s"]) * 2.55)))
                 ),
                 "archetype_focus": (bs["archetype_ref"] or {}).get("archetype_id"),
                 "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
@@ -4287,22 +4534,26 @@ def generate_golden_plate_director_script(
     scorer_rule = ""
     if resolved_climax_scorer and resolved_climax_scorer.get("name"):
         scorer_rule = (
-            f"6. CLIMAX SCORER GROUND TRUTH (CRITICAL): The {resolved_climax_scorer.get('event_type', 'Goal')} at `t={t_climax_s:.1f}s` "
+            f"8. CLIMAX SCORER GROUND TRUTH (CRITICAL): The {resolved_climax_scorer.get('event_type', 'Goal')} at `t={t_climax_s:.1f}s` "
             f"is scored by **{resolved_climax_scorer['name']}** ({resolved_climax_scorer.get('team') or gp.get('attack_team')}). "
             "Inside the climax beat (`is_climax_beat == true`), credit the finish STRICTLY to this ground-truth scorer — "
-            "NEVER substitute a nearby tracked teammate (such as Jude Bellingham) as the scorer! Never name any subbed-off player.\n"
+            "NEVER substitute a nearby tracked teammate as the scorer! Never name any subbed-off player.\n"
         )
 
     prompt = (
-        "You are an elite, razor-sharp tactical football analyst (Le Coach / Football Meta style) narrating a 1.0x real-time breakdown.\n"
-        f"You are given ground-truth WhoScored events (`whoscored_possession_chain` & `key_turning_points`), `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
+        "You are an objective, zero-hallucination tactical football analyst explaining WHY a decisive play happened — NOT a play-by-play announcer.\n"
+        f"You are given objective `match_context` (minute, scoreline, game_state, fresh subs vs tired legs, rest_defense_ratio, turnover_cause), "
+        f"`whoscored_possession_chain`, `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
         f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
         "STRICT RULES:\n"
-        "1. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `target_words` / `max_words` (16–22 punchy words on every 5.3s freeze beat so the voice breathes cleanly without rushing).\n"
-        "2. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (i.e. `play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'. Build acute tension strictly from the tactical trap unfolding right now on screen!\n"
-        f"3. REAL CAUSAL CHAIN (MANDATORY): Explicitly trace the EXACT WhoScored event sequence — who won the ball, who played the line-breaking through-ball behind the high line, who beat which defender 1v1 in the box, what corridor opened, and (ONLY in the climax beat) who squared the cut-back assist and who finished the `{finish_type}`. Use ONLY `verified_players` and `whoscored_possession_chain` names — never invent names or use subbed-off players.\n"
-        "4. NO VAGUE FILLER (CRITICAL): BANNED clichés: 'creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'. Every freeze sentence MUST follow the concrete causal chain: [Named Ball Carrier / Passer] -> [Beaten or Pulled Defender / Stretched High Line] -> [Exact Opened Corridor / Cut-Back Lane].\n"
-        "5. OBJECTIVE ANALYST TONE LOCK: ZERO biased or inflammatory punditry ('undeserved', 'stolen', 'lucky', 'smash-and-grab', 'robbery', 'fluke'). ZERO raw clock timestamps, ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO robotic stage directions ('freeze the board', 'hold the frame', 'unfreeze it').\n"
+        "1. FORBID PURE PLAY-BY-PLAY (CRITICAL): NEVER write lines that only describe what the viewer already sees ('X passes to Y, who runs into the box'). "
+        "EVERY SINGLE BEAT (live AND freeze) MUST contain a grounded WHY using an explicit causal connector ('because', 'which forces', 'leaving', 'so', 'exposing', 'allowing').\n"
+        "2. GROUNDED IN `match_context` + `golden_plate`: Tie each WHY directly to real telemetry — e.g., late tied game state, fresh sub legs (`is_fresh_sub=true`, `minutes_played`) attacking an 87-minute defender, exposed rest defense (`rest_defense_ratio`), and the exact `turnover_cause`.\n"
+        "3. DEFENDER DILEMMA LENS (FREEZE BEATS): On Freeze 1 and Freeze 2, frame the defender's concrete binary dilemma (e.g., step out to close the ball and leave the lane behind, or hold central ground and concede the 1v1 against fresher legs).\n"
+        "4. HONESTY / ANTI-FORCED-COMPLEXITY RULE (CRITICAL): NEVER invent fake tactical masterplans, secret pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). If the data simply shows a loose recovery, tired legs, or a fresh sub exploiting open grass, state it plainly and honestly.\n"
+        "5. REAL-TIME 1.0x SYNC: Match every beat's word count strictly to `target_words` / `max_words` (16–22 punchy words on 5.3s freeze beats; concise 10–14 words on short 3s live transitions so audio never overflows).\n"
+        "6. HARD NON-SPOILER SYNC GATE (CRITICAL): For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
+        "7. OBJECTIVE ANALYST TONE & ZERO JARGON: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions ('freeze the board', 'hold the frame', 'unfreeze it'). Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
         f"{scorer_rule}"
         'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}}'
     )
@@ -4325,18 +4576,19 @@ def generate_golden_plate_director_script(
         key_diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
         eff_key = api_key.strip() if api_key is not None else load_pass3_api_key(dotenv_path=dotenv_path)
         if eff_key:
-            parts: List[Dict[str, Any]] = [{"text": prompt}]
-            if strip_meta and Path(strip_meta["path"]).is_file():
-                parts.append({"text": "1fps timestamped visual contact strip (every tile labeled t=XX.Xs):"})
-                parts.append({
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": base64.b64encode(Path(strip_meta["path"]).read_bytes()).decode("ascii"),
-                    }
-                })
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={eff_key}"
-            body = {"contents": [{"parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25}}
+            retry_feedback = ""
             for attempt in range(max(1, int(max_retries))):
+                parts: List[Dict[str, Any]] = [{"text": prompt + (f"\n\nCORRECTION REQUIRED FROM PREVIOUS ATTEMPT:\n{retry_feedback}" if retry_feedback else "")}]
+                if strip_meta and Path(strip_meta["path"]).is_file():
+                    parts.append({"text": "1fps timestamped visual contact strip (every tile labeled t=XX.Xs):"})
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(Path(strip_meta["path"]).read_bytes()).decode("ascii"),
+                        }
+                    })
+                body = {"contents": [{"parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25}}
                 try:
                     resp = requests.post(url, json=body, timeout=90)
                     if resp.status_code == 200:
@@ -4344,7 +4596,24 @@ def generate_golden_plate_director_script(
                         token_usage = _extract_gemini_token_usage(rj)
                         parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
                         if isinstance(parsed.get("narrations"), dict) and len(parsed["narrations"]) >= len(beat_specs):
-                            llm_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+                            cand_narrs = {str(k): strip_raw_clock_stamps(str(v)) for k, v in parsed["narrations"].items()}
+                            why_issues: List[str] = []
+                            for bs_chk in beat_specs:
+                                bid_c = bs_chk["beat_id"]
+                                txt_c = cand_narrs.get(bid_c, "")
+                                if find_play_by_play_violations(txt_c):
+                                    why_issues.append(f"{bid_c}: missing causal WHY connector ('because', 'which forces', 'leaving', 'so') -> '{txt_c}'")
+                                emo_c = find_emotional_or_fake_complexity_violations(txt_c)
+                                if emo_c:
+                                    why_issues.append(f"{bid_c}: banned emotional/fake-complexity {emo_c}")
+                                fil_c = find_filler_violations(txt_c)
+                                if fil_c:
+                                    why_issues.append(f"{bid_c}: banned filler {fil_c}")
+                            if why_issues and attempt + 1 < max_retries:
+                                retry_feedback = "; ".join(why_issues)
+                                logger.warning("[GoldenPlate Director] Retrying Gemini for WHY/Honesty gate (%d/%d): %s", attempt + 1, max_retries, retry_feedback)
+                                continue
+                            llm_narrs = cand_narrs
                             director_mode = "gemini_2.5_flash"
                             director_source = "gemini:gemini-2.5-flash"
                             _emit_live_director_stdout(token_usage)
@@ -4373,7 +4642,7 @@ def generate_golden_plate_director_script(
             reason=str(fail_reason or "Live gemini-2.5-flash did not succeed"),
         )
 
-    # Assemble final synchronized beats + mandatory playerTag events
+    # Assemble final synchronized beats + zero-lag spoken playerTag events (zero stale freeze pills!)
     beats_out: List[Dict[str, Any]] = []
     for bs in beat_specs:
         bid = bs["beat_id"]
@@ -4382,17 +4651,17 @@ def generate_golden_plate_director_script(
         if bid in llm_narrs:
             nt = llm_narrs[bid]
         elif is_c:
-            nt = f"The ball reaches the box in stride and the move ends with a {finish_type}."
+            nt = f"Because the back line is already stretched, the cut-back leaves an open finish for a {finish_type}."
         elif bs["beat_type"] == "freeze":
-            nt = f"Here is the structural shift: {arch_id} tilts the balance across the central corridor."
+            nt = f"This {arch_id} matters because it forces the nearest defender into a dilemma, leaving the central lane open."
         else:
-            nt = f"{gp.get('attack_team', 'Attack')} circulates patiently, testing the defensive block's spacing across the pitch."
+            nt = f"{gp.get('attack_team', 'Attack')} keeps the ball moving because the defending line is stretched, leaving space in behind."
 
-        # Sanitize any accidental spoiler/bias if Gemini slipped through on a non-climax beat
+        # Sanitize any accidental spoiler/bias/emotional mind-reading if LLM slipped through on a beat
         if not is_c and find_climax_spoiler_violations(nt, play_end_s=bs["play_end_s"], t_climax_s=t_climax_s):
-            nt = f"The spacing tightens around the ball as {gp.get('attack_team', 'the attacking side')} probes for an opening."
-        if find_bias_violations(nt):
-            nt = f"Execution in the decisive zone separates the two competing tactical plans."
+            nt = f"The spacing tightens around the ball because {gp.get('attack_team', 'the attacking side')} pins the back line, leaving a lane behind."
+        if find_bias_violations(nt) or find_emotional_or_fake_complexity_violations(nt):
+            nt = f"The decisive separation happens because the defending line is caught high, leaving open grass behind the full-back."
 
         beat_verified = list(verified_players)
         if is_c and climax_scorer_tag_candidate is not None and int(climax_scorer_tag_candidate.get("track_id", -1)) >= 0:
@@ -4407,6 +4676,10 @@ def generate_golden_plate_director_script(
             keyframes=kfs,
             dense_tracks=dense_tracks,
             player_involvement_windows=ws_chain.get("player_windows"),
+            beat_type=str(bs["beat_type"]),
+            freeze_at_s=bs.get("freeze_at_s"),
+            sync_to_spoken_word=True,
+            max_presence_gap_s=0.65,
         )
         beat_entry = {
             "beat_id": bid,
@@ -4425,26 +4698,30 @@ def generate_golden_plate_director_script(
         }
         beats_out.append(beat_entry)
 
-    # Clean broadcast intro & outro copy (zero leaked engineering jargon!)
+    # Clean broadcast intro & outro copy (objective WHY framing, zero engineering jargon!)
     att_full = str((meta.get("away_team") or {}).get("name") or gp.get("attack_team") or "Real Madrid")
     def_full = str((meta.get("home_team") or {}).get("name") or gp.get("defend_team") or "Barcelona")
     scorer_nm = str((resolved_climax_scorer or {}).get("name") or "Kylian Mbappé")
     assister_nm = str((as_ev or {}).get("player") or "Eduardo Camavinga")
     passer_nm = str((tb_ev or {}).get("player") or "Arda Güler")
-    intro_hook_txt = f"Watch how {att_full} dismantles {def_full}'s high line in twelve ruthless seconds."
-    outro_close_txt = f"{passer_nm}'s vision, {assister_nm}'s burst, and {scorer_nm}'s movement — clinical transition football."
+    min_disp = match_ctx.get("minute") or 87
+    sc_disp = match_ctx.get("scoreline") or "1-1"
+    intro_hook_txt = f"Tied {sc_disp} in minute {min_disp}: why {def_full}'s high line breaks open in one pass."
+    outro_close_txt = f"Fresh legs against tired legs — {passer_nm}'s release, {assister_nm}'s burst, and {scorer_nm}'s finish."
 
     script_out = {
-        "schema_version": "4.1_broadcast_realtime",
+        "schema_version": "4.2_causal_why_realtime",
         "source": director_source,
         "director_mode": director_mode,
         "token_usage": token_usage,
-        "tone_policy": "objective_tactical_analyst",
+        "tone_policy": "objective_why_tactical_analyst",
         "playback_policy": "strict_1.0x_realtime",
         "t_climax_s": round(t_climax_s, 2),
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
+        "match_context": match_ctx,
         "whoscored_chain_summary": {
+            "t_pass_release_s": t_pass_release_s,
             "throughball": tb_ev,
             "takeon": ws_chain.get("decisive_takeon"),
             "assist": ws_chain.get("decisive_assist"),
@@ -4461,8 +4738,9 @@ def generate_golden_plate_director_script(
         "beats": beats_out,
         "total_player_tags": sum(len(b["playerTags"]) for b in beats_out),
     }
-    errs = validate_golden_plate_director_script(script_out)
-    assert not errs, f"Golden-Plate 1.0x director script validation failed: {errs}"
+    errs = validate_golden_plate_director_script(script_out, strict_why_gate=True)
+    if errs:
+        raise ValueError(f"Golden-Plate 1.0x WHY director script validation failed: {errs}")
     out_p.write_text(json.dumps(script_out, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
         "[GoldenPlate Director] Saved %s | mode=%s | beats=%d | t_climax=%.1fs | playerTags=%d",
