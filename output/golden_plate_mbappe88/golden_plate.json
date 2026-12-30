@@ -1,0 +1,1409 @@
+{
+  "schema_version": "1.1_golden_plate",
+  "pitch_model": "105m_x_68m_attack_plus_x",
+  "supported_archetypes_count": 28,
+  "supported_archetypes": [
+    "LOW_BLOCK",
+    "MID_BLOCK",
+    "HIGH_PRESS",
+    "GEGENPRESS",
+    "PRESSING_TRIGGER",
+    "COVER_SHADOW",
+    "BROKEN_PRESS_LINK",
+    "OFFSIDE_TRAP",
+    "MAN_VS_ZONAL",
+    "REST_DEFENSE",
+    "COMPACTNESS_SCORE",
+    "RUN_IN_BEHIND",
+    "VACATED_SPACE_DUMMY",
+    "OVERLAP_UNDERLAP",
+    "THIRD_MAN_RUN",
+    "FALSE_9_DROP",
+    "PINNING",
+    "RAUMDEUTER_ARRIVAL",
+    "BETWEEN_THE_LINES",
+    "ZONE14_OR_HALFSPACE",
+    "LINE_BREAKING_PASS",
+    "OVERLOAD_TO_ISOLATE",
+    "CUT_BACK",
+    "COUNTERATTACK",
+    "DIRECT_SECOND_BALL",
+    "INVERTED_FB_BOX_MID",
+    "POSITIONAL_GRID_SUPERIORITY",
+    "TIKI_TAKA_PROBE"
+  ],
+  "attack_team": "REA",
+  "defend_team": "BAR",
+  "frames_analyzed": 24,
+  "passes_detected": 10,
+  "referees_excluded_count": 14,
+  "climax_anchor": {
+    "schema_version": "1.0_action_anchor",
+    "video_path": "F:\\Downloads\\bar.v.rma.full.laliga.25.10.2026.fullmatchsports.com\\bar.v.rma.full.laliga.25.10.2026.fullmatchsports.com.mp4",
+    "event_type": "GOAL",
+    "t_approx_sec": 5875.0,
+    "buffer_window_sec": [
+      5835.0,
+      5890.0
+    ],
+    "ocr": {
+      "score_change_detected": false,
+      "score_change_video_sec": null,
+      "prev_score": null,
+      "new_score": null,
+      "parsed_samples": 3,
+      "total_samples": 19
+    },
+    "contact_strips": [
+      {
+        "sheet_index": 1,
+        "path": "output\\golden_plate_mbappe88\\anchor_strips\\climax_strip_01.jpg",
+        "start_sec": 5835,
+        "end_sec": 5864,
+        "frame_count": 30
+      },
+      {
+        "sheet_index": 2,
+        "path": "output\\golden_plate_mbappe88\\anchor_strips\\climax_strip_02.jpg",
+        "start_sec": 5865,
+        "end_sec": 5890,
+        "frame_count": 26
+      }
+    ],
+    "climax": {
+      "t_climax_sec": 5863,
+      "raw_t_climax_sec": 5863,
+      "finish_type": "close-range tap-in",
+      "reasoning": "The live play shows the ball crossing the goal line as players celebrate around t=5863s in the wide angle view before the replay starts.",
+      "confidence": 95,
+      "ocr_adjusted": false,
+      "source": "gemini_2.5_flash",
+      "token_usage": {
+        "prompt_tokens": 2471,
+        "candidates_tokens": 80,
+        "total_tokens": 2551
+      }
+    },
+    "slice": {
+      "slice_path": "output\\golden_plate_mbappe88\\anchored_mbappe_88.mp4",
+      "slice_start_video_sec": 5843.0,
+      "slice_end_video_sec": 5867.0,
+      "slice_duration_sec": 24.0,
+      "climax_video_sec": 5863.0,
+      "climax_local_sec": 20.0,
+      "fps": 50.0
+    }
+  },
+  "match_context": {
+    "minute": 87,
+    "period": "2H",
+    "home_team": "Barcelona",
+    "away_team": "Real Madrid",
+    "home_short": "BAR",
+    "away_short": "REA",
+    "scoreline": "1-1",
+    "home_goals": 1,
+    "away_goals": 1,
+    "game_state": "tied_late_2h",
+    "rest_defense_ratio": {
+      "defenders_behind_ball": 2,
+      "opponent_outlets_behind_ball": 4,
+      "attacking_outlets_high": 4,
+      "ratio_str": "2v4",
+      "numeric_ratio": 0.5,
+      "in_attacking_phase": true,
+      "is_exposed": true,
+      "status": "EXPOSED",
+      "x_ball_m": 59.3,
+      "x_def_line_m": 44.1,
+      "sample_t_s": 23.0
+    },
+    "turnover_cause": {
+      "cause_type": "loose_ball_recovery",
+      "winner": "Jude Bellingham",
+      "winner_team": "REA",
+      "loser": null,
+      "loser_team": null,
+      "clock": "86:45",
+      "zone_x": 43.3,
+      "summary": "Jude Bellingham won possession via loose ball recovery"
+    },
+    "player_fatigue": {
+      "Joan García": {
+        "name": "Joan García",
+        "team": "BAR",
+        "shirt_no": 1,
+        "position": "GK",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Pau Cubarsí": {
+        "name": "Pau Cubarsí",
+        "team": "BAR",
+        "shirt_no": 5,
+        "position": "DC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Gerard Martín": {
+        "name": "Gerard Martín",
+        "team": "BAR",
+        "shirt_no": 18,
+        "position": "DC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "João Cancelo": {
+        "name": "João Cancelo",
+        "team": "BAR",
+        "shirt_no": 2,
+        "position": "DL",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Rodri": {
+        "name": "Rodri",
+        "team": "BAR",
+        "shirt_no": 16,
+        "position": "MC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Pedri": {
+        "name": "Pedri",
+        "team": "BAR",
+        "shirt_no": 8,
+        "position": "MC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Lamine Yamal": {
+        "name": "Lamine Yamal",
+        "team": "BAR",
+        "shirt_no": 10,
+        "position": "FWR",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Raphinha": {
+        "name": "Raphinha",
+        "team": "BAR",
+        "shirt_no": 11,
+        "position": "FW",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Anthony Gordon": {
+        "name": "Anthony Gordon",
+        "team": "BAR",
+        "shirt_no": 17,
+        "position": "FWL",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Gabriel Jesus": {
+        "name": "Gabriel Jesus",
+        "team": "BAR",
+        "shirt_no": 9,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 88,
+        "minutes_played": 0,
+        "is_fresh_sub": true
+      },
+      "Karim Adeyemi": {
+        "name": "Karim Adeyemi",
+        "team": "BAR",
+        "shirt_no": 14,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 87,
+        "minutes_played": 0,
+        "is_fresh_sub": true
+      },
+      "Frenkie de Jong": {
+        "name": "Frenkie de Jong",
+        "team": "BAR",
+        "shirt_no": 21,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 76,
+        "minutes_played": 11,
+        "is_fresh_sub": true
+      },
+      "Alejandro Balde": {
+        "name": "Alejandro Balde",
+        "team": "BAR",
+        "shirt_no": 3,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 29,
+        "minutes_played": 58,
+        "is_fresh_sub": false
+      },
+      "Andrii Lunin": {
+        "name": "Andrii Lunin",
+        "team": "REA",
+        "shirt_no": 13,
+        "position": "GK",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Ibrahima Konaté": {
+        "name": "Ibrahima Konaté",
+        "team": "REA",
+        "shirt_no": 16,
+        "position": "DC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Dean Huijsen": {
+        "name": "Dean Huijsen",
+        "team": "REA",
+        "shirt_no": 4,
+        "position": "DC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Marc Cucurella": {
+        "name": "Marc Cucurella",
+        "team": "REA",
+        "shirt_no": 17,
+        "position": "DL",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Aurélien Tchouaméni": {
+        "name": "Aurélien Tchouaméni",
+        "team": "REA",
+        "shirt_no": 14,
+        "position": "DMC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Arda Güler": {
+        "name": "Arda Güler",
+        "team": "REA",
+        "shirt_no": 15,
+        "position": "AMR",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Jude Bellingham": {
+        "name": "Jude Bellingham",
+        "team": "REA",
+        "shirt_no": 5,
+        "position": "AMC",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Yan Diomande": {
+        "name": "Yan Diomande",
+        "team": "REA",
+        "shirt_no": 25,
+        "position": "AML",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Kylian Mbappé": {
+        "name": "Kylian Mbappé",
+        "team": "REA",
+        "shirt_no": 10,
+        "position": "FW",
+        "is_starter": true,
+        "subbed_in_minute": null,
+        "minutes_played": 87,
+        "is_fresh_sub": false
+      },
+      "Eduardo Camavinga": {
+        "name": "Eduardo Camavinga",
+        "team": "REA",
+        "shirt_no": 6,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 82,
+        "minutes_played": 5,
+        "is_fresh_sub": true
+      },
+      "Denzel Dumfries": {
+        "name": "Denzel Dumfries",
+        "team": "REA",
+        "shirt_no": 24,
+        "position": "Sub",
+        "is_starter": false,
+        "subbed_in_minute": 64,
+        "minutes_played": 23,
+        "is_fresh_sub": false
+      }
+    },
+    "fresh_sub_matchups": [
+      {
+        "fresh_attacker": "Eduardo Camavinga",
+        "fresh_attacker_minutes": 5,
+        "subbed_in_minute": 82,
+        "fatigued_defender": "Pau Cubarsí",
+        "fatigued_defender_minutes": 87,
+        "minutes_delta": 82
+      },
+      {
+        "fresh_attacker": "Eduardo Camavinga",
+        "fresh_attacker_minutes": 5,
+        "subbed_in_minute": 82,
+        "fatigued_defender": "Gerard Martín",
+        "fatigued_defender_minutes": 87,
+        "minutes_delta": 82
+      },
+      {
+        "fresh_attacker": "Eduardo Camavinga",
+        "fresh_attacker_minutes": 5,
+        "subbed_in_minute": 82,
+        "fatigued_defender": "João Cancelo",
+        "fatigued_defender_minutes": 87,
+        "minutes_delta": 82
+      },
+      {
+        "fresh_attacker": "Eduardo Camavinga",
+        "fresh_attacker_minutes": 5,
+        "subbed_in_minute": 82,
+        "fatigued_defender": "Rodri",
+        "fatigued_defender_minutes": 87,
+        "minutes_delta": 82
+      },
+      {
+        "fresh_attacker": "Eduardo Camavinga",
+        "fresh_attacker_minutes": 5,
+        "subbed_in_minute": 82,
+        "fatigued_defender": "Pedri",
+        "fatigued_defender_minutes": 87,
+        "minutes_delta": 82
+      }
+    ]
+  },
+  "archetypes_detected_count": 14,
+  "high_confidence_count": 14,
+  "archetypes": [
+    {
+      "archetype_id": "RUN_IN_BEHIND",
+      "category": "attacking_movement",
+      "sub_tag": "UNTRACKED",
+      "t_start_s": 5.5,
+      "t_end_s": 7.0,
+      "peak_t_s": 7.0,
+      "confidence": 96,
+      "involved_players": [
+        {
+          "track_id": 2,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1631.8,
+            467.9
+          ],
+          "x_m": 77.88,
+          "y_m": 30.71
+        },
+        {
+          "track_id": 16,
+          "name": "Rodri",
+          "shirt_no": 16,
+          "team": "BAR",
+          "px": [
+            1521.7,
+            536.4
+          ],
+          "x_m": 73.62,
+          "y_m": 35.48
+        }
+      ],
+      "metrics": {
+        "runner_vx_mps": 8.62,
+        "runner_speed_mps": 8.64,
+        "last_defender_x_m": 75.37,
+        "defender_gap_m": 6.4,
+        "tracking_status": "UNTRACKED"
+      },
+      "overlay_spec": {
+        "primitive": "curved_arrow",
+        "coords_m": [
+          [
+            71.884,
+            30.71
+          ],
+          [
+            83.884,
+            30.71
+          ]
+        ],
+        "label": "RUN IN BEHIND (UNTRACKED)",
+        "color": "#22C55E"
+      }
+    },
+    {
+      "archetype_id": "OVERLOAD_TO_ISOLATE",
+      "category": "space_passing",
+      "sub_tag": null,
+      "t_start_s": 0.0,
+      "t_end_s": 0.0,
+      "peak_t_s": 0.0,
+      "confidence": 95,
+      "involved_players": [
+        {
+          "track_id": 1,
+          "name": "Arda Güler",
+          "shirt_no": 15,
+          "team": "REA",
+          "px": [
+            642.3,
+            897.0
+          ],
+          "x_m": 36.96,
+          "y_m": 59.08
+        },
+        {
+          "track_id": 2,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1358.6,
+            412.0
+          ],
+          "x_m": 74.62,
+          "y_m": 23.94
+        },
+        {
+          "track_id": 5,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1000.9,
+            325.5
+          ],
+          "x_m": 54.82,
+          "y_m": 16.66
+        },
+        {
+          "track_id": 7,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            402.1,
+            288.2
+          ],
+          "x_m": 20.44,
+          "y_m": 13.4
+        }
+      ],
+      "metrics": {
+        "ball_side_attackers": 5,
+        "ball_side_total_players": 10,
+        "isolated_flank_gap_m": 11.95,
+        "switch_width_m": 42.11
+      },
+      "overlay_spec": {
+        "primitive": "curved_arrow",
+        "coords_m": [
+          [
+            67.83,
+            16.965
+          ],
+          [
+            36.958,
+            59.079
+          ]
+        ],
+        "label": "OVERLOAD TO ISOLATE (12m FREE)",
+        "color": "#F59E0B"
+      }
+    },
+    {
+      "archetype_id": "BETWEEN_THE_LINES",
+      "category": "space_passing",
+      "sub_tag": null,
+      "t_start_s": 0.0,
+      "t_end_s": 21.0,
+      "peak_t_s": 2.0,
+      "confidence": 95,
+      "involved_players": [
+        {
+          "track_id": 2,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1177.8,
+            425.4
+          ],
+          "x_m": 60.44,
+          "y_m": 25.94
+        }
+      ],
+      "metrics": {
+        "nearest_defender_m": 14.51,
+        "frames_in_pocket": 21
+      },
+      "overlay_spec": {
+        "primitive": "hatched_zone",
+        "coords_m": [
+          [
+            60.435,
+            25.943
+          ]
+        ],
+        "label": "BETWEEN THE LINES",
+        "color": "#FACC15"
+      }
+    },
+    {
+      "archetype_id": "COVER_SHADOW",
+      "category": "defensive_pressing",
+      "sub_tag": null,
+      "t_start_s": 9.0,
+      "t_end_s": 12.0,
+      "peak_t_s": 9.0,
+      "confidence": 95,
+      "involved_players": [
+        {
+          "track_id": 16,
+          "name": "Rodri",
+          "shirt_no": 16,
+          "team": "BAR",
+          "px": [
+            1526.9,
+            607.8
+          ],
+          "x_m": 77.31,
+          "y_m": 40.33
+        },
+        {
+          "track_id": 13,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1307.8,
+            696.2
+          ],
+          "x_m": 69.77,
+          "y_m": 45.96
+        },
+        {
+          "track_id": 2,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1778.8,
+            487.1
+          ],
+          "x_m": 86.58,
+          "y_m": 32.17
+        }
+      ],
+      "metrics": {
+        "lane_block_perp_dist_m": 0.42,
+        "events_count": 4
+      },
+      "overlay_spec": {
+        "primitive": "cover_shadow_cone",
+        "coords_m": [
+          [
+            69.774,
+            45.959
+          ],
+          [
+            77.306,
+            40.326
+          ],
+          [
+            86.581,
+            32.175
+          ]
+        ],
+        "label": "COVER SHADOW",
+        "color": "#FACC15"
+      }
+    },
+    {
+      "archetype_id": "POSITIONAL_GRID_SUPERIORITY",
+      "category": "macro_systems",
+      "sub_tag": "NUMERICAL",
+      "t_start_s": 6.0,
+      "t_end_s": 7.0,
+      "peak_t_s": 7.0,
+      "confidence": 94,
+      "involved_players": [
+        {
+          "track_id": 1,
+          "name": "Arda Güler",
+          "shirt_no": 15,
+          "team": "REA",
+          "px": [
+            1044.7,
+            782.2
+          ],
+          "x_m": 56.95,
+          "y_m": 51.19
+        },
+        {
+          "track_id": 5066,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            764.6,
+            644.4
+          ],
+          "x_m": 47.66,
+          "y_m": 42.65
+        },
+        {
+          "track_id": 13,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1421.3,
+            687.3
+          ],
+          "x_m": 69.51,
+          "y_m": 45.37
+        },
+        {
+          "track_id": 14,
+          "name": "Jude Bellingham",
+          "shirt_no": 5,
+          "team": "REA",
+          "px": [
+            1257.1,
+            489.6
+          ],
+          "x_m": 64.62,
+          "y_m": 32.24
+        }
+      ],
+      "metrics": {
+        "superiority_type": "NUMERICAL",
+        "attackers_in_zone": 6,
+        "defenders_in_zone": 1
+      },
+      "overlay_spec": {
+        "primitive": "hatched_zone",
+        "coords_m": [
+          [
+            56.762,
+            38.139
+          ]
+        ],
+        "label": "NUMERICAL 6v1",
+        "color": "#10B981"
+      }
+    },
+    {
+      "archetype_id": "FALSE_9_DROP",
+      "category": "attacking_movement",
+      "sub_tag": null,
+      "t_start_s": 9.0,
+      "t_end_s": 15.0,
+      "peak_t_s": 15.0,
+      "confidence": 94,
+      "involved_players": [
+        {
+          "track_id": 5065,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            415.5,
+            555.0
+          ],
+          "x_m": 40.35,
+          "y_m": 37.1
+        }
+      ],
+      "metrics": {
+        "drop_depth_m": 23.57,
+        "start_x_m": 63.93,
+        "end_x_m": 40.35
+      },
+      "overlay_spec": {
+        "primitive": "curved_arrow",
+        "coords_m": [
+          [
+            63.927,
+            35.701
+          ],
+          [
+            40.353,
+            37.104
+          ]
+        ],
+        "label": "FALSE-9 DROP (23.6m)",
+        "color": "#A855F7"
+      }
+    },
+    {
+      "archetype_id": "MID_BLOCK",
+      "category": "defensive_blocks",
+      "sub_tag": null,
+      "t_start_s": 7.0,
+      "t_end_s": 21.0,
+      "peak_t_s": 18.0,
+      "confidence": 92,
+      "involved_players": [
+        {
+          "track_id": 8,
+          "name": "João Cancelo",
+          "shirt_no": 2,
+          "team": "BAR",
+          "px": [
+            931.8,
+            473.1
+          ],
+          "x_m": 52.69,
+          "y_m": 31.67
+        },
+        {
+          "track_id": 9,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            779.2,
+            566.5
+          ],
+          "x_m": 48.1,
+          "y_m": 37.92
+        },
+        {
+          "track_id": 16,
+          "name": "Rodri",
+          "shirt_no": 16,
+          "team": "BAR",
+          "px": [
+            632.5,
+            668.8
+          ],
+          "x_m": 43.93,
+          "y_m": 44.4
+        },
+        {
+          "track_id": 27,
+          "name": "Pau Cubarsí",
+          "shirt_no": 5,
+          "team": "BAR",
+          "px": [
+            1310.4,
+            717.5
+          ],
+          "x_m": 63.74,
+          "y_m": 47.36
+        },
+        {
+          "track_id": 31,
+          "name": "Raphinha",
+          "shirt_no": 11,
+          "team": "BAR",
+          "px": [
+            1414.5,
+            628.0
+          ],
+          "x_m": 67.09,
+          "y_m": 41.86
+        }
+      ],
+      "metrics": {
+        "line_of_engagement_from_goal_m": 58.57,
+        "block_depth_m": 23.16,
+        "frames_sustained": 8
+      },
+      "overlay_spec": {
+        "primitive": "formation_line",
+        "coords_m": [
+          [
+            52.69,
+            31.669
+          ],
+          [
+            48.096,
+            37.919
+          ],
+          [
+            43.932,
+            44.398
+          ],
+          [
+            63.745,
+            47.357
+          ],
+          [
+            67.095,
+            41.858
+          ]
+        ],
+        "label": "MID BLOCK (59m)",
+        "color": "#60A5FA"
+      }
+    },
+    {
+      "archetype_id": "PINNING",
+      "category": "attacking_movement",
+      "sub_tag": null,
+      "t_start_s": 4.0,
+      "t_end_s": 21.0,
+      "peak_t_s": 18.0,
+      "confidence": 92,
+      "involved_players": [
+        {
+          "track_id": 13,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1349.2,
+            616.9
+          ],
+          "x_m": 65.19,
+          "y_m": 41.16
+        },
+        {
+          "track_id": 31,
+          "name": "Raphinha",
+          "shirt_no": 11,
+          "team": "BAR",
+          "px": [
+            1414.5,
+            628.0
+          ],
+          "x_m": 67.09,
+          "y_m": 41.86
+        },
+        {
+          "track_id": 2,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            752.1,
+            449.8
+          ],
+          "x_m": 47.06,
+          "y_m": 30.06
+        }
+      ],
+      "metrics": {
+        "pin_distance_m": 2.03,
+        "frames_pinned": 19
+      },
+      "overlay_spec": {
+        "primitive": "spotlight_ring",
+        "coords_m": [
+          [
+            65.186,
+            41.157
+          ],
+          [
+            67.095,
+            41.858
+          ]
+        ],
+        "label": "PINNING DEFENDER",
+        "color": "#F59E0B"
+      }
+    },
+    {
+      "archetype_id": "INVERTED_FB_BOX_MID",
+      "category": "macro_systems",
+      "sub_tag": null,
+      "t_start_s": 2.0,
+      "t_end_s": 16.0,
+      "peak_t_s": 10.0,
+      "confidence": 90,
+      "involved_players": [
+        {
+          "track_id": 17,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            586.1,
+            435.8
+          ],
+          "x_m": 47.54,
+          "y_m": 28.59
+        },
+        {
+          "track_id": 7,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            688.1,
+            317.7
+          ],
+          "x_m": 50.72,
+          "y_m": 19.82
+        },
+        {
+          "track_id": 21,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            683.5,
+            613.3
+          ],
+          "x_m": 51.36,
+          "y_m": 40.71
+        },
+        {
+          "track_id": 5065,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            915.0,
+            563.0
+          ],
+          "x_m": 58.92,
+          "y_m": 37.4
+        }
+      ],
+      "metrics": {
+        "box_area_m2": 237.6,
+        "frames_held": 10
+      },
+      "overlay_spec": {
+        "primitive": "pressing_cage",
+        "coords_m": [
+          [
+            47.544,
+            28.595
+          ],
+          [
+            50.722,
+            19.818
+          ],
+          [
+            51.362,
+            40.71
+          ],
+          [
+            58.917,
+            37.399
+          ]
+        ],
+        "label": "BOX MIDFIELD",
+        "color": "#A855F7"
+      }
+    },
+    {
+      "archetype_id": "OVERLAP_UNDERLAP",
+      "category": "attacking_movement",
+      "sub_tag": "OVERLAP",
+      "t_start_s": 10.5,
+      "t_end_s": 12.0,
+      "peak_t_s": 12.0,
+      "confidence": 86,
+      "involved_players": [
+        {
+          "track_id": 13,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1055.9,
+            687.8
+          ],
+          "x_m": 66.72,
+          "y_m": 45.47
+        },
+        {
+          "track_id": 1,
+          "name": "Arda Güler",
+          "shirt_no": 15,
+          "team": "REA",
+          "px": [
+            1263.7,
+            923.2
+          ],
+          "x_m": 72.69,
+          "y_m": 59.2
+        }
+      ],
+      "metrics": {
+        "run_type": "OVERLAP",
+        "runner_vx_mps": 4.01,
+        "lateral_offset_m": 13.73
+      },
+      "overlay_spec": {
+        "primitive": "curved_arrow",
+        "coords_m": [
+          [
+            66.716,
+            45.472
+          ],
+          [
+            72.69,
+            59.202
+          ]
+        ],
+        "label": "OVERLAP RUN",
+        "color": "#38BDF8"
+      }
+    },
+    {
+      "archetype_id": "REST_DEFENSE",
+      "category": "defensive_blocks",
+      "sub_tag": "EXPOSED",
+      "t_start_s": 8.0,
+      "t_end_s": 23.0,
+      "peak_t_s": 23.0,
+      "confidence": 86,
+      "involved_players": [
+        {
+          "track_id": 5,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            680.9,
+            450.0
+          ],
+          "x_m": 44.12,
+          "y_m": 29.13
+        },
+        {
+          "track_id": 32,
+          "name": "Jude Bellingham",
+          "shirt_no": 5,
+          "team": "REA",
+          "px": [
+            341.8,
+            442.3
+          ],
+          "x_m": 33.59,
+          "y_m": 28.58
+        }
+      ],
+      "metrics": {
+        "rest_defenders": 2,
+        "opponent_outlets": 4,
+        "numerical_balance": -2
+      },
+      "overlay_spec": {
+        "primitive": "formation_line",
+        "coords_m": [
+          [
+            44.12,
+            29.129
+          ],
+          [
+            33.585,
+            28.576
+          ]
+        ],
+        "label": "REST DEFENSE (2v4)",
+        "color": "#F59E0B"
+      }
+    },
+    {
+      "archetype_id": "ZONE14_OR_HALFSPACE",
+      "category": "space_passing",
+      "sub_tag": "RIGHT_HALF_SPACE",
+      "t_start_s": 9.0,
+      "t_end_s": 12.0,
+      "peak_t_s": 9.0,
+      "confidence": 83,
+      "involved_players": [
+        {
+          "track_id": 13,
+          "name": null,
+          "shirt_no": null,
+          "team": "REA",
+          "px": [
+            1307.8,
+            696.2
+          ],
+          "x_m": 69.77,
+          "y_m": 45.96
+        }
+      ],
+      "metrics": {
+        "zone": "RIGHT_HALF_SPACE",
+        "frames_controlled": 2
+      },
+      "overlay_spec": {
+        "primitive": "hatched_zone",
+        "coords_m": [
+          [
+            69.774,
+            45.959
+          ]
+        ],
+        "label": "RIGHT HALF SPACE",
+        "color": "#38BDF8"
+      }
+    },
+    {
+      "archetype_id": "COMPACTNESS_SCORE",
+      "category": "defensive_blocks",
+      "sub_tag": null,
+      "t_start_s": 0.0,
+      "t_end_s": 21.0,
+      "peak_t_s": 11.0,
+      "confidence": 79,
+      "involved_players": [
+        {
+          "track_id": 3,
+          "name": "Gerard Martín",
+          "shirt_no": 18,
+          "team": "BAR",
+          "px": [
+            1557.1,
+            809.0
+          ],
+          "x_m": 80.5,
+          "y_m": 52.76
+        },
+        {
+          "track_id": 8,
+          "name": "João Cancelo",
+          "shirt_no": 2,
+          "team": "BAR",
+          "px": [
+            1400.3,
+            351.0
+          ],
+          "x_m": 77.52,
+          "y_m": 22.42
+        },
+        {
+          "track_id": 9,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            955.3,
+            728.1
+          ],
+          "x_m": 61.98,
+          "y_m": 47.94
+        },
+        {
+          "track_id": 10,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            714.8,
+            406.1
+          ],
+          "x_m": 53.69,
+          "y_m": 26.5
+        },
+        {
+          "track_id": 12,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            831.9,
+            253.7
+          ],
+          "x_m": 57.51,
+          "y_m": 14.88
+        },
+        {
+          "track_id": 16,
+          "name": "Rodri",
+          "shirt_no": 16,
+          "team": "BAR",
+          "px": [
+            1252.8,
+            619.3
+          ],
+          "x_m": 71.61,
+          "y_m": 41.12
+        }
+      ],
+      "metrics": {
+        "compactness_0_100": 50.5,
+        "mean_vertical_depth_m": 41.81,
+        "mean_horizontal_width_m": 34.65,
+        "mean_hull_area_m2": 954.0
+      },
+      "overlay_spec": {
+        "primitive": "pressing_cage",
+        "coords_m": [
+          [
+            80.498,
+            52.757
+          ],
+          [
+            77.517,
+            22.422
+          ],
+          [
+            61.982,
+            47.94
+          ],
+          [
+            53.693,
+            26.502
+          ],
+          [
+            57.511,
+            14.88
+          ],
+          [
+            71.609,
+            41.121
+          ]
+        ],
+        "label": "COMPACTNESS 51/100",
+        "color": "#38BDF8"
+      }
+    },
+    {
+      "archetype_id": "MAN_VS_ZONAL",
+      "category": "defensive_blocks",
+      "sub_tag": "ZONAL_BLOCK",
+      "t_start_s": 0.0,
+      "t_end_s": 23.0,
+      "peak_t_s": 11.5,
+      "confidence": 76,
+      "involved_players": [
+        {
+          "track_id": 3,
+          "name": "Gerard Martín",
+          "shirt_no": 18,
+          "team": "BAR",
+          "px": [
+            1501.7,
+            792.9
+          ],
+          "x_m": 80.29,
+          "y_m": 51.81
+        },
+        {
+          "track_id": 6,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            780.0,
+            704.1
+          ],
+          "x_m": 58.05,
+          "y_m": 46.48
+        },
+        {
+          "track_id": 9,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            933.5,
+            667.9
+          ],
+          "x_m": 62.86,
+          "y_m": 44.23
+        },
+        {
+          "track_id": 12,
+          "name": null,
+          "shirt_no": null,
+          "team": "BAR",
+          "px": [
+            782.6,
+            262.5
+          ],
+          "x_m": 57.37,
+          "y_m": 15.65
+        },
+        {
+          "track_id": 16,
+          "name": "Rodri",
+          "shirt_no": 16,
+          "team": "BAR",
+          "px": [
+            1237.2,
+            622.7
+          ],
+          "x_m": 72.58,
+          "y_m": 41.36
+        }
+      ],
+      "metrics": {
+        "scheme": "ZONAL_BLOCK",
+        "man_marking_pairs": 0,
+        "tracked_defenders": 12
+      },
+      "overlay_spec": {
+        "primitive": "formation_line",
+        "coords_m": [
+          [
+            80.288,
+            51.812
+          ],
+          [
+            58.051,
+            46.479
+          ],
+          [
+            62.857,
+            44.231
+          ],
+          [
+            57.374,
+            15.655
+          ],
+          [
+            72.581,
+            41.361
+          ]
+        ],
+        "label": "ZONAL BLOCK",
+        "color": "#A855F7"
+      }
+    }
+  ]
+}

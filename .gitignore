@@ -2,7 +2,10 @@ node_modules/
 *.log
 .n8n-sync-events.jsonl
 .n8n-state.json
-output/
+output/*
+!output/golden_plate_mbappe88/
+output/golden_plate_mbappe88/*
+!output/golden_plate_mbappe88/golden_plate.json
 output/**/*.mp4
 output/**/*.pkl
 output/**/*.jpg
