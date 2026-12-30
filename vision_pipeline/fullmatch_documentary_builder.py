@@ -1924,6 +1924,49 @@ def build_golden_plate_proof_payload(
             beat_subtitle_words=beat_sub_words,
             beat_start_ms=cursor_s * 1000.0,
         )
+        # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
+        # track the primary visible attacking carrier/runner in this window so no live beat is naked!
+        if btype == "live" and ov["overlayCount"] == 0 and isinstance(timeline_data, dict):
+            dense_tracks_fb = timeline_data.get("dense_tracks") if isinstance(timeline_data.get("dense_tracks"), dict) else {}
+            best_fb_tag: Optional[Dict[str, Any]] = None
+            best_fb_score = -1e9
+            for tid_k, meta_v in verified_by_tid.items():
+                if str(meta_v.get("team") or "") != att_team:
+                    continue
+                pts_d = dense_tracks_fb.get(str(int(tid_k))) or []
+                in_win = [pt for pt in pts_d if (p_start - 0.3) <= float(pt[0]) <= (p_end + 0.3)]
+                if len(in_win) < 3:
+                    continue
+                # Prefer the most advanced attacking runner/carrier visible in the window
+                mean_x = sum(float(pt[1]) for pt in in_win) / float(len(in_win))
+                if mean_x > best_fb_score:
+                    best_fb_score = mean_x
+                    mid_pt = in_win[len(in_win) // 2]
+                    best_fb_tag = {
+                        "track_id": int(tid_k),
+                        "name": str(meta_v["name"]),
+                        "team": att_team,
+                        "start_sec": float(in_win[0][0]),
+                        "end_sec": float(in_win[-1][0]),
+                        "anchor_px": [float(mid_pt[1]), float(mid_pt[2])],
+                        "trajectory": [{"t_s": float(pt[0]), "px": [float(pt[1]), float(pt[2])]} for pt in in_win],
+                    }
+            if best_fb_tag is not None:
+                ov = map_golden_plate_overlays_to_beat(
+                    beat_type=btype,
+                    player_tags=[best_fb_tag],
+                    archetype=None,
+                    seg_frames=seg_f,
+                    beat_play_start_s=p_start,
+                    beat_play_end_s=p_end,
+                    fps=fps,
+                    src_w=src_w,
+                    src_h=src_h,
+                    attack_team=att_team,
+                    defend_team=def_team,
+                    beat_subtitle_words=None,
+                    beat_start_ms=cursor_s * 1000.0,
+                )
         total_overlay_count += ov["overlayCount"]
 
         # Master each beat WAV to -14 LUFS with synchronized broadcast SFX (freeze whoosh, draw ticks, goal riser + impact!)

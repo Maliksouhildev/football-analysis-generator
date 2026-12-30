@@ -250,7 +250,7 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"tied\s+(?:match|game|late)|"
     r"level\s+late"
     r")\b"
-    r"|\b(?:step|hold|cover|drop|track|close|stay|press|block|follow|commit|mark|challenge|protect|defend)\b[^.!?;]{2,48}\bor\b"
+    r"|\b(?:engage|dive|attack|contain|tackle|shut|concede|step|hold|cover|drop|track|close|stay|press|block|follow|commit|mark|challenge|protect|defend)\b[^.!?;]{2,48}\bor\b"
     r"|with\s+\w+(?:\s+\w+){0,3}\s+behind\s+the\s+ball"
     r"|[:—]\s+\w+"
     r")",
@@ -4771,6 +4771,21 @@ def generate_golden_plate_director_script(
                                 max_w_c = _beat_budget(bs_chk)
                                 if len(txt_c.split()) > max_w_c + 4:
                                     why_issues.append(f"{bid_c}: {len(txt_c.split())} words exceeds strict budget {max_w_c} words")
+                                # Enforce pre-event sub-segment fill so internal live silence stays <= 1.2s!
+                                for ss_chk in (bs_chk.get("sub_segment_specs") or []):
+                                    ss_id = ss_chk["sub_id"]
+                                    ss_txt = str(cand_subs.get(ss_id) or "").strip()
+                                    ss_dur = max(0.5, float(ss_chk["end_s"]) - float(ss_chk["start_s"]))
+                                    ss_max = int(ss_chk.get("max_words") or compute_max_words_for_duration(ss_dur))
+                                    if not ss_txt:
+                                        why_issues.append(f"{ss_id}: missing sub_narration")
+                                    elif ss_dur >= 6.0 and len(ss_txt.split()) < max(16, int(ss_max * 0.72)):
+                                        why_issues.append(
+                                            f"{ss_id}: only {len(ss_txt.split())} words for {ss_dur:.1f}s window "
+                                            f"(must write {max(16, int(ss_max * 0.75))}–{ss_max} words so silence stays <= 1.2s)"
+                                        )
+                                    elif len(ss_txt.split()) > ss_max + 2:
+                                        why_issues.append(f"{ss_id}: {len(ss_txt.split())} words exceeds {ss_max} words")
                             # Enforce count("because") <= 1 across ENTIRE chapter!
                             all_ch_texts = [
                                 (" ".join(cand_subs[ss["sub_id"]] for ss in bs_chk["sub_segment_specs"])
