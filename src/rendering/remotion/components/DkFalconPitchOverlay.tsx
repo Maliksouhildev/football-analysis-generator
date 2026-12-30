@@ -977,18 +977,103 @@ export const DkFalconFloorLayer: React.FC<{
   );
 };
 
+export interface RepelledTagPosition {
+  x: number;
+  y: number;
+}
+
+/**
+ * Deterministic 2D Screen-Space Label Collision Repeller.
+ * Enforces minimum `minDyPx` (52px) vertical AND `minDxPx` (90px) horizontal clearance
+ * between any two FloatingTag labels / callouts (`+1`, `1V1`), AND nudges labels away
+ * from other players' ground discs so a defender's name never sits on another player's legs.
+ */
+export const computeRepelledTagPositions = (
+  items: { x: number; y: number; trackId?: number; isCallout?: boolean }[],
+  discs: { x: number; y: number; trackId?: number }[],
+  canvasW: number,
+  canvasH: number,
+  minDxPx: number = 90,
+  minDyPx: number = 52
+): RepelledTagPosition[] => {
+  const pos = items.map((it) => ({
+    x: Math.max(96, Math.min(canvasW - 96, it.x)),
+    y: Math.max(52, Math.min(canvasH * 0.76, it.y)),
+  }));
+
+  // 1) Push tags clear of OTHER players' feet/discs (prevents CUBARSÍ sitting over CAMAVINGA's boots)
+  for (let i = 0; i < pos.length; i++) {
+    const it = items[i];
+    for (const d of discs) {
+      if (it.trackId !== undefined && d.trackId !== undefined && it.trackId === d.trackId) continue;
+      const dx = pos[i].x - d.x;
+      const dy = pos[i].y - d.y;
+      if (Math.abs(dx) < 68 && Math.abs(dy) < 38) {
+        // Shift horizontally away from the foreign disc or slightly downward if below
+        const dirX = dx >= 0 ? 1 : -1;
+        pos[i].x = Math.max(96, Math.min(canvasW - 96, d.x + dirX * 76));
+      }
+    }
+  }
+
+  // 2) Iterative pairwise 2D repulsion (minDxPx=90, minDyPx=52)
+  for (let iter = 0; iter < 12; iter++) {
+    let moved = false;
+    for (let i = 0; i < pos.length; i++) {
+      for (let j = i + 1; j < pos.length; j++) {
+        const dx = pos[j].x - pos[i].x;
+        const dy = pos[j].y - pos[i].y;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        if (absDx < minDxPx && absDy < minDyPx) {
+          moved = true;
+          const overlapY = minDyPx - absDy;
+          const overlapX = minDxPx - absDx;
+          // Prefer vertical separation when stacked closely; push callouts horizontally if crowded
+          if (overlapY <= overlapX * 0.9 || (!items[i].isCallout && !items[j].isCallout)) {
+            const pushY = overlapY * 0.55 + 2;
+            if (dy >= 0) {
+              pos[i].y = Math.max(50, pos[i].y - pushY);
+              pos[j].y = Math.min(canvasH * 0.76, pos[j].y + pushY);
+            } else {
+              pos[i].y = Math.min(canvasH * 0.76, pos[i].y + pushY);
+              pos[j].y = Math.max(50, pos[j].y - pushY);
+            }
+          } else {
+            const pushX = overlapX * 0.55 + 4;
+            const dirX = dx >= 0 ? 1 : -1;
+            if (items[j].isCallout) {
+              pos[j].x = Math.max(96, Math.min(canvasW - 96, pos[j].x + dirX * (overlapX + 8)));
+            } else if (items[i].isCallout) {
+              pos[i].x = Math.max(96, Math.min(canvasW - 96, pos[i].x - dirX * (overlapX + 8)));
+            } else {
+              pos[i].x = Math.max(96, Math.min(canvasW - 96, pos[i].x - dirX * pushX));
+              pos[j].x = Math.max(96, Math.min(canvasW - 96, pos[j].x + dirX * pushX));
+            }
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  return pos;
+};
+
 /**
  * Layer 4: Screen-Upright Borderless Floating Typography (`DkFalconForegroundTagsLayer`)
- * Rendered ON TOP of `freeze_fg_cutout.png` so names & `+1`/`1v1` callouts sit crisply above players' heads.
+ * Rendered ON TOP of `freeze_fg_cutout.png` with deterministic 2D collision repulsion
+ * (min 52px vertical / 90px horizontal clearance between any two tags/callouts).
  */
 export const DkFalconForegroundTagsLayer: React.FC<{
   tags?: DkFloatingTagSpec[];
   zones?: DkNeonZoneSpec[];
+  discs?: DkGroundDiscSpec[];
   startFrame: number;
   durationFrames: number;
   canvasW: number;
   canvasH: number;
-}> = ({ tags = [], zones = [], startFrame, durationFrames, canvasW, canvasH }) => {
+}> = ({ tags = [], zones = [], discs = [], startFrame, durationFrames, canvasW, canvasH }) => {
   const absFrame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const relFrame = absFrame - startFrame;
@@ -1003,23 +1088,22 @@ export const DkFalconForegroundTagsLayer: React.FC<{
   );
   if (exitAlpha <= 0.01) return null;
 
-  // Lightweight vertical anti-overlap repulsion so floating borderless labels stay readable
-  const placed: { x: number; y: number }[] = [];
-  const adjustedOffsets = new Map<number, number>();
-  tags.forEach((t, idx) => {
+  const rawItems = tags.map((t) => {
     const [xp, yp] = resolveTrajPct(t.xPct, t.yPct, t.trajectory, absFrame);
     const { headOffsetPx } = perspectiveMetrics(yp);
-    const ax = (xp / 100) * canvasW;
     const baseOff = t.headOffsetPx ?? headOffsetPx;
-    let curY = (yp / 100) * canvasH - baseOff;
-    for (const pl of placed) {
-      if (Math.abs(ax - pl.x) < 135 && Math.abs(curY - pl.y) < 34) {
-        curY = Math.max(46, pl.y - 36);
-      }
-    }
-    placed.push({ x: ax, y: curY });
-    adjustedOffsets.set(idx, (yp / 100) * canvasH - curY);
+    return {
+      x: (xp / 100) * canvasW,
+      y: (yp / 100) * canvasH - baseOff,
+      trackId: t.trackId,
+      isCallout: t.variant === 'callout',
+    };
   });
+  const discPts = discs.map((d) => {
+    const [dxp, dyp] = resolveTrajPct(d.xPct, d.yPct, d.trajectory, absFrame);
+    return { x: (dxp / 100) * canvasW, y: (dyp / 100) * canvasH, trackId: d.trackId };
+  });
+  const repelled = computeRepelledTagPositions(rawItems, discPts, canvasW, canvasH, 90, 52);
 
   return (
     <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 64 }}>
@@ -1060,19 +1144,31 @@ export const DkFalconForegroundTagsLayer: React.FC<{
         );
       })}
 
-      {/* Borderless floating player names & +1 / 1v1 / ?!! callouts */}
-      {tags.map((t, idx) => (
-        <FloatingTag
-          key={t.id || `dk-tag-${idx}`}
-          spec={{ ...t, headOffsetPx: adjustedOffsets.get(idx) ?? t.headOffsetPx }}
-          relFrame={relFrame}
-          fps={fps}
-          canvasW={canvasW}
-          canvasH={canvasH}
-          absFrame={absFrame}
-          globalOpacity={exitAlpha}
-        />
-      ))}
+      {/* Borderless floating player names & +1 / 1v1 / ?!! callouts (2D repelled for zero collisions) */}
+      {tags.map((t, idx) => {
+        const rp = repelled[idx];
+        const [xp, yp] = resolveTrajPct(t.xPct, t.yPct, t.trajectory, absFrame);
+        const effXPct = rp ? (rp.x / canvasW) * 100 : xp;
+        const effHeadOff = rp ? (yp / 100) * canvasH - rp.y : t.headOffsetPx;
+        return (
+          <FloatingTag
+            key={t.id || `dk-tag-${idx}`}
+            spec={{
+              ...t,
+              xPct: effXPct,
+              yPct: yp,
+              trajectory: undefined,
+              headOffsetPx: effHeadOff,
+            }}
+            relFrame={relFrame}
+            fps={fps}
+            canvasW={canvasW}
+            canvasH={canvasH}
+            absFrame={absFrame}
+            globalOpacity={exitAlpha}
+          />
+        );
+      })}
     </AbsoluteFill>
   );
 };

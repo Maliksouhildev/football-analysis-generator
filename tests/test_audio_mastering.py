@@ -97,6 +97,7 @@ class TestAudioMastering(unittest.TestCase):
                 "draw_tick": 0.14,
                 "tension_riser": 0.90,
                 "goal_impact": 0.55,
+                "crowd_swell": 1.25,
             }
             for k, p in bank.items():
                 self.assertTrue(p.is_file())

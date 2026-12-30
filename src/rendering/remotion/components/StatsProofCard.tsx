@@ -1,5 +1,5 @@
 import React from 'react';
-import { AbsoluteFill, Easing, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, Easing, OffthreadVideo, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 
 export interface StatsProofPassVector {
   x: number;
@@ -49,6 +49,7 @@ export interface StatsProofCardProps {
   startFrame?: number;
   durationFrames?: number;
   seamlessEdge?: boolean;
+  backgroundVideoUrl?: string | null;
   debatePhase?: DebatePhaseSpec;
 }
 
@@ -70,6 +71,7 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
   startFrame = 0,
   durationFrames = 300,
   seamlessEdge = false,
+  backgroundVideoUrl = null,
   debatePhase,
 }) => {
   const frame = useCurrentFrame();
@@ -106,13 +108,16 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
   const rows = comparisonRows.slice(0, 8);
   const hasPlayerPanel = Boolean(featuredPlayer);
 
+  const hasBgVideo = Boolean(backgroundVideoUrl);
   return (
     <AbsoluteFill
       style={{
         pointerEvents: 'none',
         zIndex: 66,
         opacity,
-        background: 'radial-gradient(ellipse 90% 85% at 50% 45%, rgba(11, 18, 32, 0.96) 0%, rgba(4, 7, 15, 1.0) 100%)',
+        background: hasBgVideo
+          ? '#05080f'
+          : 'radial-gradient(ellipse 90% 85% at 50% 45%, rgba(11, 18, 32, 0.96) 0%, rgba(4, 7, 15, 1.0) 100%)',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
@@ -121,9 +126,33 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
         fontFamily: 'Inter, system-ui, sans-serif',
       }}
     >
+      {/* Dimmed 0.5x slow-motion goal/celebration footage underneath outro card (ZERO 5s black void!) */}
+      {hasBgVideo && backgroundVideoUrl && (
+        <AbsoluteFill style={{ zIndex: 0 }}>
+          <OffthreadVideo
+            src={backgroundVideoUrl}
+            muted
+            style={{
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              filter: 'brightness(0.46) contrast(1.06) saturate(1.08)',
+            }}
+          />
+          <AbsoluteFill
+            style={{
+              background:
+                'radial-gradient(ellipse 80% 75% at 50% 48%, rgba(5,8,14,0.38) 0%, rgba(4,7,14,0.78) 100%)',
+            }}
+          />
+        </AbsoluteFill>
+      )}
+
       {/* Header Bar */}
       <div
         style={{
+          position: 'relative',
+          zIndex: 2,
           width: '100%',
           maxWidth: 1460,
           display: 'flex',
@@ -132,8 +161,9 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
           marginBottom: 22,
           padding: '16px 28px',
           borderRadius: 16,
-          background: 'rgba(15, 23, 42, 0.88)',
-          border: '1px solid rgba(148, 163, 184, 0.24)',
+          background: hasBgVideo ? 'rgba(8, 12, 20, 0.62)' : 'rgba(15, 23, 42, 0.88)',
+          border: '1px solid rgba(238, 255, 65, 0.34)',
+          backdropFilter: hasBgVideo ? 'blur(10px)' : undefined,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
@@ -361,11 +391,12 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
                   opacity: debateP,
                   width: '100%',
                   maxWidth: 1460,
-                  padding: '42px 52px',
-                  borderRadius: 24,
-                  background: 'rgba(8, 13, 24, 0.96)',
-                  border: '2px solid rgba(250, 204, 21, 0.65)',
-                  boxShadow: '0 30px 70px rgba(0,0,0,0.75), 0 0 42px rgba(250, 204, 21, 0.18)',
+                  padding: '38px 48px',
+                  borderRadius: 22,
+                  background: hasBgVideo ? 'rgba(8, 12, 20, 0.56)' : 'rgba(8, 13, 24, 0.96)',
+                  border: '2px solid rgba(238, 255, 65, 0.65)',
+                  backdropFilter: hasBgVideo ? 'blur(12px)' : undefined,
+                  boxShadow: '0 24px 60px rgba(0,0,0,0.65), 0 0 36px rgba(238, 255, 65, 0.16)',
                   textAlign: 'center',
                   zIndex: 4,
                 }

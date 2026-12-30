@@ -97,6 +97,8 @@ export interface DirectorBeatSegmentData {
   videoUrl: string; // Phase C continuous resume clip (F+1 -> end) or full moving clip
   freezeFrameUrl?: string | null; // Sharpest Laplacian frame F
   freezeFgCutoutUrl?: string | null; // Transparent RGBA PNG of players composited ON TOP of floor graphics
+  freezeBottomMask?: boolean; // Soft bottom-12% dark gradient mask when a broadcast lower-third bar is unavoidable
+  climaxPunchIn?: { peakFrame: number; maxScale?: number; xPct?: number; yPct?: number } | null;
   preRollFrames?: number;
   rewindFlashFrames?: number;
   freezeFrames?: number;
@@ -221,6 +223,30 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
     const panProgress = Math.min(1, (zoomScale - 1.0) / Math.max(0.05, targetScale - 1.0));
     tx = Math.max(-txMax, Math.min(txMax, -dx * panProgress));
     ty = Math.max(-tyMax, Math.min(tyMax, -dy * panProgress));
+  } else if (!hasFreezePhase && data.climaxPunchIn) {
+    // Subtle 1.0x -> 1.06x punch-in zoom on the live climax tap-in finish
+    const pk = Math.max(8, data.climaxPunchIn.peakFrame ?? Math.round(dur * 0.55));
+    const maxS = Math.min(1.10, Math.max(1.02, data.climaxPunchIn.maxScale ?? 1.06));
+    const punchIn = interpolate(frame, [Math.max(0, pk - 18), pk + 8], [0, 1], {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: Easing.out(Easing.cubic),
+    });
+    const punchOut = interpolate(frame, [pk + 24, dur], [1, 0.35], {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: Easing.inOut(Easing.quad),
+    });
+    zoomScale = 1.0 + (maxS - 1.0) * punchIn * punchOut;
+    const txMax = width * (zoomScale - 1.0) * 0.5;
+    const tyMax = height * (zoomScale - 1.0) * 0.5;
+    const fx = Math.max(25, Math.min(82, data.climaxPunchIn.xPct ?? 72));
+    const fy = Math.max(25, Math.min(72, data.climaxPunchIn.yPct ?? 44));
+    const dx = ((fx - 50) / 100) * width;
+    const dy = ((fy - 50) / 100) * height;
+    const pFrac = (zoomScale - 1.0) / Math.max(0.01, maxS - 1.0);
+    tx = Math.max(-txMax, Math.min(txMax, -dx * pFrac));
+    ty = Math.max(-tyMax, Math.min(tyMax, -dy * pFrac));
   }
 
   // Convert live spokenTags (and any fallback spotlightActors) into DK FALCON GroundDisc + Borderless FloatingTag
@@ -424,10 +450,29 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 <DkFalconForegroundTagsLayer
                   tags={data.dkFalcon.tags}
                   zones={data.dkFalcon.zones}
+                  discs={data.dkFalcon.discs}
                   startFrame={freezeStartF}
                   durationFrames={Math.max(30, maxFreezeF)}
                   canvasW={width}
                   canvasH={height}
+                />
+              )}
+
+              {/* Broadcast Graphic Guard: clean soft bottom-12% dark gradient mask if a mid-wipe bar was unavoidable */}
+              {data.freezeBottomMask && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: '13.5%',
+                    pointerEvents: 'none',
+                    zIndex: 63,
+                    opacity: freezeDimOpacity,
+                    background:
+                      'linear-gradient(180deg, rgba(4,8,12,0) 0%, rgba(4,8,12,0.86) 38%, rgba(4,8,12,0.98) 100%)',
+                  }}
                 />
               )}
             </AbsoluteFill>

@@ -294,6 +294,33 @@ def find_play_by_play_violations(text: str) -> List[str]:
     return []
 
 
+_BINARY_DILEMMA_OR_RE = re.compile(
+    r"\b(?:engage|dive|attack|contain|tackle|shut|concede|step|hold|cover|drop|track|close|stay|press|block|follow|commit|mark|challenge|protect|defend)\b[^.!?;]{2,48}\bor\b",
+    re.IGNORECASE,
+)
+
+
+def find_repetitive_freeze_dilemma_violations(beats: Sequence[Dict[str, Any]]) -> List[str]:
+    """
+    Bans repeating the exact `"[Verb A], or [Verb B]"` dilemma template across consecutive freezes.
+    Freeze 1 must diagnose the structural trap/cause (how the pass breaks the line);
+    Freeze 2 owns the split-second defender dilemma.
+    """
+    freezes = [b for b in (beats or []) if str(b.get("beat_type") or "") == "freeze"]
+    if len(freezes) < 2:
+        return []
+    hits: List[str] = []
+    for i in range(len(freezes) - 1):
+        t0 = str(freezes[i].get("narration_text") or "")
+        t1 = str(freezes[i + 1].get("narration_text") or "")
+        if _BINARY_DILEMMA_OR_RE.search(t0) and _BINARY_DILEMMA_OR_RE.search(t1):
+            hits.append(
+                f"repetitive_freeze_template: {freezes[i].get('beat_id')} and {freezes[i + 1].get('beat_id')} "
+                "both use '[Verb A] or [Verb B]' dilemma template — make Freeze 1 diagnose the structural cause instead"
+            )
+    return hits
+
+
 def find_because_spam_violations(
     texts_or_beats: Sequence[Any],
     max_allowed: int = 1,
@@ -3818,20 +3845,24 @@ def generate_le_coach_documentary(
 def _find_clean_freeze_sec(
     video_path: Path | str,
     target_s: float,
-    offsets: Sequence[float] = (0.0, -0.5, -0.4, -0.6, 0.5, -0.75),
+    offsets: Optional[Sequence[float]] = None,
     max_target_s: Optional[float] = None,
 ) -> float:
     """
-    Checks whether `target_s` lands on a mid-animation broadcast scorebar stub
-    (e.g., DAZN/LaLiga `//` partial graphic at bottom-center or top-left closing box).
-    If so, offsets slightly within `offsets` to pick the cleanest nearby frame while
-    strictly respecting `max_target_s` (e.g. `<= t_pass_release + 0.5s` for Freeze 1).
+    Scans a dense `±0.45s` candidate window (15 steps) around `target_s` and penalizes
+    frames with high-contrast rectangular broadcast lower-third banners mid-wipe in the
+    bottom 14% of the frame (e.g., broken half-wiped LaLiga bar) or top-left transition masks.
+    Returns the cleanest timestamp strictly respecting `max_target_s`.
     """
     vid_p = Path(video_path)
     upper_cap = float(max_target_s) if max_target_s is not None else 1e9
     if not vid_p.is_file():
         return round(min(upper_cap, float(target_s)), 2)
     import cv2
+
+    if offsets is None:
+        # Dense ±0.45s scan ordered outward from 0.0 so we stay as close to the exact action as possible
+        offsets = (0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24, -0.32, 0.32, -0.40, 0.40, -0.45, 0.45)
 
     cap = cv2.VideoCapture(str(vid_p))
     if not cap.isOpened():
@@ -3851,26 +3882,25 @@ def _find_clean_freeze_sec(
             h, w = fr.shape[:2]
             if h < 180 or w < 320:
                 return True, 0.0
-            # Bottom-center scorebar ROI (mid-animation partial stub sits in [0.06, 0.46])
-            bc = fr[int(h * 0.80):int(h * 0.95), int(w * 0.38):int(w * 0.62)]
+            # Bottom 14% broadcast lower-third ROI (detects rectangular mid-wipe bars & sharp banner edges)
+            bc = fr[int(h * 0.86):h, int(w * 0.22):int(w * 0.78)]
             hsv_bc = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
-            non_green_bc = (
-                (hsv_bc[:, :, 0] < 32)
-                | (hsv_bc[:, :, 0] > 85)
-                | (hsv_bc[:, :, 1] < 45)
-                | (hsv_bc[:, :, 2] < 35)
-                | (hsv_bc[:, :, 2] > 215)
-            )
-            bc_ratio = float(non_green_bc.mean())
+            # High-contrast white/black/deep-blue rectangular lower-third pixels
+            banner_px = (hsv_bc[:, :, 1] < 48) & ((hsv_bc[:, :, 2] < 42) | (hsv_bc[:, :, 2] > 200))
+            bc_ratio = float(banner_px.mean())
+            gray_bc = cv2.cvtColor(bc, cv2.COLOR_BGR2GRAY)
+            edges_bc = cv2.Canny(gray_bc, 60, 150)
+            edge_ratio = float((edges_bc > 0).mean())
             # Top-left scorebug transitional mask ROI
             tl = fr[int(h * 0.04):int(h * 0.16), int(w * 0.04):int(w * 0.11)]
             hsv_tl = cv2.cvtColor(tl, cv2.COLOR_BGR2HSV)
             bw_tl = (hsv_tl[:, :, 1] < 35) & ((hsv_tl[:, :, 2] < 30) | (hsv_tl[:, :, 2] > 220))
             tl_ratio = float(bw_tl.mean())
 
-            is_mid_anim_stub = (0.06 <= bc_ratio <= 0.46) or (tl_ratio >= 0.08)
-            penalty = (bc_ratio if bc_ratio <= 0.46 else 0.02) + tl_ratio
-            return (not is_mid_anim_stub), penalty
+            has_bottom_bar = (bc_ratio >= 0.035) or (edge_ratio >= 0.045)
+            is_dirty = has_bottom_bar or (tl_ratio >= 0.08)
+            penalty = bc_ratio * 2.5 + edge_ratio * 1.8 + tl_ratio
+            return (not is_dirty), penalty
 
         t0 = max(0.5, min(hi_s, float(target_s)))
         ok0, pen0 = _score_frame(t0)
@@ -4668,6 +4698,21 @@ def generate_golden_plate_director_script(
                 "max_words": _beat_budget(bs),
                 "target_words": f"{max(4, _beat_budget(bs) - 3)}-{_beat_budget(bs)} words",
                 "sub_segments": bs.get("sub_segment_specs") or [],
+                "on_screen_players": sorted({
+                    str(vp.get("name"))
+                    for tid_k, vp in verified_players_map.items()
+                    if vp.get("name") and (
+                        any(
+                            (float(bs["play_start_s"]) - 0.5) <= float(pt[0]) <= (float(bs["play_end_s"]) + 0.5)
+                            for pt in (dense_tracks.get(str(int(tid_k))) or [])
+                        )
+                        or any(
+                            (float(bs["play_start_s"]) - 1.0) <= float(kf.get("sec", -99)) <= (float(bs["play_end_s"]) + 1.0)
+                            and any(int(kp.get("track_id", -1)) == int(tid_k) for kp in (kf.get("players") or []))
+                            for kf in kfs
+                        )
+                    )
+                }),
                 "archetype_focus": (bs["archetype_ref"] or {}).get("archetype_id"),
                 "causal_context": (bs["archetype_ref"] or {}).get("causal_context"),
             }
@@ -4696,11 +4741,14 @@ def generate_golden_plate_director_script(
         "2. NATURAL ANALYST VOICE — KILL 'BECAUSE'-SPAM (CRITICAL): NEVER use the word 'because' MORE THAN ONCE across the ENTIRE chapter! "
         "Explain WHY using varied, natural broadcast phrasing: active verbs ('forces', 'leaves', 'opens', 'traps', 'commits', 'exploits'), contrast ('yet', 'instead'), colon/em-dash dilemmas ('Step up and leave space behind — hold deep and concede the 1v1'), or spatial setups ('with three defenders behind the ball').\n"
         "3. FORBID PURE PLAY-BY-PLAY: Every beat MUST explain a grounded tactical WHY tied directly to `match_context` + `golden_plate`. Only cite `rest_defense_ratio` as exposed if `rest_defense_ratio.is_exposed == true` (NEVER call a balanced midfield buildup 'exposed rest defense'!).\n"
-        "4. DEFENDER DILEMMA LENS (FREEZE BEATS): On Freeze 1 and Freeze 2, frame the defender's concrete binary dilemma (step out vs. hold central ground against fresher legs).\n"
-        "5. HONESTY / ANTI-FORCED-COMPLEXITY: NEVER invent fake tactical masterplans, pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). State simple loose recoveries or tired legs plainly.\n"
-        "6. STRICT WORD BUDGETS (`max_words = floor(duration * 2.35)`): Obey EVERY beat and sub-segment's `max_words` strictly so Kokoro TTS speaks naturally at 1.05x–1.12x with ZERO audio rushing or clipping! (Keep 5.5s freezes to 10–13 punchy words; keep 2.7s live transitions to 6 words!)\n"
-        "7. HARD NON-SPOILER SYNC GATE: For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
-        "8. ZERO JARGON OR BIAS: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
+        "4. NON-REPETITIVE FREEZE TEMPLATES (CRITICAL): NEVER repeat the same '[Verb A] or [Verb B]' binary-dilemma sentence pattern on consecutive freezes!\n"
+        "   - Freeze 1 (`gp_02_freeze_cause1`): Diagnose the STRUCTURAL CAUSE / TRAP (how the flat high line gets stretched and why the channel opens behind the defender — do NOT use '[Verb A] or [Verb B]' phrasing on Freeze 1!).\n"
+        "   - Freeze 2 (`gp_04_freeze_cause2`): Reserve the sharp split-second DEFENDER DILEMMA for Freeze 2 (step to the wide carrier vs. protect the central cut-back lane).\n"
+        "5. CHRONOLOGICAL CARRIER LOCK (CRITICAL): Every live beat (`gp_03_live_transition`, `gp_05_live_climax`) MUST describe ONLY the ball-carrier and action visibly happening on screen during that exact `[play_start_s, play_end_s]` window (check `on_screen_players`). NEVER narrate a passer 5–6 seconds after the pass once that passer is off-screen!\n"
+        "6. HONESTY / ANTI-FORCED-COMPLEXITY: NEVER invent fake tactical masterplans, pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). State simple loose recoveries or tired legs plainly.\n"
+        "7. STRICT WORD BUDGETS (`max_words = floor(duration * 2.35)`): Obey EVERY beat and sub-segment's `max_words` strictly so Kokoro TTS speaks naturally at 1.05x–1.12x with ZERO audio rushing or clipping! (Keep 5.5s freezes to 10–13 punchy words; keep 2.7s live transitions to 6 words!)\n"
+        "8. HARD NON-SPOILER SYNC GATE: For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
+        "9. ZERO JARGON OR BIAS: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
         f"{scorer_rule}"
         'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}, "sub_narrations": {"gp_01_sub1_pre_event": "...", "gp_01_sub2_event_action": "..."}}'
     )
@@ -4796,6 +4844,25 @@ def generate_golden_plate_director_script(
                             bec_issues = find_because_spam_violations(all_ch_texts, max_allowed=1)
                             if bec_issues:
                                 why_issues.extend(bec_issues)
+                            # Ban repetitive '[Verb A] or [Verb B]' template across consecutive freezes
+                            cand_freeze_objs = [
+                                {"beat_id": bs_chk["beat_id"], "beat_type": bs_chk["beat_type"], "narration_text": cand_narrs.get(bs_chk["beat_id"], "")}
+                                for bs_chk in beat_specs
+                            ]
+                            rep_fz = find_repetitive_freeze_dilemma_violations(cand_freeze_objs)
+                            if rep_fz:
+                                why_issues.extend(rep_fz)
+                            # Chronological Carrier Lock: gp_03_live_transition must not narrate an off-screen passer!
+                            passer_nm_chk = str((tb_ev or {}).get("player") or "").strip()
+                            if passer_nm_chk:
+                                p_last_norm = _normalize_ascii(passer_nm_chk.split()[-1])
+                                for bs_chk in beat_specs:
+                                    if bs_chk["beat_id"] == "gp_03_live_transition":
+                                        on_scr = {_normalize_ascii(x) for x in (prompt_payload["beats_to_narrate"][beat_specs.index(bs_chk)].get("on_screen_players") or [])}
+                                        if not any(p_last_norm in nm for nm in on_scr) and p_last_norm in _normalize_ascii(cand_narrs.get(bs_chk["beat_id"], "")):
+                                            why_issues.append(
+                                                f"gp_03_live_transition: chronological carrier violation — '{passer_nm_chk}' is already off-screen; narrate the visible on-screen runner instead!"
+                                            )
                             if why_issues and attempt + 1 < max_retries:
                                 retry_feedback = (
                                     "; ".join(why_issues)
@@ -4942,12 +5009,10 @@ def generate_golden_plate_director_script(
         }
         beats_out.append(beat_entry)
 
-    # Clean broadcast intro & outro copy (strict natural word budgets: <= 7w intro fits 3.0s at 1.0x; <= 9w outro fits 4.2s + 0.55s tail with zero clipping)
+    # Clean broadcast intro & outro copy (strict natural word budgets: <= 7w intro fits 2.5s; <= 5w outro fits ~3.0s slow-mo with +0.55s tail!)
     scorer_last = str((resolved_climax_scorer or {}).get("name") or "Mbappé").split()[-1]
-    assister_last = str((as_ev or {}).get("player") or "Camavinga").split()[-1]
-    passer_last = str((tb_ev or {}).get("player") or "Güler").split()[-1]
     intro_hook_txt = f"Minute {min_disp}, {sc_disp}: how the high line broke."
-    outro_close_txt = f"{passer_last}'s release, {assister_last}'s burst, {scorer_last}'s finish."
+    outro_close_txt = f"Fresh legs, precision, {scorer_last}'s winner."
 
     script_out = {
         "schema_version": "4.2_causal_why_realtime",

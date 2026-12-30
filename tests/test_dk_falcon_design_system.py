@@ -89,7 +89,7 @@ class TestDkFalconDesignSystem(unittest.TestCase):
         self.assertGreaterEqual(len(dkf["discs"]), 3)
         self.assertGreaterEqual(len(dkf["zones"]), 1)
         self.assertGreaterEqual(len(dkf["webs"]), 2)  # threat_link + focus_web
-        self.assertGreaterEqual(len(dkf["arrows"]), 2)
+        self.assertGreaterEqual(len(dkf["arrows"]), 1)  # grounded sprint arrow (no empty-grass arrow when passer off-screen!)
         self.assertGreaterEqual(len(dkf["radars"]), 1)  # VisionRadar on dilemma defender!
         self.assertGreaterEqual(len(dkf["tags"]), 3)
         self.assertTrue(any(t.get("variant") == "callout" for t in dkf["tags"]))
@@ -178,6 +178,44 @@ class TestDkFalconDesignSystem(unittest.TestCase):
             # Player torso should be opaque, surrounding green grass should be fully transparent!
             self.assertGreater(int(bgra[185, 318, 3]), 180)
             self.assertEqual(int(bgra[185, 80, 3]), 0)
+
+    def test_5_v4_zone_naming_pronunciation_repeller_and_non_repetitive_freezes(self) -> None:
+        from vision_pipeline.audio_mastering import apply_pronunciation_overrides, normalize_football_tts_text
+        from vision_pipeline.fullmatch_documentary_builder import derive_pitch_zone_label
+        from vision_pipeline.tactical_director import find_repetitive_freeze_dilemma_violations
+
+        # 1) Pitch-coordinate-driven zone naming (never fake '6-YARD' on 18-yard line!)
+        self.assertEqual(derive_pitch_zone_label(101.0), "6-YARD POCKET")
+        self.assertEqual(derive_pitch_zone_label(94.5), "PENALTY SPOT POCKET")
+        self.assertEqual(derive_pitch_zone_label(97.5), "CENTRAL CUT-BACK ZONE")
+        self.assertEqual(derive_pitch_zone_label(85.0), "EXPOSED CHANNEL")
+
+        # 2) Deterministic TTS pronunciation normalizer
+        self.assertEqual(normalize_football_tts_text("Minute 87, 1-1 in a 1v1 duel, 2-0 earlier."), "Minute 87, one-one in a one-v-one duel, two-nil earlier.")
+        ph = apply_pronunciation_overrides("1-1 for Real Madrid as Mbappé finishes.")
+        self.assertIn("one-one", ph)
+        self.assertIn("Reh-al Mah-drid", ph)
+        self.assertIn("Em-bah-pay", ph)
+        self.assertNotIn("Um-bap-pay", ph)
+        self.assertNotIn("Ray-ahl", ph)
+
+        # 3) Non-repetitive freeze templates
+        rep = find_repetitive_freeze_dilemma_violations([
+            {"beat_id": "gp_02_freeze_cause1", "beat_type": "freeze", "narration_text": "Step up to intercept or hold deep against the run."},
+            {"beat_id": "gp_04_freeze_cause2", "beat_type": "freeze", "narration_text": "Commit to the carrier or cover the central lane."},
+        ])
+        self.assertEqual(len(rep), 1)
+        clean = find_repetitive_freeze_dilemma_violations([
+            {"beat_id": "gp_02_freeze_cause1", "beat_type": "freeze", "narration_text": "The flat high line leaves the wide channel open behind the defender."},
+            {"beat_id": "gp_04_freeze_cause2", "beat_type": "freeze", "narration_text": "Commit to the carrier or cover the central cut-back lane."},
+        ])
+        self.assertEqual(clean, [])
+
+        # 4) 2D screen-space label collision repeller verified in TSX source
+        dkf = Path("src/rendering/remotion/components/DkFalconPitchOverlay.tsx").read_text(encoding="utf-8")
+        self.assertIn("computeRepelledTagPositions", dkf)
+        self.assertIn("minDxPx: number = 90", dkf)
+        self.assertIn("minDyPx: number = 52", dkf)
 
 
 if __name__ == "__main__":

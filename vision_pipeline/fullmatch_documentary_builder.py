@@ -848,6 +848,49 @@ def _snapshot_players_at_time(
     return out
 
 
+def derive_pitch_zone_label(x_m: Optional[float]) -> str:
+    """
+    Football-accurate pitch-coordinate-driven zone labeler (105m x 68m normalized pitch, attack -> +X):
+      - `x >= 99.0m` -> `6-YARD POCKET` (true 6-yard box starts at 99.5m)
+      - `91.0m <= x < 99.0m` -> `PENALTY SPOT POCKET` (92.5..96.5m) or `CENTRAL CUT-BACK ZONE`
+      - `x < 91.0m` -> `EXPOSED CHANNEL`
+    Never labels a zone near the 18-yard line / penalty spot as a 6-yard pocket.
+    """
+    if x_m is None:
+        return "CENTRAL CUT-BACK ZONE"
+    xv = float(x_m)
+    if xv >= 99.0:
+        return "6-YARD POCKET"
+    if 92.5 <= xv <= 96.5:
+        return "PENALTY SPOT POCKET"
+    if xv >= 91.0:
+        return "CENTRAL CUT-BACK ZONE"
+    return "EXPOSED CHANNEL"
+
+
+def detect_bottom_broadcast_bar_in_frame(image_path: Path | str) -> bool:
+    """
+    Detects whether a freeze keyframe JPG still contains a high-contrast rectangular
+    broadcast lower-third bar mid-wipe in the bottom 14% of the frame so DirectorBeatView
+    can apply a sleek soft bottom-12% dark gradient mask.
+    """
+    p = Path(image_path)
+    if not p.is_file():
+        return False
+    fr = cv2.imread(str(p))
+    if fr is None or fr.size == 0:
+        return False
+    h, w = fr.shape[:2]
+    if h < 180 or w < 320:
+        return False
+    bc = fr[int(h * 0.86):h, int(w * 0.22):int(w * 0.78)]
+    hsv_bc = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
+    banner_px = (hsv_bc[:, :, 1] < 48) & ((hsv_bc[:, :, 2] < 42) | (hsv_bc[:, :, 2] > 200))
+    gray_bc = cv2.cvtColor(bc, cv2.COLOR_BGR2GRAY)
+    edges_bc = cv2.Canny(gray_bc, 60, 150)
+    return bool(float(banner_px.mean()) >= 0.035 or float((edges_bc > 0).mean()) >= 0.045)
+
+
 def detect_bottom_banner_lift_px(
     media_path: Path | str,
     lift_px: int = 124,
@@ -1004,6 +1047,10 @@ def map_golden_plate_overlays_to_beat(
     defend_team: str = "BAR",
     beat_subtitle_words: Optional[Sequence[Dict[str, Any]]] = None,
     beat_start_ms: float = 0.0,
+    freeze_ball_pct: Optional[List[float]] = None,
+    zone_x_m: Optional[float] = None,
+    is_climax_beat: bool = False,
+    t_climax_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
@@ -1077,6 +1124,22 @@ def map_golden_plate_overlays_to_beat(
                 dense_src.append((float(kp.get("t_s", beat_play_start_s)), kpct[0], kpct[1]))
         dense_src.sort(key=lambda x: x[0])
 
+        # Live-Tag Confidence Gate:
+        # 1) Reject live tags whose dense trajectory jumps > 10% screen width in a single step (ID swap during fast pan/crowd).
+        # 2) On climax box-finish beats, cap live tags cleanly BEFORE crowded net-mouth impact (`t_climax_s - 0.65s`)
+        #    so a scorer's tag NEVER flashes onto a goalkeeper or opposing defender at the far post!
+        if beat_type == "live" and len(dense_src) >= 2:
+            cleaned_dense: List[Tuple[float, float, float]] = [dense_src[0]]
+            for nxt_pt in dense_src[1:]:
+                prev_pt = cleaned_dense[-1]
+                dt_pt = max(0.03, nxt_pt[0] - prev_pt[0])
+                step_pct = math.hypot(nxt_pt[1] - prev_pt[1], nxt_pt[2] - prev_pt[2])
+                if step_pct > max(10.0, 26.0 * dt_pt):
+                    # Sudden tracker ID teleport -> truncate trajectory cleanly here
+                    break
+                cleaned_dense.append(nxt_pt)
+            dense_src = cleaned_dense
+
         # Exact spoken-word `startMs` synchronization (zero 3-6s lag after name is spoken!)
         spoken_rel_s = _find_spoken_word_rel_sec(pt_name, pt_label)
         if spoken_rel_s is not None:
@@ -1098,6 +1161,15 @@ def map_golden_plate_overlays_to_beat(
         else:
             raw_s = max(0.0, float(pt.get("start_sec", beat_play_start_s)) - float(beat_play_start_s))
             raw_e = min(beat_dur_s if beat_type == "live" else (seg_frames / fps), max(raw_s + 1.0, float(pt.get("end_sec", beat_play_end_s)) - float(beat_play_start_s)))
+
+        if beat_type == "live" and is_climax_beat and t_climax_s is not None:
+            # Drop/cap tags during chaotic goal-mouth finish (t >= t_climax - 0.65s) where tracker swaps onto GK/CB
+            climax_cutoff_rel = max(0.0, (float(t_climax_s) - 0.65) - float(beat_play_start_s))
+            if raw_s >= climax_cutoff_rel - 0.15:
+                continue
+            raw_e = min(raw_e, climax_cutoff_rel)
+            if raw_e <= raw_s + 0.25:
+                continue
 
         sf = max(0, min(seg_frames - 1, int(round(raw_s * fps))))
         ef = max(sf + 1, min(seg_frames - 1, int(round(raw_e * fps))))
@@ -1274,18 +1346,32 @@ def map_golden_plate_overlays_to_beat(
                     tags.append({"id": "dilemma_callout", "xPct": round(min(90.0, cub_sp["pct"][0] + 6.5), 2), "yPct": cub_sp["pct"][1], "label": "+1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
                     overlay_count += 2
 
-                # Sleek pure-white fading-tail through-ball pass arrow + sprint arrow
-                p_from = gul_sp["pct"] if gul_sp is not None else [max(18.0, cx_p - 26.0), min(78.0, cy_p + 14.0)]
-                p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
-                arrows.append({
-                    "id": "throughball_arrow",
-                    "fromXPct": p_from[0],
-                    "fromYPct": p_from[1],
-                    "toXPct": p_to[0],
-                    "toYPct": p_to[1],
-                    "curveLiftPx": 38,
-                    "appearAtFrame": f_t3,
-                })
+                # Grounded Arrow Origins (NEVER start an arrow in empty grass slicing across Cubarsí's radar!):
+                # Only draw the through-ball arrow from the passer if the passer is visibly on screen,
+                # OR from the visible ball position ahead of the back line into the exposed channel.
+                if gul_sp is not None:
+                    p_from = gul_sp["pct"]
+                    p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
+                    arrows.append({
+                        "id": "throughball_arrow",
+                        "fromXPct": p_from[0],
+                        "fromYPct": p_from[1],
+                        "toXPct": p_to[0],
+                        "toYPct": p_to[1],
+                        "curveLiftPx": 34,
+                        "appearAtFrame": f_t3,
+                    })
+                elif freeze_ball_pct is not None and len(freeze_ball_pct) >= 2:
+                    arrows.append({
+                        "id": "ball_path_arrow",
+                        "fromXPct": round(float(freeze_ball_pct[0]), 2),
+                        "fromYPct": round(float(freeze_ball_pct[1]), 2),
+                        "toXPct": round(min(92.0, float(freeze_ball_pct[0]) + 10.0), 2),
+                        "toYPct": round(max(24.0, float(freeze_ball_pct[1]) - 3.0), 2),
+                        "curveLiftPx": 10,
+                        "appearAtFrame": f_t3,
+                    })
+                # Runner sprint arrow strictly grounded on Camavinga's own feet/disc!
                 arrows.append({
                     "id": "runner_sprint_arrow",
                     "fromXPct": cx_p,
@@ -1293,9 +1379,9 @@ def map_golden_plate_overlays_to_beat(
                     "toXPct": round(min(92.0, cx_p + 15.0), 2),
                     "toYPct": round(max(26.0, cy_p - 3.5), 2),
                     "curveLiftPx": 0,
-                    "appearAtFrame": f_t4,
+                    "appearAtFrame": f_t3 + 4,
                 })
-                overlay_count += 3
+                overlay_count += len(arrows) + 1
                 zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
 
         elif phase == "box_1v1_cutback_lane" and snap:
@@ -1319,10 +1405,12 @@ def map_golden_plate_overlays_to_beat(
                     [round(target_x + 8.0, 2), round(target_y + 7.2, 2)],
                     [round(target_x - 8.0, 2), round(target_y + 7.2, 2)],
                 ]
+                # Football-accurate pitch-coordinate-driven zone label (never fake '6-YARD' on 18-yard line!)
+                eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
                 zones.append({
                     "id": "cutback_pocket_zone",
                     "quadPct": gap_quad,
-                    "label": "OPEN 6-YARD POCKET",
+                    "label": eff_zone_lbl,
                     "appearAtFrame": f_t2,
                     "cornerRadiusPx": 24,
                 })
@@ -1813,6 +1901,9 @@ def build_golden_plate_proof_payload(
         cap_lift_px: int = 0
 
         freeze_fg_cutout_url: Optional[str] = None
+        freeze_bottom_mask = False
+        freeze_ball_pct_val: Optional[List[float]] = None
+        beat_zone_x_m: Optional[float] = None
         if btype == "freeze":
             f_dur = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             if aud_sec > 0:
@@ -1830,7 +1921,23 @@ def build_golden_plate_proof_payload(
                 clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s, max_target_s=t_pr_cap)
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
                 cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=124)
+                freeze_bottom_mask = detect_bottom_broadcast_bar_in_frame(assets_frames / freeze_name)
             freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
+            # Resolve visible ball screen-% at freeze time (for grounded arrow origin)
+            if isinstance(timeline_data, dict):
+                kfs_tl = timeline_data.get("keyframes_1hz") or []
+                if kfs_tl:
+                    nkf = min(kfs_tl, key=lambda k: abs(float(k.get("sec", 0.0)) - clean_fz_s))
+                    bxy = nkf.get("ball_xy")
+                    if isinstance(bxy, (list, tuple)) and len(bxy) >= 2 and bxy[0] is not None:
+                        freeze_ball_pct_val = _px_to_pct(bxy, src_w, src_h)
+            # Resolve real pitch X-coordinate (meters, 0..105) for football-accurate zone naming!
+            ass_end_x = (ws_sum.get("assist") or {}).get("endX")
+            goal_x_ws = (ws_sum.get("goal") or {}).get("x")
+            if ass_end_x is not None:
+                beat_zone_x_m = round(float(ass_end_x) * 1.05, 1)
+            elif goal_x_ws is not None:
+                beat_zone_x_m = round(float(goal_x_ws) * 1.05, 1)
             if extract_media and (assets_frames / freeze_name).is_file():
                 try:
                     from vision_pipeline.freeze_rotoscope import extract_freeze_player_cutout_png
@@ -1923,6 +2030,10 @@ def build_golden_plate_proof_payload(
             defend_team=def_team,
             beat_subtitle_words=beat_sub_words,
             beat_start_ms=cursor_s * 1000.0,
+            freeze_ball_pct=freeze_ball_pct_val,
+            zone_x_m=beat_zone_x_m,
+            is_climax_beat=bool(beat.get("is_climax_beat")),
+            t_climax_s=t_climax_s,
         )
         # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
         # track the primary visible attacking carrier/runner in this window so no live beat is naked!
@@ -1988,6 +2099,7 @@ def build_golden_plate_proof_payload(
                 if g_off_ms >= 920:
                     beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
                 beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
+                beat_sfx.append({"sfx_key": "crowd_swell", "time_ms": max(0, g_off_ms + 40), "beat_id": bid})
             try:
                 from vision_pipeline.audio_mastering import master_audio_wav
                 master_audio_wav(
@@ -2030,6 +2142,17 @@ def build_golden_plate_proof_payload(
             "preRollVideoUrl": None,
             "freezeFrameUrl": freeze_url,
             "freezeFgCutoutUrl": freeze_fg_cutout_url,
+            "freezeBottomMask": bool(freeze_bottom_mask),
+            "climaxPunchIn": (
+                {
+                    "peakFrame": max(15, int(round(((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))) * fps))),
+                    "maxScale": 1.06,
+                    "xPct": 72.0,
+                    "yPct": 44.0,
+                }
+                if (beat.get("is_climax_beat") and btype == "live" and p_start <= t_climax_s <= p_end)
+                else None
+            ),
             "preRollFrames": 0,
             "freezeFrames": freeze_f,
             "resumeFrames": resume_f,
@@ -2065,7 +2188,7 @@ def build_golden_plate_proof_payload(
         })
         cursor_s += seg_f / fps
 
-    # 3) Clean Broadcast Verdict Outro with +0.55s safety tail padding (zero clipped final word!)
+    # 3) Tight ~3.0s Broadcast Verdict Outro over dimmed 0.5x slow-motion goal/celebration footage (ZERO 5s black screen!)
     if include_outro_sec > 0:
         seg_idx += 1
         outro_aud_d = float(sc.get("outro_audio_duration_sec") or 0.0)
@@ -2076,18 +2199,20 @@ def build_golden_plate_proof_payload(
             except Exception:
                 outro_aud_d = 0.0
         if outro_aud_d > 0.2:
-            outro_dur = max(float(include_outro_sec), min(6.5, outro_aud_d + OUTRO_TAIL_PAD_SEC))
+            outro_dur = max(2.8, min(6.5, max(float(include_outro_sec), outro_aud_d + OUTRO_TAIL_PAD_SEC)))
         else:
-            outro_dur = max(2.5, min(6.5, float(include_outro_sec)))
+            outro_dur = max(2.5, min(4.0, float(include_outro_sec)))
         out_f = int(round(outro_dur * fps))
         outro_clip = f"{asset_prefix}proof_outro.mp4"
         if extract_media:
-            src_intro = assets_clips / f"{asset_prefix}proof_intro.mp4"
             dst_outro = assets_clips / outro_clip
-            if src_intro.is_file():
-                shutil.copy2(src_intro, dst_outro)
-            elif vid_p.is_file():
-                _extract_speed_ramped_subclip(vid_p, max(0.0, src_dur - outro_dur), min(src_dur, outro_dur), outro_dur + 0.15, 1.0, dst_outro, fps=int(fps))
+            if vid_p.is_file():
+                # Extract 0.5x slow-motion goal/celebration footage right around t_climax_s!
+                slow_start = max(0.0, min(src_dur - 1.8, t_climax_s - 0.30))
+                slow_span = min(src_dur - slow_start, max(1.2, outro_dur * 0.52))
+                _extract_speed_ramped_subclip(vid_p, slow_start, slow_span, outro_dur + 0.15, 0.50, dst_outro, fps=int(fps))
+            elif (assets_clips / f"{asset_prefix}proof_intro.mp4").is_file():
+                shutil.copy2(assets_clips / f"{asset_prefix}proof_intro.mp4", dst_outro)
         outro_aud_url: Optional[str] = None
         if eff_outro_wav is not None:
             outro_aud_name = f"{asset_prefix}99_outro.wav"
@@ -2140,6 +2265,7 @@ def build_golden_plate_proof_payload(
                     "awayTeam": att_name.upper(),
                     "scoreline": "87' WINNER" if is_el_clasico else "KEY PLAY",
                     "seamlessEdge": True,
+                    "backgroundVideoUrl": f"{asset_base_url}/clips/{outro_clip}",
                     "comparisonRows": [],
                     "debatePhase": {
                         "startFrame": 0,

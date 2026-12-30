@@ -197,13 +197,14 @@ class TestAuditGatesG1toG7(unittest.TestCase):
     # --- GATE G6 & G7: Subtitle Schema, Pronunciation Lexicon, SFX Bank & Public Hygiene Gate ---
     def test_gate_g6_g7_subtitles_hygiene_pronunciation_and_sfx(self) -> None:
         lex = load_pronunciation_lexicon()
-        tts = apply_pronunciation_overrides("Kylian Mbappé, Arda Güler, Eduardo Camavinga, Pau Cubarsí for Real Madrid.", lexicon=lex)
+        tts = apply_pronunciation_overrides("Tied 1-1: Kylian Mbappé, Arda Güler, Eduardo Camavinga, Pau Cubarsí for Real Madrid.", lexicon=lex)
+        self.assertIn("one-one", tts)
         self.assertIn("Kill-ee-an", tts)
-        self.assertIn("Um-bap-pay", tts)
+        self.assertIn("Em-bah-pay", tts)
         self.assertIn("Ar-dah", tts)
         self.assertIn("Kah-mah-vin-gah", tts)
         self.assertIn("Koo-bar-see", tts)
-        self.assertIn("Ray-ahl Mah-drid", tts)
+        self.assertIn("Reh-al Mah-drid", tts)
 
         with tempfile.TemporaryDirectory() as td:
             bank = ensure_tactical_sfx_bank(Path(td))

@@ -9,6 +9,7 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
+import { DK_COLORS } from './DkFalconPitchOverlay';
 
 export interface ParadoxStatChip {
   label: string;
@@ -19,59 +20,56 @@ export interface ParadoxStatChip {
 export interface ParadoxHookIntroProps {
   homeTeam: string;
   awayTeam: string;
-  scoreline?: string; // e.g. '1 - 2'
-  paradoxHeadline: string; // e.g. 'REAL MADRID WON DESPITE 62% BARCELONA POSSESSION & 18 SHOTS'
+  scoreline?: string;
+  paradoxHeadline: string;
   subtitle?: string;
   statChips?: ParadoxStatChip[];
   backgroundFrameUrl?: string | null;
   backgroundVideoUrl?: string | null;
-  durationFrames?: number; // Hard cap <= 10.0s (<= 300f @ 30fps)
+  durationFrames?: number;
 }
 
 /**
- * ParadoxHookIntro (Moving-Footage Lower-Third Broadcast Hook)
+ * ParadoxHookIntro — Clean Upper-Third DK FALCON Editorial Hook
  *
- * Plays crisp full-bleed moving highlight/build-up footage underneath a sleek dark-glass
- * lower-third title card (2.0s–2.5s tight hook; ZERO static dark wall and ZERO dip-to-black!).
+ * Plays full-bleed moving football footage with a phone-readable upper-third editorial title
+ * (`87' WINNER · EL CLÁSICO` + `HOW THE HIGH LINE BROKE`) completely clear of bottom subtitles.
+ * ZERO cluttered 8px micro-stat boxes behind subtitles!
  */
 export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
-  homeTeam,
-  awayTeam,
   scoreline = '',
   paradoxHeadline,
-  subtitle = 'LE COACH · TACTICAL BREAKDOWN',
-  statChips = [],
+  subtitle = 'EL CLÁSICO · TACTICAL BREAKDOWN',
   backgroundFrameUrl,
   backgroundVideoUrl,
-  durationFrames = 72,
+  durationFrames = 75,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
 
   const dur = Math.max(30, Math.min(Math.round(fps * 10.0), durationFrames));
-  // Fade ONLY the HUD card out at the end — NEVER dip the underlying moving video to black!
-  const hudFadeOut = interpolate(frame, [Math.max(12, dur - 8), dur], [1, 0], {
+  const hudFadeOut = interpolate(frame, [Math.max(12, dur - 9), dur], [1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
+    easing: Easing.inOut(Easing.quad),
   });
 
-  const slidePop = spring({
+  const enterSpring = spring({
     frame,
     fps,
-    config: { damping: 16, stiffness: 120, mass: 0.8 },
+    config: { damping: 18, stiffness: 120, mass: 0.85 },
   });
-  const slideP = Math.min(1, slidePop) * hudFadeOut;
-  const chipAlpha =
-    interpolate(frame, [6, 16], [0, 1], {
-      extrapolateLeft: 'clamp',
-      extrapolateRight: 'clamp',
-      easing: Easing.out(Easing.cubic),
-    }) * hudFadeOut;
+  const enterP = Math.min(1, enterSpring);
+  const opacity = enterP * hudFadeOut;
+
+  // Compact eyebrow: e.g. "87' WINNER · EL CLÁSICO"
+  const cleanSub = (subtitle || 'TACTICAL BREAKDOWN').replace(/\s*·\s*TACTICAL BREAKDOWN/i, '').trim();
+  const eyebrow = scoreline ? `${scoreline} · ${cleanSub}` : cleanSub;
 
   return (
     <AbsoluteFill style={{ overflow: 'hidden', zIndex: 60, pointerEvents: 'none' }}>
-      {/* Crisp moving football footage full-bleed (video first; frame fallback only if missing) */}
-      <AbsoluteFill style={{ filter: 'brightness(0.94) contrast(1.04) saturate(1.06)' }}>
+      {/* Full-bleed moving football footage */}
+      <AbsoluteFill style={{ filter: 'brightness(0.92) contrast(1.04) saturate(1.05)' }}>
         {backgroundVideoUrl ? (
           <OffthreadVideo src={backgroundVideoUrl} muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
         ) : backgroundFrameUrl ? (
@@ -79,132 +77,70 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
         ) : null}
       </AbsoluteFill>
 
-      {/* Subtle bottom gradient scrim ONLY behind lower-third card (top 60% pitch stays wide open!) */}
+      {/* Soft top-edge gradient scrim ONLY behind upper-third title (bottom subtitle zone stays 100% clean) */}
       <AbsoluteFill
         style={{
           opacity: hudFadeOut,
           background:
-            'linear-gradient(180deg, rgba(4,8,16,0.0) 0%, rgba(4,8,16,0.0) 52%, rgba(4,8,16,0.68) 78%, rgba(4,8,16,0.88) 100%)',
+            'linear-gradient(180deg, rgba(4,8,14,0.78) 0%, rgba(4,8,14,0.46) 24%, rgba(4,8,14,0.0) 48%, rgba(4,8,14,0.0) 100%)',
         }}
       />
 
-      {/* Top-center compact eyebrow pill */}
+      {/* Crisp Phone-Readable Upper-Third Editorial Title */}
       <div
         style={{
           position: 'absolute',
-          top: 26,
+          top: '9.5%',
           left: '50%',
-          transform: `translate(-50%, ${((1 - Math.min(1, slidePop)) * -14).toFixed(1)}px)`,
-          opacity: slideP,
-          padding: '6px 18px',
-          borderRadius: 999,
-          background: 'rgba(8, 13, 24, 0.84)',
-          border: '1.5px solid rgba(250, 204, 21, 0.88)',
-          backdropFilter: 'blur(12px)',
-          color: '#FDE047',
-          fontFamily: 'Inter, system-ui, sans-serif',
-          fontSize: 13,
-          fontWeight: 900,
-          letterSpacing: '0.18em',
-          textTransform: 'uppercase',
-          boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
-        }}
-      >
-        {subtitle}
-      </div>
-
-      {/* Sleek Dark-Glass Lower-Third Match Thesis Card (clears bottom subtitles) */}
-      <div
-        style={{
-          position: 'absolute',
-          left: '50%',
-          bottom: 126,
-          width: '84%',
-          maxWidth: 1460,
-          transform: `translate(-50%, ${((1 - Math.min(1, slidePop)) * 28).toFixed(1)}px)`,
-          opacity: slideP,
-          padding: '18px 28px',
-          borderRadius: 16,
-          background: 'rgba(8, 13, 24, 0.82)',
-          border: '1.5px solid rgba(248, 250, 252, 0.22)',
-          backdropFilter: 'blur(16px)',
-          boxShadow: '0 18px 44px rgba(0,0,0,0.58)',
-          fontFamily: 'Inter, system-ui, sans-serif',
+          width: '86%',
+          maxWidth: 1480,
+          transform: `translate(-50%, ${((1 - enterP) * -18).toFixed(1)}px)`,
+          opacity,
           display: 'flex',
+          flexDirection: 'column',
           alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 28,
+          textAlign: 'center',
+          gap: 10,
+          fontFamily: 'Inter, Montserrat, system-ui, sans-serif',
         }}
       >
-        {/* Left: Compact Matchup + Score */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexShrink: 0 }}>
-          <span style={{ color: '#F8FAFC', fontSize: 28, fontWeight: 900, letterSpacing: '0.03em', textTransform: 'uppercase' }}>
-            {homeTeam}
-          </span>
-          <span
-            style={{
-              padding: '4px 12px',
-              borderRadius: 8,
-              background: 'rgba(15, 23, 42, 0.92)',
-              border: '1.5px solid rgba(56, 189, 248, 0.78)',
-              color: '#38BDF8',
-              fontSize: scoreline ? 24 : 18,
-              fontWeight: 900,
-              letterSpacing: '0.06em',
-            }}
-          >
-            {scoreline || 'VS'}
-          </span>
-          <span style={{ color: '#F8FAFC', fontSize: 28, fontWeight: 900, letterSpacing: '0.03em', textTransform: 'uppercase' }}>
-            {awayTeam}
-          </span>
+        <div
+          style={{
+            color: DK_COLORS.yellow,
+            fontSize: 22,
+            fontWeight: 900,
+            letterSpacing: '0.22em',
+            textTransform: 'uppercase',
+            textShadow: '0 2px 14px rgba(0, 0, 0, 0.92), 0 0 18px rgba(238, 255, 65, 0.45)',
+          }}
+        >
+          {eyebrow}
         </div>
-
-        {/* Center divider */}
-        <div style={{ width: 1.5, height: 54, background: 'rgba(148, 163, 184, 0.30)', flexShrink: 0 }} />
-
-        {/* Right: Thesis Headline + Stat Chips */}
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div
-            style={{
-              color: '#F8FAFC',
-              fontSize: 21,
-              fontWeight: 800,
-              lineHeight: 1.24,
-              letterSpacing: '0.005em',
-            }}
-          >
-            {paradoxHeadline}
-          </div>
-          {statChips.length > 0 && (
-            <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', opacity: chipAlpha }}>
-              {statChips.slice(0, 4).map((ch, idx) => {
-                const accent = ch.accentColor || '#38BDF8';
-                return (
-                  <div
-                    key={`chip-${idx}`}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 7,
-                      padding: '4px 12px',
-                      borderRadius: 999,
-                      background: 'rgba(15, 23, 42, 0.90)',
-                      border: `1px solid ${accent}`,
-                    }}
-                  >
-                    <span style={{ color: '#94A3B8', fontSize: 11, fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                      {ch.label}
-                    </span>
-                    <span style={{ color: accent, fontSize: 14, fontWeight: 900, fontVariantNumeric: 'tabular-nums' }}>
-                      {ch.value}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+        <div
+          style={{
+            color: DK_COLORS.white,
+            fontSize: 48,
+            fontWeight: 900,
+            lineHeight: 1.08,
+            letterSpacing: '0.03em',
+            textTransform: 'uppercase',
+            textShadow: '0 4px 22px rgba(0, 0, 0, 0.95)',
+            maxWidth: 1220,
+          }}
+        >
+          {paradoxHeadline}
         </div>
+        {/* Sleek luminous lemon-yellow accent rule */}
+        <div
+          style={{
+            width: Math.round(140 * enterP),
+            height: 3.5,
+            borderRadius: 999,
+            background: DK_COLORS.yellow,
+            boxShadow: '0 0 16px rgba(238, 255, 65, 0.75)',
+            marginTop: 4,
+          }}
+        />
       </div>
     </AbsoluteFill>
   );

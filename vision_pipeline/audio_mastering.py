@@ -67,6 +67,47 @@ def load_pronunciation_lexicon(lexicon_path: Optional[Path | str] = None) -> Dic
     return {str(k): str(v) for k, v in raw.items() if str(k).strip() and not str(k).startswith("_")}
 
 
+_SCORE_DIGITS = {
+    "0": "nil",
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+}
+
+_SCORELINE_RE = re.compile(r"(?<!\d)([0-9])\s*[-–—]\s*([0-9])(?!\d)")
+_MATCHUP_V_RE = re.compile(r"(?<!\w)([1-9])v([1-9])(?!\w)", re.IGNORECASE)
+
+
+def normalize_football_tts_text(text: str) -> str:
+    """
+    Deterministic football TTS normalizer (runs strictly before Kokoro synthesis,
+    never mutating on-screen captions or subtitles):
+      - Scorelines: `1-1` -> `one-one` (NEVER `one to one`), `2-0` -> `two-nil`, `0-0` -> `nil-nil`.
+      - Matchup ratios: `1v1` -> `one-v-one`, `2v1` -> `two-v-one`.
+    """
+    src = str(text or "")
+    if not src:
+        return ""
+
+    def _repl_score(m: re.Match[str]) -> str:
+        a, b = m.group(1), m.group(2)
+        return f"{_SCORE_DIGITS.get(a, a)}-{_SCORE_DIGITS.get(b, b)}"
+
+    def _repl_v(m: re.Match[str]) -> str:
+        a, b = m.group(1), m.group(2)
+        return f"{_SCORE_DIGITS.get(a, a)}-v-{_SCORE_DIGITS.get(b, b)}"
+
+    out = _SCORELINE_RE.sub(_repl_score, src)
+    out = _MATCHUP_V_RE.sub(_repl_v, out)
+    return out
+
+
 def apply_pronunciation_overrides(
     text: str,
     lexicon: Optional[Dict[str, str]] = None,
@@ -75,8 +116,9 @@ def apply_pronunciation_overrides(
     """
     Returns a NEW phonetic string strictly for Kokoro TTS synthesis.
     NEVER mutates original caption/display strings; preserves possessives (`'s`) and punctuation.
+    Normalizes football scorelines (`1-1` -> `one-one`) and club/player pronunciations.
     """
-    src = str(text or "")
+    src = normalize_football_tts_text(str(text or ""))
     if not src:
         return ""
     lex = lexicon if lexicon is not None else load_pronunciation_lexicon(lexicon_path)
@@ -84,7 +126,7 @@ def apply_pronunciation_overrides(
         return src
 
     out = src
-    # Apply longest keys first so multi-word names (e.g. "Camp Nou") match before single tokens
+    # Apply longest keys first so multi-word names (e.g. "Real Madrid") match before single tokens
     for term in sorted(lex.keys(), key=len, reverse=True):
         phonetic = lex[term]
         # Match whole word/phrase with optional possessive suffix, case-insensitively
@@ -185,7 +227,7 @@ def _synth_draw_tick(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
 
 
 def _synth_tension_riser(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
-    """Subtle cinematic low-mid tension riser (0.90s, -16 dB RMS) leading into the decisive assist/finish."""
+    """Subtle low-mid tension riser (0.90s, -22 dB RMS — lowered -6 dB so voiceover stays crystal clear)."""
     dur = 0.90
     n = int(round(dur * sample_rate))
     t = np.linspace(0.0, dur, n, endpoint=False)
@@ -199,7 +241,27 @@ def _synth_tension_riser(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray
     # Rising ramp with smooth release right at the crest
     env = ((t / dur) ** 1.8) * np.clip((dur - t) / 0.05, 0.0, 1.0)
     raw = (0.75 * bp_noise + tone) * env
-    return _normalize_to_dbfs_rms(raw, target_rms_db=-16.0)
+    return _normalize_to_dbfs_rms(raw, target_rms_db=-22.0)
+
+
+def _synth_crowd_swell(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
+    """Warm, subtle stadium crowd roar swell (1.25s, -19 dB RMS) blended cleanly on net contact."""
+    dur = 1.25
+    n = int(round(dur * sample_rate))
+    t = np.linspace(0.0, dur, n, endpoint=False)
+    rng = np.random.default_rng(4096)
+    noise = rng.standard_normal(n)
+    # Pink-ish stadium crowd band (280 Hz .. 2600 Hz)
+    b1, a1 = butter(3, [280.0 / (0.5 * sample_rate), 2400.0 / (0.5 * sample_rate)], btype="band")
+    crowd_mid = filtfilt(b1, a1, noise)
+    b2, a2 = butter(2, 520.0 / (0.5 * sample_rate), btype="low")
+    crowd_low = filtfilt(b2, a2, noise)
+    # Fast swell on net contact (0.0 -> 0.22s), warm sustain, smooth tail decay
+    attack = np.clip(t / 0.22, 0.0, 1.0) ** 1.4
+    release = np.clip((dur - t) / 0.55, 0.0, 1.0) ** 1.5
+    env = attack * release
+    raw = (0.78 * crowd_mid + 0.35 * crowd_low) * env
+    return _normalize_to_dbfs_rms(raw, target_rms_db=-19.0)
 
 
 def _synth_goal_impact(sample_rate: int = BROADCAST_SAMPLE_RATE) -> np.ndarray:
@@ -235,6 +297,7 @@ def ensure_tactical_sfx_bank(
         "draw_tick": (out_dir / "draw_tick.wav", _synth_draw_tick),
         "tension_riser": (out_dir / "tension_riser.wav", _synth_tension_riser),
         "goal_impact": (out_dir / "goal_impact.wav", _synth_goal_impact),
+        "crowd_swell": (out_dir / "crowd_swell.wav", _synth_crowd_swell),
     }
     paths: Dict[str, Path] = {}
     for key, (wav_p, fn) in specs.items():
