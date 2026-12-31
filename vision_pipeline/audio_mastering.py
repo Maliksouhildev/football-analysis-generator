@@ -777,3 +777,92 @@ def probe_audio_stream(media_path: Path | str) -> Dict[str, Any]:
         "mean_volume_db": mean_v,
         "zero_clipping": bool(max_v <= -0.1),
     }
+
+
+def audit_rendered_mp4_silence(
+    mp4_path: Path | str,
+    max_silence_sec: float = 0.65,
+    max_climax_silence_sec: float = 0.85,
+    noise_db: float = -38.0,
+    climax_window_s: Optional[Tuple[float, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Audits a final rendered MP4 (or audio WAV) via FFmpeg `silencedetect` to verify
+    there are zero unintended dead-air voids > `max_silence_sec` (`0.65s`), allowing
+    up to `max_climax_silence_sec` (`0.85s`) ONLY when overlapping `climax_window_s`.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for rendered MP4 silence auditing.")
+    p = Path(mp4_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Rendered media not found for silence audit: {p}")
+
+    probe = probe_audio_stream(p)
+    total_dur = float(probe.get("duration_sec") or 0.0)
+
+    res = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-i", str(p),
+            "-af", f"silencedetect=noise={float(noise_db):.1f}dB:d=0.15",
+            "-f", "null", "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    silences: List[Dict[str, Any]] = []
+    open_start: Optional[float] = None
+    for line in res.stderr.splitlines():
+        m_st = re.search(r"silence_start:\s*(-?\d+(?:\.\d+)?)", line)
+        if m_st:
+            open_start = max(0.0, float(m_st.group(1)))
+            continue
+        m_end = re.search(
+            r"silence_end:\s*(-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(-?\d+(?:\.\d+)?)",
+            line,
+        )
+        if m_end:
+            e_s = float(m_end.group(1))
+            d_s = float(m_end.group(2))
+            s_s = open_start if open_start is not None else max(0.0, e_s - d_s)
+            open_start = None
+            silences.append({"start_s": round(s_s, 4), "end_s": round(e_s, 4), "duration_s": round(d_s, 4)})
+
+    if open_start is not None and total_dur > open_start:
+        d_tail = total_dur - open_start
+        if d_tail >= 0.15:
+            silences.append({"start_s": round(open_start, 4), "end_s": round(total_dur, 4), "duration_s": round(d_tail, 4)})
+
+    violations: List[str] = []
+    max_sil = 0.0
+    for s_item in silences:
+        s_s = float(s_item["start_s"])
+        e_s = float(s_item["end_s"])
+        d_s = float(s_item["duration_s"])
+        if d_s > max_sil:
+            max_sil = d_s
+        in_climax = False
+        if climax_window_s is not None:
+            cw0, cw1 = float(climax_window_s[0]), float(climax_window_s[1])
+            in_climax = (e_s >= cw0 and s_s <= cw1)
+        allowed = float(max_climax_silence_sec) if in_climax else float(max_silence_sec)
+        s_item["in_climax_window"] = in_climax
+        s_item["allowed_sec"] = allowed
+        if d_s > allowed + 1e-3:
+            violations.append(
+                f"dead-air void [{s_s:.2f}s..{e_s:.2f}s] duration={d_s:.2f}s > {allowed:.2f}s"
+            )
+
+    return {
+        "passed": len(violations) == 0,
+        "mp4_path": str(p),
+        "noise_db": float(noise_db),
+        "max_silence_sec": float(max_silence_sec),
+        "max_climax_silence_sec": float(max_climax_silence_sec),
+        "total_duration_sec": round(total_dur, 4),
+        "silences": silences,
+        "max_detected_silence_sec": round(max_sil, 4),
+        "violations": violations,
+    }

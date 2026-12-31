@@ -1827,8 +1827,6 @@ def audit_payload_audio_sync_and_silence(
     for idx in range(len(narrated) - 1):
         prev = narrated[idx]
         curr = narrated[idx + 1]
-        if curr["raw_seg_idx"] != prev["raw_seg_idx"] + 1:
-            continue
         gap = curr["audio_start_s"] - prev["audio_end_s"]
         if gap > max_gap_seen:
             max_gap_seen = gap

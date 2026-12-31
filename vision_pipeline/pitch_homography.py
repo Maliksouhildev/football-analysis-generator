@@ -102,10 +102,202 @@ def normalize_to_attack_plus_x(x_m: float, y_m: float, attack_dir: int = 1) -> T
     return (round(x, 3), round(y, 3))
 
 
+def _weighted_median(values: Sequence[float], weights: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    pairs = sorted(zip(values, weights), key=lambda x: x[0])
+    total_w = sum(max(1e-6, float(w)) for _, w in pairs)
+    acc = 0.0
+    half = 0.5 * total_w
+    for val, w in pairs:
+        acc += max(1e-6, float(w))
+        if acc >= half:
+            return float(val)
+    return float(pairs[-1][0])
+
+
+def _fit_vertical_vanishing_slope_model(
+    obs: Sequence[Tuple[float, float, float]],
+    w: float,
+    h_pitch: float,
+) -> Optional[Tuple[float, float, Tuple[float, float]]]:
+    """
+    Fits the projective vertical-vanishing slope model `alpha(x_bot) = a * x_bot + b`,
+    where `alpha = dx / dy` is the inverse slope of vertical pitch lines / zebra stripes
+    passing through `(x_bot, y_bot)` and vertical vanishing point `V_y = (v_x, v_y)`:
+      - `a = 1 / (y_bot - v_y) > 0` (upward convergence rate)
+      - `b = -a * v_x` (asymmetric left/right pan slant!)
+    Uses deterministic pairwise RANSAC + weighted least-squares refit, falling back to
+    prior convergence `a_prior` when all observed lines sit at a single X coordinate.
+    Returns `(a, b, (v_x, y_bot_minus_vy))` or `None` if fewer than 2 valid observations.
+    """
+    valid = [
+        (float(xb), float(al), max(1.0, float(wt)))
+        for xb, al, wt in obs
+        if abs(float(al)) <= 1.45
+    ]
+    if len(valid) < 2:
+        return None
+
+    h_p = max(10.0, float(h_pitch))
+    a_prior = 0.24 / h_p
+    a_min = 0.04 / h_p
+    a_max = 0.55 / h_p
+
+    # Trim extreme angular outliers via weighted median before RANSAC
+    med_al = _weighted_median([v[1] for v in valid], [v[2] for v in valid])
+    filtered = [v for v in valid if abs(v[1] - med_al) <= 0.65]
+    if len(filtered) < 2:
+        filtered = valid
+
+    xs = [v[0] for v in filtered]
+    x_span = max(xs) - min(xs)
+    a_fit = a_prior
+    b_fit = _weighted_median([v[1] - a_prior * v[0] for v in filtered], [v[2] for v in filtered])
+
+    if x_span >= 0.12 * float(w):
+        # Deterministic pairwise RANSAC over top-32 longest/strongest segments
+        top_obs = sorted(filtered, key=lambda v: -v[2])[:32]
+        best_score = -1.0
+        best_inliers: List[Tuple[float, float, float]] = []
+        best_ab: Optional[Tuple[float, float]] = None
+        inlier_tol = 0.085  # ~4.5 degrees
+
+        n_top = len(top_obs)
+        for i in range(n_top):
+            xi, ai, _ = top_obs[i]
+            for j in range(i + 1, n_top):
+                xj, aj, _ = top_obs[j]
+                if abs(xj - xi) < 0.08 * float(w):
+                    continue
+                a_c = (aj - ai) / (xj - xi)
+                if not (a_min <= a_c <= a_max):
+                    continue
+                b_c = ai - a_c * xi
+                inliers = [v for v in filtered if abs(v[1] - (a_c * v[0] + b_c)) <= inlier_tol]
+                score = sum(v[2] for v in inliers)
+                if score > best_score and len(inliers) >= 2:
+                    best_score = score
+                    best_inliers = inliers
+                    best_ab = (a_c, b_c)
+
+        if best_ab is not None and len(best_inliers) >= 2:
+            # Weighted least-squares refit on RANSAC inliers
+            x_arr = np.array([v[0] for v in best_inliers], dtype=np.float64)
+            y_arr = np.array([v[1] for v in best_inliers], dtype=np.float64)
+            w_arr = np.array([v[2] for v in best_inliers], dtype=np.float64)
+            sw = float(np.sum(w_arr))
+            xm = float(np.sum(w_arr * x_arr) / sw)
+            ym = float(np.sum(w_arr * y_arr) / sw)
+            denom = float(np.sum(w_arr * (x_arr - xm) ** 2))
+            if denom > 1e-6:
+                a_ls = float(np.sum(w_arr * (x_arr - xm) * (y_arr - ym)) / denom)
+                a_fit = max(a_min, min(a_max, a_ls))
+                b_fit = ym - a_fit * xm
+            else:
+                a_fit, b_fit = best_ab
+
+    # Clamp center-frame slant safely within ±50 deg (|alpha(w/2)| <= 1.20)
+    center_alpha = a_fit * (0.5 * float(w)) + b_fit
+    if abs(center_alpha) > 1.20:
+        clamped_c = max(-1.20, min(1.20, center_alpha))
+        b_fit = clamped_c - a_fit * (0.5 * float(w))
+
+    v_x = -b_fit / max(1e-9, a_fit)
+    dy_vp = 1.0 / max(1e-9, a_fit)
+    return (float(a_fit), float(b_fit), (float(v_x), float(dy_vp)))
+
+
+def _estimate_grass_stripe_orientations(
+    frame_bgr: np.ndarray,
+    green_mask: np.ndarray,
+    white_lines_mask: np.ndarray,
+    y_top: float,
+    y_bot: float,
+) -> List[Tuple[float, float, float]]:
+    """
+    Mowed zebra-grass stripe orientation fallback using 2x2 Sobel structure tensors
+    across 5 horizontal pitch columns inside the green turf mask (excluding white markings).
+    Returns `[(x_bot_col, alpha_dx_dy, coherence_weight), ...]`.
+    """
+    h, w = frame_bgr.shape[:2]
+    h_pitch = max(20.0, y_bot - y_top)
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    # Smooth out individual grass blades while preserving wide light/dark mowed stripes
+    blur = cv2.GaussianBlur(gray, (15, 15), 3.0)
+    gx = cv2.Sobel(blur, cv2.CV_64F, 1, 0, ksize=5)
+    gy = cv2.Sobel(blur, cv2.CV_64F, 0, 1, ksize=5)
+
+    # Erode green mask to stay well inside playable turf and exclude white pitch markings
+    eroded_green = cv2.erode(green_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    dilated_white = cv2.dilate(white_lines_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    valid_turf = (eroded_green > 0) & (dilated_white == 0)
+
+    r0 = max(0, int(round(y_top + 0.08 * h_pitch)))
+    r1 = min(h, int(round(y_bot - 0.08 * h_pitch)))
+    if r1 - r0 < 24:
+        return []
+
+    n_cols = 5
+    x_margin = int(round(0.06 * w))
+    col_edges = np.linspace(x_margin, max(x_margin + n_cols, w - x_margin), n_cols + 1, dtype=int)
+    y_mid = 0.5 * (r0 + r1)
+
+    obs: List[Tuple[float, float, float]] = []
+    for ci in range(n_cols):
+        c0, c1 = int(col_edges[ci]), int(col_edges[ci + 1])
+        if c1 - c0 < 16:
+            continue
+        m_sub = valid_turf[r0:r1, c0:c1]
+        if int(np.count_nonzero(m_sub)) < 80:
+            continue
+        gx_s = gx[r0:r1, c0:c1][m_sub]
+        gy_s = gy[r0:r1, c0:c1][m_sub]
+        mag = np.hypot(gx_s, gy_s)
+        mag_thresh = max(4.0, float(np.percentile(mag, 65)))
+        # Keep strong stripe-like edges (more vertical than horizontal so touchline shadows don't pollute)
+        keep = (mag >= mag_thresh) & (np.abs(gx_s) > 0.55 * np.abs(gy_s))
+        if int(np.count_nonzero(keep)) < 35:
+            continue
+        gxf = gx_s[keep]
+        gyf = gy_s[keep]
+        jxx = float(np.sum(gxf * gxf))
+        jxy = float(np.sum(gxf * gyf))
+        jyy = float(np.sum(gyf * gyf))
+        tr = jxx + jyy
+        if tr <= 1e-6:
+            continue
+        diff = math.hypot(jxx - jyy, 2.0 * jxy)
+        lam1 = 0.5 * (tr + diff)
+        lam2 = max(0.0, 0.5 * (tr - diff))
+        coherence = (lam1 - lam2) / (lam1 + lam2 + 1e-9)
+        if coherence < 0.28:
+            continue
+        # Dominant gradient eigenvector (ux, uy) for lam1 -> stripe tangent inverse slope alpha = -uy / ux
+        theta_grad = 0.5 * math.atan2(2.0 * jxy, jxx - jyy)
+        ux = math.cos(theta_grad)
+        uy = math.sin(theta_grad)
+        if abs(ux) < 0.25:
+            continue
+        alpha = -uy / ux
+        if abs(alpha) > 1.35:
+            continue
+        x_mid_col = 0.5 * (c0 + c1)
+        x_bot_col = x_mid_col + alpha * (y_bot - y_mid)
+        obs.append((float(x_bot_col), float(alpha), float(coherence * 100.0)))
+    return obs
+
+
 def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
     """
-    Extracts playable green pitch trapezoid and white line landmarks (touchlines, halfway line,
-    penalty-box edges) from a wide broadcast frame using OpenCV HSV + Hough line geometry.
+    Extracts playable green pitch perspective geometry from a wide broadcast frame using:
+      1. White pitch-line Hough segments (touchlines, 18-yard box lines, halfway line) with
+         RANSAC / weighted-median vanishing-point estimation (`homography_source="pitch_lines"`).
+      2. Mowed zebra-grass stripe Sobel structure-tensor orientation fallback inside the green
+         turf mask (`homography_source="grass_stripes"`).
+      3. Graceful symmetric trapezoid prior ONLY when fewer than 2 reliable line/stripe
+         orientations are detected (`homography_source="fallback_prior"`).
+    Produces an asymmetric perspective frustum aligned to the real pitch markings and zebra stripes.
     """
     h, w = frame_bgr.shape[:2]
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
@@ -126,6 +318,7 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
         y_bot = float(h * 0.94)
     y_top = max(float(h * 0.08), min(float(h * 0.45), y_top))
     y_bot = max(y_top + float(h * 0.30), min(float(h * 0.98), y_bot))
+    h_pitch = max(20.0, y_bot - y_top)
 
     # White pitch lines strictly inside playable green mask
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -133,8 +326,10 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
     tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
     white_lines = ((tophat >= 28) & (gray >= 145) & (sat <= 90) & (green > 0)).astype(np.uint8) * 255
     edges = cv2.Canny(white_lines, 40, 120)
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=50, minLineLength=max(40, int(w * 0.04)), maxLineGap=18)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=45, minLineLength=max(36, int(w * 0.035)), maxLineGap=20)
 
+    horiz_obs: List[Tuple[float, float, float]] = []  # (ymid, dy_dx, length)
+    vert_obs: List[Tuple[float, float, float]] = []   # (x_bot, alpha_dx_dy, length)
     horiz_ys: List[float] = []
     vert_xs: List[float] = []
     vert_angles: List[float] = []
@@ -152,20 +347,36 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
             ang = abs(math.degrees(math.atan2(dy, dx)))
             ymid = 0.5 * (y1 + y2)
             xmid = 0.5 * (x1 + x2)
-            if ang <= 16.0 or ang >= 164.0:
-                horiz_ys.append(ymid)
+            if ang <= 14.0 or ang >= 166.0:
+                # Orient left -> right so dy/dx has consistent sign
+                if x2 < x1:
+                    x1, y1, x2, y2 = x2, y2, x1, y1
+                    dx, dy = x2 - x1, y2 - y1
+                if abs(dx) > 10.0:
+                    slope = dy / dx
+                    if abs(slope) <= 0.22:
+                        horiz_obs.append((ymid, slope, length))
+                        horiz_ys.append(ymid)
             elif 35.0 <= ang <= 145.0:
-                vert_xs.append(xmid)
-                vert_angles.append(math.degrees(math.atan2(dy, dx)))
-                if xmid < w * 0.35:
-                    left_box_lines += 1
-                elif xmid > w * 0.65:
-                    right_box_lines += 1
-                else:
-                    center_lines += 1
+                # Orient top -> bottom (y2 > y1) so alpha = dx / dy has exact sign
+                if y2 < y1:
+                    x1, y1, x2, y2 = x2, y2, x1, y1
+                    dx, dy = x2 - x1, y2 - y1
+                if dy > 12.0:
+                    alpha = dx / dy
+                    if abs(alpha) <= 1.40:
+                        x_bot_i = x1 + alpha * (y_bot - y1)
+                        vert_obs.append((x_bot_i, alpha, length))
+                        vert_xs.append(xmid)
+                        vert_angles.append(math.degrees(math.atan2(dy, dx)))
+                        if xmid < w * 0.35:
+                            left_box_lines += 1
+                        elif xmid > w * 0.65:
+                            right_box_lines += 1
+                        else:
+                            center_lines += 1
 
     # Infer visible horizontal pitch window [x_vis_min, x_vis_max] inside 105m from landmark density
-    # Typical broadcast wide-cam spans ~46–56m horizontally and ~54–64m vertically
     span_x = 50.0
     if right_box_lines >= 2 and left_box_lines == 0:
         x_vis_min, x_vis_max = (PITCH_LENGTH_M - span_x, PITCH_LENGTH_M)
@@ -180,18 +391,78 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
         x_vis_min, x_vis_max = (52.5 - 0.5 * span_x, 52.5 + 0.5 * span_x)
         landmark = "midfield_prior"
 
-    # Estimate mild broadcast trapezoidal foreshortening (far touchline narrower than near touchline)
-    # Typical broadcast camera at ~22–30m elevation narrows far touchline by ~12–16% per side
-    inset = float(w * 0.12)
-    src_pts = np.array(
-        [
-            [inset, y_top],
-            [float(w) - inset, y_top],
-            [float(w), y_bot],
-            [0.0, y_bot],
-        ],
-        dtype=np.float32,
-    )
+    # Estimate horizontal touchline tilt (m_top, m_bot) using weighted median of near-horizontal lines
+    top_h = [(sl, ln) for ym, sl, ln in horiz_obs if ym <= y_top + 0.42 * h_pitch]
+    bot_h = [(sl, ln) for ym, sl, ln in horiz_obs if ym >= y_top + 0.58 * h_pitch]
+    m_top = 0.0
+    m_bot = 0.0
+    if top_h and sum(ln for _, ln in top_h) >= 0.08 * w:
+        m_top = max(-0.15, min(0.15, _weighted_median([s for s, _ in top_h], [l for _, l in top_h])))
+    if bot_h and sum(ln for _, ln in bot_h) >= 0.08 * w:
+        m_bot = max(-0.15, min(0.15, _weighted_median([s for s, _ in bot_h], [l for _, l in bot_h])))
+    if m_top != 0.0 and m_bot == 0.0:
+        m_bot = m_top * 0.65
+    elif m_bot != 0.0 and m_top == 0.0:
+        m_top = m_bot * 0.65
+
+    # Fit vertical perspective vanishing model: (1) white pitch lines -> (2) mowed zebra grass stripes -> (3) fallback prior
+    homography_source = "fallback_prior"
+    vp_fit = _fit_vertical_vanishing_slope_model(vert_obs, float(w), h_pitch) if len(vert_obs) >= 2 else None
+    if vp_fit is not None:
+        homography_source = "pitch_lines"
+    else:
+        stripe_obs = _estimate_grass_stripe_orientations(frame_bgr, green, white_lines, y_top, y_bot)
+        vp_fit = _fit_vertical_vanishing_slope_model(stripe_obs, float(w), h_pitch) if len(stripe_obs) >= 2 else None
+        if vp_fit is not None:
+            homography_source = "grass_stripes"
+
+    if vp_fit is not None:
+        a_vp, b_vp, (vp_x, dy_vp) = vp_fit
+        y_bl = max(y_top + 0.25 * h_pitch, min(float(h) * 0.99, y_bot - m_bot * (0.5 * float(w))))
+        y_br = max(y_top + 0.25 * h_pitch, min(float(h) * 0.99, y_bot + m_bot * (0.5 * float(w))))
+        alpha_l = a_vp * 0.0 + b_vp
+        alpha_r = a_vp * float(w) + b_vp
+
+        # Intersect left & right vanishing rays with the tilted top touchline y = y_top + m_top * (x - w/2)
+        t_l = ((y_bl - y_top) - m_top * (0.0 - 0.5 * float(w))) / max(0.35, 1.0 - m_top * alpha_l)
+        t_r = ((y_br - y_top) - m_top * (float(w) - 0.5 * float(w))) / max(0.35, 1.0 - m_top * alpha_r)
+        t_l = max(0.25 * h_pitch, min(1.8 * h_pitch, t_l))
+        t_r = max(0.25 * h_pitch, min(1.8 * h_pitch, t_r))
+
+        x_tl = 0.0 - alpha_l * t_l
+        y_tl = y_bl - t_l
+        x_tr = float(w) - alpha_r * t_r
+        y_tr = y_br - t_r
+
+        # Safety guard: ensure top edge stays strictly positive width & non-inverted
+        if (x_tr - x_tl) >= 0.25 * float(w):
+            src_pts = np.array(
+                [
+                    [x_tl, y_tl],
+                    [x_tr, y_tr],
+                    [float(w), y_br],
+                    [0.0, y_bl],
+                ],
+                dtype=np.float32,
+            )
+            vanishing_point = (round(vp_x, 2), round(y_bot - dy_vp, 2))
+        else:
+            homography_source = "fallback_prior"
+            vp_fit = None
+
+    if vp_fit is None:
+        inset = float(w * 0.12)
+        src_pts = np.array(
+            [
+                [inset, y_top],
+                [float(w) - inset, y_top],
+                [float(w), y_bot],
+                [0.0, y_bot],
+            ],
+            dtype=np.float32,
+        )
+        vanishing_point = (round(0.5 * float(w), 2), round(y_bot - (h_pitch / 0.24), 2))
+
     dst_pts = np.array(
         [
             [x_vis_min, 2.0],
@@ -204,10 +475,14 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray) -> Dict[str, Any]:
     H = cv2.getPerspectiveTransform(src_pts, dst_pts)
     return {
         "H": H.astype(np.float64),
+        "src_pts": src_pts.astype(np.float64),
         "y_top": y_top,
         "y_bot": y_bot,
         "x_vis_range_m": (x_vis_min, x_vis_max),
         "landmark": landmark,
+        "homography_source": homography_source,
+        "vanishing_point": vanishing_point,
+        "touchline_slopes": {"top": round(m_top, 5), "bottom": round(m_bot, 5)},
         "line_counts": {"horiz": len(horiz_ys), "vert": len(vert_xs), "left": left_box_lines, "center": center_lines, "right": right_box_lines},
     }
 
@@ -263,13 +538,8 @@ class PitchHomographyEstimator:
         geom = detect_pitch_geometry_from_frame(frame_bgr)
         H_new = geom["H"]
         if x_anchor_hint_m is not None:
-            # Blend broadcast landmark trapezoid with external pitch-window prior (e.g., WhoScored ball X)
-            h, w = frame_bgr.shape[:2]
-            inset = float(w * 0.12)
-            src = np.array(
-                [[inset, geom["y_top"]], [w - inset, geom["y_top"]], [w, geom["y_bot"]], [0.0, geom["y_bot"]]],
-                dtype=np.float32,
-            )
+            # Blend real asymmetric broadcast frustum with external pitch-window prior (e.g., WhoScored ball X)
+            src = np.asarray(geom["src_pts"], dtype=np.float32)
             dst = np.array(
                 [[x_anchor_hint_m[0], 2.0], [x_anchor_hint_m[1], 2.0], [x_anchor_hint_m[1], PITCH_WIDTH_M - 2.0], [x_anchor_hint_m[0], PITCH_WIDTH_M - 2.0]],
                 dtype=np.float32,
