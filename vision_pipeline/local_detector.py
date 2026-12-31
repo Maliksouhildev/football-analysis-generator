@@ -21,8 +21,10 @@ class LocalPlayerDetector:
 
     def __init__(self, onnx_model_path: Optional[str] = None, confidence_threshold: float = 0.15):
         if onnx_model_path is None:
-            # Check default downloaded ONNX model path
-            default_onnx = r"C:\Users\Yacine\AppData\Local\Temp\real_match_footage\models\yolov8n.onnx"
+            # Check portable repo-relative or env-configured ONNX model path
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            models_dir = os.environ.get("MODELS_DIR") or os.path.join(repo_root, "models")
+            default_onnx = os.path.join(models_dir, "yolov8n.onnx")
             if os.path.exists(default_onnx):
                 onnx_model_path = default_onnx
 

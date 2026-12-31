@@ -130,7 +130,7 @@ return [{
         sendBody: true,
         specifyBody: 'json',
         jsonBody:
-            '={{ JSON.stringify({ home_team: $("Match Input Config").first().json.home_team, away_team: $("Match Input Config").first().json.away_team, duration: $("Match Input Config").first().json.duration, video_path: ($json.video_path || $("Match Input Config").first().json.video_path || "").replace(/\\\\/g, "/"), download_url: ($json.resolved_url || "").replace(/\\\\/g, "/") }) }}',
+            '={{ JSON.stringify({ engine: "v13", home_team: $("Match Input Config").first().json.home_team, away_team: $("Match Input Config").first().json.away_team, duration: $("Match Input Config").first().json.duration, video_path: ($json.video_path || $("Match Input Config").first().json.video_path || "").replace(/\\\\/g, "/"), download_url: ($json.resolved_url || "").replace(/\\\\/g, "/") }) }}',
         options: {
             timeout: 600000,
         },

@@ -30,16 +30,25 @@ from src.rendering.player_headshot_service import PlayerHeadshotService
 logger = logging.getLogger("rendering.player_asset_manager")
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_DEFAULT_DOCKER_RENDER_DIR = Path(
+    os.environ.get("DOCKER_RENDER_DIR")
+    or os.environ.get("DOCKER_RENDERS_DIR")
+    or os.environ.get("OUTPUT_DIR")
+    or (_REPO_ROOT / "output" / "docker_renders")
+)
+
+
 class PlayerAssetManager:
     """Manages player illustration cutouts and portraits for broadcast overlays."""
 
-    def __init__(self, output_dir: str = r"F:\DockerRenders\assets\players"):
-        self.output_dir = Path(output_dir)
+    def __init__(self, output_dir: Optional[str] = None):
+        self.output_dir = Path(output_dir) if output_dir else (_DEFAULT_DOCKER_RENDER_DIR / "assets" / "players")
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
         except Exception:
-            # Fallback to local project assets if F:\ drive is not mounted
-            self.output_dir = Path(__file__).resolve().parent.parent.parent / "assets" / "players"
+            # Fallback to local project assets if configured dir is unavailable
+            self.output_dir = _REPO_ROOT / "assets" / "players"
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self._last_request_time = 0.0
@@ -195,9 +204,11 @@ class PlayerAssetManager:
         """Removes stale keyhole-masked or dummy placeholder files across all asset directories."""
         dirs = [
             self.output_dir,
-            Path(r"C:\Users\mlkme\Desktop\cursor-mikow\remotion-server\public\assets\players"),
-            Path(__file__).resolve().parent.parent.parent / "assets" / "players",
+            _REPO_ROOT / "assets" / "players",
         ]
+        local_pub_env = os.environ.get("REMOTION_PUBLIC_DIR")
+        if local_pub_env:
+            dirs.append(Path(local_pub_env) / "assets" / "players")
         for d in dirs:
             f = d / filename
             if f.is_file():
@@ -207,28 +218,34 @@ class PlayerAssetManager:
                     pass
 
     def _sync_to_docker(self, local_file: Path, filename: str) -> None:
-        """Copies the player portrait into Remotion public assets and Docker container asset directories."""
+        """Copies the player portrait into optional Remotion public assets and Docker container asset directories."""
         if not local_file.exists():
             return
-        
-        # 1. Sync to local remotion-server public directory
-        local_public = Path(r"C:\Users\mlkme\Desktop\cursor-mikow\remotion-server\public\assets\players")
-        try:
-            local_public.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(local_file, local_public / filename)
-        except Exception as e:
-            logger.debug("Failed copying portrait to local remotion public: %s", e)
 
-        # 2. Sync to Docker container public and tmp directories
+        # 1. Optional sync to local remotion-server public directory if configured
+        local_pub_env = os.environ.get("REMOTION_PUBLIC_DIR")
+        if local_pub_env:
+            local_public = Path(local_pub_env) / "assets" / "players"
+            try:
+                local_public.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(local_file, local_public / filename)
+            except Exception as e:
+                logger.debug("Failed copying portrait to local remotion public: %s", e)
+
+        # 2. Sync to Docker container public and tmp directories (cross-session Docker aware)
         try:
+            from vision_pipeline.docker_env import get_docker_env
+            d_env = get_docker_env()
             subprocess.run(
                 ["docker", "cp", str(local_file), f"cursor-mikow-remotion:/app/public/assets/players/{filename}"],
+                env=d_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
             )
             subprocess.run(
                 ["docker", "cp", str(local_file), f"cursor-mikow-remotion:/tmp/assets/players/{filename}"],
+                env=d_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,

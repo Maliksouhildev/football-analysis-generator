@@ -21,6 +21,7 @@ from collections import defaultdict
 import json
 import logging
 import math
+import os
 import pickle
 from pathlib import Path
 import re
@@ -46,7 +47,13 @@ logger = logging.getLogger("vision_pipeline.timeline_to_remotion_adapter")
 
 REMOTION_W = 1920
 REMOTION_H = 1080
-DEFAULT_DOCKER_RENDERS_DIR = Path(r"F:\DockerRenders")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR") or (_REPO_ROOT / "output"))
+DEFAULT_DOCKER_RENDERS_DIR = Path(
+    os.environ.get("DOCKER_RENDER_DIR")
+    or os.environ.get("DOCKER_RENDERS_DIR")
+    or (DEFAULT_OUTPUT_DIR / "docker_renders")
+)
 DEFAULT_ASSET_BASE_URL = "http://127.0.0.1:3000/assets"
 
 

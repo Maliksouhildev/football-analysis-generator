@@ -32,17 +32,26 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("preprocess_frames")
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_DEFAULT_DOCKER_RENDER_DIR = Path(
+    os.environ.get("DOCKER_RENDER_DIR")
+    or os.environ.get("DOCKER_RENDERS_DIR")
+    or os.environ.get("OUTPUT_DIR")
+    or (_REPO_ROOT / "output" / "docker_renders")
+)
+
+
 class FramePreprocessor:
     """Production preprocessing pipeline for tactical freeze-frames and player cutouts."""
 
     def __init__(
         self,
-        output_dir: Union[str, Path] = r"F:\DockerRenders\assets\preprocessed",
+        output_dir: Optional[Union[str, Path]] = None,
         realesrgan_dir: Optional[Union[str, Path]] = None,
         rembg_model: str = "birefnet-general",
         docker_sync: bool = True,
     ):
-        self.output_dir = Path(output_dir)
+        self.output_dir = Path(output_dir) if output_dir is not None else (_DEFAULT_DOCKER_RENDER_DIR / "assets" / "preprocessed")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.docker_sync = docker_sync
 
@@ -50,11 +59,12 @@ class FramePreprocessor:
         if realesrgan_dir:
             self.realesrgan_bin = Path(realesrgan_dir) / "realesrgan-ncnn-vulkan.exe"
         else:
-            default_tool = Path(__file__).resolve().parent.parent.parent / "tools" / "realesrgan" / "realesrgan-ncnn-vulkan.exe"
-            if default_tool.exists():
-                self.realesrgan_bin = default_tool
-            else:
-                self.realesrgan_bin = Path(r"C:\Users\mlkme\.antigravity\workflows\127-0-0-1-5678\football automation\tools\realesrgan\realesrgan-ncnn-vulkan.exe")
+            env_bin = os.environ.get("REALESRGAN_BIN")
+            self.realesrgan_bin = (
+                Path(env_bin)
+                if env_bin
+                else (_REPO_ROOT / "tools" / "realesrgan" / "realesrgan-ncnn-vulkan.exe")
+            )
 
         self.rembg_model = rembg_model
         self._rembg_session = None
@@ -289,19 +299,23 @@ class FramePreprocessor:
         return out_path
 
     def sync_to_docker(self, local_path: Path, rel_subpath: str) -> None:
-        """Syncs the preprocessed assets directly into the Remotion Docker container and public directory."""
+        """Syncs the preprocessed assets directly into the Remotion Docker container and optional local public directory."""
         if not self.docker_sync or not local_path.exists():
             return
-        local_public = Path(r"C:\Users\mlkme\Desktop\cursor-mikow\remotion-server\public\assets\preprocessed")
-        try:
-            local_public.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(local_path, local_public / local_path.name)
-        except Exception:
-            pass
+        local_pub_env = os.environ.get("REMOTION_PUBLIC_DIR")
+        if local_pub_env:
+            local_public = Path(local_pub_env) / "assets" / "preprocessed"
+            try:
+                local_public.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(local_path, local_public / local_path.name)
+            except Exception:
+                pass
 
         try:
+            from vision_pipeline.docker_env import get_docker_env
             subprocess.run(
                 ["docker", "cp", str(local_path), f"cursor-mikow-remotion:/tmp/assets/preprocessed/{local_path.name}"],
+                env=get_docker_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -425,7 +439,12 @@ def main():
     parser.add_argument("--timestamp", type=str, default=None, help="Timestamp in seconds or HH:MM:SS.mmm")
     parser.add_argument("--frame", type=int, default=None, help="Frame index")
     parser.add_argument("--bbox", type=str, default=None, help="JSON bounding box string: '{\"x\":640,\"y\":320,\"width\":180,\"height\":340}'")
-    parser.add_argument("--output-dir", type=str, default=r"F:\DockerRenders\assets\preprocessed", help="Output directory")
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=str(_DEFAULT_DOCKER_RENDER_DIR / "assets" / "preprocessed"),
+        help="Output directory",
+    )
     args = parser.parse_args()
 
     preprocessor = FramePreprocessor(output_dir=args.output_dir)

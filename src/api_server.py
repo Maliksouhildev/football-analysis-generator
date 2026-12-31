@@ -6,11 +6,27 @@ Connects n8n workflow container (via host.docker.internal:5055) to the Python Ta
 
 import json
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR") or (PROJECT_ROOT / "output"))
+DOCKER_RENDER_DIR = Path(
+    os.environ.get("DOCKER_RENDER_DIR")
+    or os.environ.get("DOCKER_RENDERS_DIR")
+    or (OUTPUT_DIR / "docker_renders")
+)
+DEFAULT_ENGINE_MODE = "v13"
+
+
+def resolve_engine_mode(data: dict) -> str:
+    """Resolves the active pipeline engine, defaulting to `'v13'` (legacy only if explicitly requested)."""
+    raw = (data or {}).get("engine")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_ENGINE_MODE
+    return str(raw).lower().strip()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -179,7 +195,8 @@ def analyze_match():
     Payload:
     {
         "match_url": "https://www.fotmob.com/... or https://www.sofascore.com/...", (optional/recommended)
-        "video_path": "F:\\DockerRenders\\incoming_matches\\...", (optional)
+        "video_path": "<path_to_match_video.mp4>", (optional)
+        "engine": "v13", (default: "v13"; pass "legacy" explicitly to invoke the legacy pipeline)
         "home_team": "...", (optional, auto-derived from match_url)
         "away_team": "...", (optional, auto-derived from match_url)
         "duration": 540,
@@ -219,7 +236,7 @@ def analyze_match():
 
     home_team = home_team or "Home"
     away_team = away_team or "Away"
-    engine_mode = str(data.get("engine", "legacy")).lower().strip()
+    engine_mode = resolve_engine_mode(data)
 
     logger.info(f"n8n triggered Masterclass ({engine_mode}): {home_team} vs {away_team} (duration: {duration}s)")
 
@@ -227,7 +244,7 @@ def analyze_match():
         try:
             from scripts.run_tactical_breakdown import run_tactical_breakdown
             ws_path = data.get("whoscored_path") or data.get("whoscored")
-            run_dir = data.get("run_dir") or str(PROJECT_ROOT / "output" / (fixture_id or f"{home_team}_vs_{away_team}".lower().replace(" ", "_")))
+            run_dir = data.get("run_dir") or str(OUTPUT_DIR / (fixture_id or f"{home_team}_vs_{away_team}".lower().replace(" ", "_")))
             if not video_path or not ws_path:
                 return jsonify({"status": "error", "error": "engine=v13 requires video_path and whoscored_path"}), 400
             res = run_tactical_breakdown(

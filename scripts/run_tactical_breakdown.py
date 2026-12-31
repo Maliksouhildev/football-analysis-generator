@@ -62,8 +62,15 @@ def ensure_local_docker_services(
         to_start.append("cursor-mikow-remotion")
 
     if to_start and shutil.which("docker"):
+        from vision_pipeline.docker_env import get_docker_env
         logger.info("Starting local Docker container(s): %s ...", ", ".join(to_start))
-        subprocess.run(["docker", "start", *to_start], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        subprocess.run(
+            ["docker", "start", *to_start],
+            env=get_docker_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
     deadline = time.time() + float(wait_sec)
     while time.time() < deadline and not (status["kokoro"] and status["remotion"]):

@@ -23,11 +23,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-# Ensure FFmpeg/FFprobe binaries are available in PATH
-for _p in [
-    r"C:\Users\mehdi\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.0.2-full_build\bin",
-    r"C:\Users\mlkme\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\imageio_ffmpeg\binaries",
-]:
+# Ensure FFmpeg/FFprobe binaries are available in PATH (portable env var + standard Windows install dir)
+for _p in filter(
+    None,
+    [
+        os.environ.get("FFMPEG_BIN_DIR"),
+        r"C:\ffmpeg\bin",
+    ],
+):
     if os.path.isdir(_p) and _p not in os.environ.get("PATH", ""):
         os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
 

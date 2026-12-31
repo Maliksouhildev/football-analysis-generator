@@ -143,15 +143,15 @@ class TacticalAPIHandler(BaseHTTPRequestHandler):
         away = body.get("away_team", "Hertha BSC")
         match_name = f"{home} vs {away}"
 
-        video_path = body.get("video_path") or r"C:\Users\Yacine\AppData\Local\Temp\real_match_footage\raw_bundesliga_2e57b9.mp4"
+        output_dir = os.environ.get("OUTPUT_DIR") or os.path.join(REPO_ROOT, "output")
+        video_path = body.get("video_path") or os.path.join(output_dir, "raw_match.mp4")
         frames = body.get("frames", [290, 310, 330, 350, 370])
-        output_dir = os.path.join(REPO_ROOT, "output")
 
         try:
             import cv2
             cap = cv2.VideoCapture(video_path)
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-            temp_dir = r"C:\Users\Yacine\AppData\Local\Temp\real_match_footage\api_sequence_frames"
+            temp_dir = os.path.join(output_dir, "api_sequence_frames")
             os.makedirs(temp_dir, exist_ok=True)
 
             frame_items = []
