@@ -50,11 +50,16 @@ export interface DkFloatingTagSpec {
 
 export interface DkNeonZoneSpec {
   id?: string;
-  /** 4 corner points [xPct, yPct] ordered TL, TR, BR, BL on the 3D grass plane */
+  /** Ordered outer polygon vertices [xPct, yPct] projected through per-frame 3x3 pitch homography H */
   quadPct: [number, number][];
+  /** Subtle internal perspective cell-divider lines [[x1Pct, y1Pct], [x2Pct, y2Pct]] projected through H */
+  gridLinesPct?: [[number, number], [number, number]][];
+  gridShape?: string;
   label?: string;
+  labelPlacement?: 'above' | 'center';
   appearAtFrame?: number;
   cornerRadiusPx?: number;
+  isMetricHomographyProjected?: boolean;
 }
 
 export interface DkPitchWebLinkSpec {
@@ -342,9 +347,10 @@ export const NeonZone: React.FC<{
   if (localF < 0 || !spec.quadPct || spec.quadPct.length < 3) return null;
 
   const ptsPx: [number, number][] = spec.quadPct.map(([xp, yp]) => [(xp / 100) * canvasW, (yp / 100) * canvasH]);
-  // Perspective foreshortening: gently taper top edge inward if caller passed an axis-aligned 4-point box
+  // V5 True Metric 3D Pitch-Grid Projection: when projected via 3x3 homography H, preserve exact metric vertices!
+  // Only apply mild perspective taper for legacy 4-point screen-space fallback quads.
   let perspPts = ptsPx;
-  if (ptsPx.length === 4) {
+  if (!spec.isMetricHomographyProjected && ptsPx.length === 4) {
     const [tl, tr, br, bl] = ptsPx;
     const topW = Math.abs(tr[0] - tl[0]);
     const botW = Math.abs(br[0] - bl[0]);
@@ -359,10 +365,10 @@ export const NeonZone: React.FC<{
     }
   }
 
-  const cornerR = spec.cornerRadiusPx ?? 24;
+  const cornerR = spec.cornerRadiusPx ?? (spec.isMetricHomographyProjected ? 10 : 24);
   const { d, approxPerimeter } = buildRoundedQuadPath(perspPts, cornerR);
 
-  // Enter: 0.48s continuous perimeter trace + subtle 7% interior tint fade
+  // Enter: 0.48s continuous perimeter trace + subtle 8% interior tint + internal perspective grid dividers
   const traceFrames = Math.max(10, Math.round(fps * 0.48));
   const traceP = interpolate(localF, [0, traceFrames], [0, 1], {
     extrapolateLeft: 'clamp',
@@ -374,12 +380,39 @@ export const NeonZone: React.FC<{
     extrapolateRight: 'clamp',
     easing: easeOutCubic,
   });
+  const gridP = interpolate(localF, [Math.round(traceFrames * 0.45), traceFrames + 10], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+    easing: easeOutCubic,
+  });
   const breath = 0.90 + 0.10 * Math.sin((localF / fps) * 2.6);
+  const gridLines = spec.gridLinesPct || [];
 
   return (
     <g>
-      {/* 7% translucent yellow interior tint — zebra mowed grass stripes remain 100% visible */}
-      <path d={d} fill="rgba(238, 255, 65, 0.075)" opacity={fillP * breath} />
+      {/* 8% translucent yellow interior tint — zebra mowed grass stripes remain crystal clear underneath */}
+      <path d={d} fill="rgba(238, 255, 65, 0.08)" opacity={fillP * breath} />
+      {/* Subtle thinner internal cell-divider lines matching the 3D perspective pitch grid */}
+      {gridLines.map((seg, gi) => {
+        if (!Array.isArray(seg) || seg.length < 2) return null;
+        const x1 = (seg[0][0] / 100) * canvasW;
+        const y1 = (seg[0][1] / 100) * canvasH;
+        const x2 = (seg[1][0] / 100) * canvasW;
+        const y2 = (seg[1][1] / 100) * canvasH;
+        return (
+          <line
+            key={`dk-grid-${gi}`}
+            x1={x1}
+            y1={y1}
+            x2={x2}
+            y2={y2}
+            stroke={DK_COLORS.yellow}
+            strokeWidth={1.25}
+            strokeOpacity={0.46 * gridP * breath}
+            strokeLinecap="round"
+          />
+        );
+      })}
       {/* Soft outer lemon-yellow neon bloom */}
       <path
         d={d}
@@ -1107,7 +1140,7 @@ export const DkFalconForegroundTagsLayer: React.FC<{
 
   return (
     <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 64 }}>
-      {/* Borderless floating zone captions (subtle editorial text, ZERO pill box!) */}
+      {/* Borderless floating zone captions — cleanly ABOVE or CENTERED inside polygon with clear padding, NEVER intersecting border stroke! */}
       {zones.map((z, zi) => {
         if (!z.label || !z.quadPct || z.quadPct.length < 3) return null;
         const localF = relFrame - (z.appearAtFrame ?? 0);
@@ -1118,8 +1151,14 @@ export const DkFalconForegroundTagsLayer: React.FC<{
           easing: easeOutCubic,
         });
         const cx = (z.quadPct.reduce((s, p) => s + p[0], 0) / z.quadPct.length / 100) * canvasW;
+        const cy = (z.quadPct.reduce((s, p) => s + p[1], 0) / z.quadPct.length / 100) * canvasH;
         const minY = (Math.min(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
-        const labelY = Math.max(54, Math.min(canvasH * 0.72, minY - 14));
+        const maxY = (Math.max(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
+        const boxH = maxY - minY;
+        const placeCenter = z.labelPlacement === 'center' || (minY < 82 && boxH >= 72);
+        const labelY = placeCenter
+          ? Math.max(54, Math.min(canvasH * 0.72, cy - 9))
+          : Math.max(48, Math.min(canvasH * 0.72, minY - 28));
         return (
           <div
             key={`dk-z-lbl-${zi}`}
@@ -1128,14 +1167,14 @@ export const DkFalconForegroundTagsLayer: React.FC<{
               left: cx,
               top: labelY,
               transform: `translate(-50%, ${((1 - zP) * 8).toFixed(1)}px)`,
-              opacity: zP * exitAlpha * 0.94,
+              opacity: zP * exitAlpha * 0.96,
               fontFamily: 'Inter, Montserrat, system-ui, sans-serif',
               fontWeight: 800,
               fontSize: 14,
               letterSpacing: '0.16em',
               textTransform: 'uppercase',
               color: DK_COLORS.yellow,
-              textShadow: '0 2px 10px rgba(0,0,0,0.92), 0 0 12px rgba(238,255,65,0.45)',
+              textShadow: '0 2px 10px rgba(0,0,0,0.95), 0 0 12px rgba(238,255,65,0.45)',
               whiteSpace: 'nowrap',
             }}
           >

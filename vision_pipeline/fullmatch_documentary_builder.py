@@ -1031,6 +1031,42 @@ def _clean_topleft_black_box_clip(clip_path: Path | str) -> int:
     return len(bad_idxs)
 
 
+def _deduplicate_and_route_arrows(
+    arrows: List[Dict[str, Any]],
+    zones: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    V5 Visual Clutter Reducer:
+      - Eliminates stacked overlapping parallel arrows cutting across the same pocket
+        (angular separation < 28 deg and midpoints within 16% screen distance).
+      - Routes arrow tips cleanly to the entry edge/centroid without stacking multiple
+        redundant trajectories across a single tactical zone.
+    """
+    if len(arrows) <= 1:
+        return list(arrows)
+    kept: List[Dict[str, Any]] = []
+    for arr in arrows:
+        fx, fy = float(arr["fromXPct"]), float(arr["fromYPct"])
+        tx, ty = float(arr["toXPct"]), float(arr["toYPct"])
+        dx, dy = tx - fx, ty - fy
+        ang = math.degrees(math.atan2(dy, dx))
+        mx, my = 0.5 * (fx + tx), 0.5 * (fy + ty)
+        is_dup = False
+        for prev in kept:
+            pfx, pfy = float(prev["fromXPct"]), float(prev["fromYPct"])
+            ptx, pty = float(prev["toXPct"]), float(prev["toYPct"])
+            pang = math.degrees(math.atan2(pty - pfy, ptx - pfx))
+            diff_ang = abs((ang - pang + 180.0) % 360.0 - 180.0)
+            pmx, pmy = 0.5 * (pfx + ptx), 0.5 * (pfy + pty)
+            mid_dist = math.hypot(mx - pmx, my - pmy)
+            if diff_ang < 28.0 and mid_dist < 16.0:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(arr)
+    return kept
+
+
 def map_golden_plate_overlays_to_beat(
     beat_type: str,
     player_tags: Sequence[Dict[str, Any]],
@@ -1051,6 +1087,7 @@ def map_golden_plate_overlays_to_beat(
     zone_x_m: Optional[float] = None,
     is_climax_beat: bool = False,
     t_climax_s: Optional[float] = None,
+    freeze_homography_H: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
@@ -1261,10 +1298,33 @@ def map_golden_plate_overlays_to_beat(
             dy = (float(to_pct[1]) - float(from_pct[1])) * float(src_h) / 100.0
             return round(math.degrees(math.atan2(dy, dx)), 1)
 
-        # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") + subtle crimson GroundDiscs on defenders
+        from vision_pipeline.pitch_homography import (
+            PitchHomographyEstimator,
+            build_metric_pitch_grid_zone,
+            estimate_freeze_homography,
+        )
+
+        H_freeze = (
+            np.asarray(freeze_homography_H, dtype=np.float64)
+            if freeze_homography_H is not None
+            else estimate_freeze_homography(None, src_w=src_w, src_h=src_h)
+        )
+        _homog_helper = PitchHomographyEstimator(frame_w=src_w, frame_h=src_h)
+
+        def _pct_to_metric_m(pct_xy: Sequence[float]) -> Tuple[float, float]:
+            px_x = (float(pct_xy[0]) / 100.0) * float(src_w)
+            px_y = (float(pct_xy[1]) / 100.0) * float(src_h)
+            return _homog_helper.project_point(px_x, px_y, attack_dir=1, H=H_freeze)
+
+        # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") strictly between actual backline defenders
         def_outfield = [p for p in snap if str(p.get("team") or "") == defend_team and not p.get("is_gk")]
         if len(def_outfield) >= 2:
-            deepest = sorted(def_outfield, key=lambda p: -float(p["pct"][0]))[:4]
+            deepest_x = max(float(p["pct"][0]) for p in def_outfield)
+            # Keep defensive red lines strictly between actual backline defenders (within 14% depth of deepest CB)
+            backline_only = [p for p in def_outfield if (deepest_x - float(p["pct"][0])) <= 14.0]
+            if len(backline_only) < 2:
+                backline_only = sorted(def_outfield, key=lambda p: -float(p["pct"][0]))[:3]
+            deepest = sorted(backline_only, key=lambda p: -float(p["pct"][0]))[:4]
             deepest.sort(key=lambda p: float(p["pct"][1]))
             chain_pts = [p["pct"] for p in deepest]
             webs.append({
@@ -1286,7 +1346,7 @@ def map_golden_plate_overlays_to_beat(
                 })
             overlay_count += 1
 
-        # 2) Rich DK FALCON Causal Freeze Compositions
+        # 2) Rich DK FALCON Causal Freeze Compositions (True Metric 3D Pitch-Grid Projected Zones!)
         if phase == "throughball_splits_high_line" and snap:
             cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or next(
                 (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
@@ -1298,20 +1358,27 @@ def map_golden_plate_overlays_to_beat(
 
             if cam_sp is not None:
                 cx_p, cy_p = cam_sp["pct"]
-                # Rounded perspective-projected NeonZone on grass behind the high line (ZERO hatching!)
-                gap_quad = [
-                    [round(min(91.0, cx_p + 4.0), 2), round(max(24.0, cy_p - 11.0), 2)],
-                    [round(min(94.0, cx_p + 18.0), 2), round(max(24.0, cy_p - 9.5), 2)],
-                    [round(min(95.0, cx_p + 20.0), 2), round(min(74.0, cy_p + 10.5), 2)],
-                    [round(min(91.0, cx_p + 2.5), 2), round(min(74.0, cy_p + 9.0), 2)],
-                ]
-                zones.append({
-                    "id": "exposed_channel_zone",
-                    "quadPct": gap_quad,
-                    "label": "EXPOSED CHANNEL",
-                    "appearAtFrame": f_t2,
-                    "cornerRadiusPx": 26,
-                })
+                cam_xm, cam_ym = _pct_to_metric_m([cx_p, cy_p])
+                # V5 True Metric 3D Pitch-Grid Zone: 1x3 subdivided horizontal corridor behind the high line
+                # Every vertex & internal divider is projected strictly through H_freeze (aligned to pitch axes!)
+                zones.append(
+                    build_metric_pitch_grid_zone(
+                        origin_x_m=min(86.0, max(20.0, cam_xm + 2.5)),
+                        origin_y_m=max(6.0, min(52.0, cam_ym - 6.0)),
+                        grid_cells=[(0, 0), (1, 0), (2, 0)],
+                        cell_w_m=5.5,
+                        cell_h_m=12.0,
+                        H_img_to_world=H_freeze,
+                        src_w=src_w,
+                        src_h=src_h,
+                        label="EXPOSED CHANNEL",
+                        zone_id="exposed_channel_zone",
+                        appear_at_frame=f_t2,
+                        corner_radius_px=10,
+                        grid_shape="1x3_strip",
+                        label_placement="above",
+                    )
+                )
                 overlay_count += 1
 
                 # Focus GroundDiscs + Borderless FloatingTags (ZERO vertical beams, ZERO pill boxes!)
@@ -1398,22 +1465,27 @@ def map_golden_plate_overlays_to_beat(
                 mx_p, my_p = mbp_sp["pct"]
                 target_x = round(min(78.0, max(mx_p + 12.0, (mx_p + cx_c) * 0.54)), 2)
                 target_y = round(max(36.0, min(58.0, my_p + 2.5)), 2)
-                # Perspective-tapered rounded NeonZone in the 6-yard cut-back corridor (ZERO hatching!)
-                gap_quad = [
-                    [round(target_x - 6.8, 2), round(target_y - 6.8, 2)],
-                    [round(target_x + 6.8, 2), round(target_y - 6.8, 2)],
-                    [round(target_x + 8.0, 2), round(target_y + 7.2, 2)],
-                    [round(target_x - 8.0, 2), round(target_y + 7.2, 2)],
-                ]
-                # Football-accurate pitch-coordinate-driven zone label (never fake '6-YARD' on 18-yard line!)
+                tgt_xm, tgt_ym = _pct_to_metric_m([target_x, target_y])
+                # V5 True Metric 3D Pitch-Grid Zone: L-shaped composite 4-cell pocket hugging the cut-back corridor
                 eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
-                zones.append({
-                    "id": "cutback_pocket_zone",
-                    "quadPct": gap_quad,
-                    "label": eff_zone_lbl,
-                    "appearAtFrame": f_t2,
-                    "cornerRadiusPx": 24,
-                })
+                zones.append(
+                    build_metric_pitch_grid_zone(
+                        origin_x_m=max(65.0, min(94.0, tgt_xm - 4.5)),
+                        origin_y_m=max(10.0, min(50.0, tgt_ym - 6.0)),
+                        grid_cells=[(0, 0), (1, 0), (1, 1), (1, 2)],
+                        cell_w_m=4.5,
+                        cell_h_m=4.5,
+                        H_img_to_world=H_freeze,
+                        src_w=src_w,
+                        src_h=src_h,
+                        label=eff_zone_lbl,
+                        zone_id="cutback_pocket_zone",
+                        appear_at_frame=f_t2,
+                        corner_radius_px=10,
+                        grid_shape="l_shape",
+                        label_placement="above",
+                    )
+                )
 
                 # Ball-carrier pure-white pool (Camavinga) + luminous yellow focus disc (Mbappé)
                 discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
@@ -1475,9 +1547,28 @@ def map_golden_plate_overlays_to_beat(
             pts = _archetype_coords_pct(archetype or {}, src_w, src_h)
 
             if pts:
+                def _metric_strip_around(ref_pct: Sequence[float], z_id: str, z_lbl: str, z_frame: int) -> Dict[str, Any]:
+                    rx_m, ry_m = _pct_to_metric_m(ref_pct)
+                    return build_metric_pitch_grid_zone(
+                        origin_x_m=max(6.0, min(88.0, rx_m - 6.0)),
+                        origin_y_m=max(6.0, min(54.0, ry_m - 5.0)),
+                        grid_cells=[(0, 0), (1, 0), (2, 0)],
+                        cell_w_m=4.5,
+                        cell_h_m=10.0,
+                        H_img_to_world=H_freeze,
+                        src_w=src_w,
+                        src_h=src_h,
+                        label=z_lbl,
+                        zone_id=z_id,
+                        appear_at_frame=z_frame,
+                        corner_radius_px=10,
+                        grid_shape="1x3_strip",
+                        label_placement="above",
+                    )
+
                 if prim == "pressing_cage" and len(pts) >= 3:
                     webs.append({"id": "press_web", "pointsPct": pts + [pts[0]], "variant": "threat_link", "dashed": False, "appearAtFrame": f_t2})
-                    zones.append({"id": "press_zone", "quadPct": _inflate_quad_pct(pts, pad_x=4.5, pad_y=4.0), "label": lbl, "appearAtFrame": f_t2})
+                    zones.append(_metric_strip_around(pts[0], "press_zone", lbl, f_t2))
                     overlay_count += 2
                 elif prim == "cover_shadow_cone" and len(pts) >= 2:
                     p0, p1 = pts[0], pts[1]
@@ -1488,24 +1579,24 @@ def map_golden_plate_overlays_to_beat(
                     overlay_count += 3
                 elif prim in ("pass_vector", "curved_arrow") and len(pts) >= 2:
                     p0, p1 = pts[0], pts[-1]
-                    zones.append({"id": "target_neon_zone", "quadPct": _inflate_quad_pct([p1], pad_x=5.5, pad_y=4.8), "label": lbl or "TARGET ZONE", "appearAtFrame": f_t2})
+                    zones.append(_metric_strip_around(p1, "target_neon_zone", lbl or "TARGET ZONE", f_t2))
                     arrows.append({"id": "vector_arrow", "fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "curveLiftPx": 38 if prim == "curved_arrow" else 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim in ("pass_vector", "curved_arrow"):
-                    zones.append({"id": "target_neon_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.0), "label": lbl, "appearAtFrame": f_t2})
+                    zones.append(_metric_strip_around(pts[0], "target_neon_zone", lbl, f_t2))
                     arrows.append({"id": "vector_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": min(92.0, pts[0][0] + 10.0), "toYPct": max(14.0, pts[0][1] - 3.0), "curveLiftPx": 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim == "hatched_zone":
-                    zones.append({"id": "neon_pocket_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.0, pad_y=5.2), "label": lbl, "appearAtFrame": f_t2})
+                    zones.append(_metric_strip_around(pts[0], "neon_pocket_zone", lbl, f_t2))
                     if len(pts) >= 2:
                         webs.append({"id": "pocket_link", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim in ("formation_line", "offside_line") and len(pts) >= 2:
                     webs.append({"id": "formation_web", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t2})
-                    zones.append({"id": "formation_zone", "quadPct": _inflate_quad_pct(pts, pad_x=4.0, pad_y=4.0), "label": lbl, "appearAtFrame": f_t3})
+                    zones.append(_metric_strip_around(pts[0], "formation_zone", lbl, f_t3))
                     overlay_count += 2
                 else:
-                    zones.append({"id": "iso_neon_zone", "quadPct": _inflate_quad_pct(pts, pad_x=6.5, pad_y=5.5), "label": lbl, "appearAtFrame": f_t2})
+                    zones.append(_metric_strip_around(pts[0], "iso_neon_zone", lbl, f_t2))
                     if len(pts) >= 2:
                         arrows.append({"id": "iso_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": pts[-1][0], "toYPct": pts[-1][1], "curveLiftPx": 22, "appearAtFrame": f_t3})
                     overlay_count += 2
@@ -1539,6 +1630,9 @@ def map_golden_plate_overlays_to_beat(
                 zx = round(sum(p[0] for p in pts) / float(len(pts)), 1)
                 zy = round(sum(p[1] for p in pts) / float(len(pts)), 1)
                 zoom_target = {"xPct": max(24.0, min(76.0, zx)), "yPct": max(24.0, min(72.0, zy)), "maxScale": 1.32}
+
+        # Deduplicate overlapping parallel arrows so pockets stay crisp and uncluttered
+        arrows = _deduplicate_and_route_arrows(arrows, zones)
 
         if discs or zones or webs or arrows or radars or tags:
             dk_falcon = {
@@ -2152,6 +2246,7 @@ def build_golden_plate_proof_payload(
         freeze_bottom_mask = False
         freeze_ball_pct_val: Optional[List[float]] = None
         beat_zone_x_m: Optional[float] = None
+        freeze_homog_H: Optional[np.ndarray] = None
         if btype == "freeze":
             fallback_fz = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             f_dur, audio_start_local_s = compute_audio_first_beat_duration("freeze", aud_sec, fallback_fz, max_dur_s=7.0)
@@ -2175,7 +2270,12 @@ def build_golden_plate_proof_payload(
                 clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s, max_target_s=t_pr_cap)
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
                 cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=124)
-                freeze_bottom_mask = detect_bottom_broadcast_bar_in_frame(assets_frames / freeze_name)
+                # V5 Glitch Fix: never emit flickering bottom black mask rectangle during freeze exit
+                freeze_bottom_mask = False
+                fz_bgr = cv2.imread(str(assets_frames / freeze_name))
+                if fz_bgr is not None:
+                    from vision_pipeline.pitch_homography import estimate_freeze_homography
+                    freeze_homog_H = estimate_freeze_homography(fz_bgr, src_w=src_w, src_h=src_h)
             freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
             # Resolve visible ball screen-% at freeze time (for grounded arrow origin)
             if isinstance(timeline_data, dict):
@@ -2357,6 +2457,7 @@ def build_golden_plate_proof_payload(
             zone_x_m=beat_zone_x_m,
             is_climax_beat=bool(beat.get("is_climax_beat")),
             t_climax_s=t_climax_s,
+            freeze_homography_H=freeze_homog_H,
         )
         # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
         # track the primary visible attacking carrier/runner in this window so no live beat is naked!

@@ -506,3 +506,213 @@ def project_timeline_to_pitch_meters(
         "resolution": {"width": w, "height": h},
         "frames": projected_frames,
     }
+
+
+def estimate_freeze_homography(
+    frame_bgr: Optional[np.ndarray] = None,
+    src_w: int = 1920,
+    src_h: int = 1080,
+) -> np.ndarray:
+    """
+    Returns the exact 3x3 image-to-world pitch homography `H` (`pixels -> meters`) for a freeze frame.
+    Uses `detect_pitch_geometry_from_frame(frame_bgr)` when raw BGR pixels are available,
+    falling back to `PitchHomographyEstimator(src_w, src_h).H_smooth` otherwise.
+    """
+    if frame_bgr is not None and isinstance(frame_bgr, np.ndarray) and frame_bgr.size > 0:
+        try:
+            geom = detect_pitch_geometry_from_frame(frame_bgr)
+            H = np.asarray(geom["H"], dtype=np.float64)
+            if H.shape == (3, 3) and abs(float(np.linalg.det(H))) > 1e-12:
+                return H
+        except Exception as exc:
+            logger.warning("[Homography] Frame geometry fallback: %s", exc)
+    est = PitchHomographyEstimator(frame_w=src_w, frame_h=src_h)
+    assert est.H_smooth is not None
+    return est.H_smooth.astype(np.float64)
+
+
+def project_world_to_pixel(
+    x_m: float,
+    y_m: float,
+    H_img_to_world: np.ndarray,
+    attack_dir: int = 1,
+    H_world_to_img: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
+    """
+    Projects real-world pitch coordinates `(x_m, y_m)` in `[0..105] x [0..68]` meters
+    into image pixels `(px, py)` through the inverse 3x3 pitch homography `H^{-1}`.
+    """
+    wx = float(x_m)
+    wy = float(y_m)
+    if int(attack_dir) < 0:
+        wx = PITCH_LENGTH_M - wx
+        wy = PITCH_WIDTH_M - wy
+    H_inv = H_world_to_img if H_world_to_img is not None else np.linalg.inv(np.asarray(H_img_to_world, dtype=np.float64))
+    vec = np.array([wx, wy, 1.0], dtype=np.float64)
+    proj = H_inv @ vec
+    denom = float(proj[2]) if abs(float(proj[2])) > 1e-9 else 1e-9
+    return (float(proj[0]) / denom, float(proj[1]) / denom)
+
+
+def project_world_to_pct(
+    x_m: float,
+    y_m: float,
+    H_img_to_world: np.ndarray,
+    src_w: int = 1920,
+    src_h: int = 1080,
+    attack_dir: int = 1,
+    H_world_to_img: Optional[np.ndarray] = None,
+) -> List[float]:
+    """Projects `(x_m, y_m)` through `H^{-1}` into clamped `[xPct, yPct]` screen percentages."""
+    px, py = project_world_to_pixel(x_m, y_m, H_img_to_world, attack_dir=attack_dir, H_world_to_img=H_world_to_img)
+    xp = max(2.0, min(98.0, (px / max(1.0, float(src_w))) * 100.0))
+    yp = max(4.0, min(94.0, (py / max(1.0, float(src_h))) * 100.0))
+    return [round(xp, 2), round(yp, 2)]
+
+
+def _trace_rectilinear_grid_boundary(
+    grid_cells: Sequence[Tuple[int, int]],
+) -> Tuple[List[Tuple[int, int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
+    """
+    Given a contiguous set of integer grid cells `(gx, gy)`, returns:
+      1. Ordered outer perimeter vertices `[(vx, vy), ...]` with collinear boundary vertices simplified
+         (handles rectangles, 1x3/1x4 strips, L-shapes, and stepped corridors cleanly!).
+      2. Exact internal shared cell-divider segments `[((x1, y1), (x2, y2)), ...]`.
+    """
+    cell_set = {(int(c[0]), int(c[1])) for c in grid_cells}
+    if not cell_set:
+        return [], []
+
+    # Directed outer boundary edges (CCW around each cell: top, right, bottom, left in image Y-down coords)
+    # Edge direction cancels out when two adjacent cells share an internal wall.
+    directed_edges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = {}
+    internal_edges_set: set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+
+    for gx, gy in cell_set:
+        cell_edges = [
+            ((gx, gy), (gx + 1, gy)),          # top edge
+            ((gx + 1, gy), (gx + 1, gy + 1)),  # right edge
+            ((gx + 1, gy + 1), (gx, gy + 1)),  # bottom edge
+            ((gx, gy + 1), (gx, gy)),          # left edge
+        ]
+        for a, b in cell_edges:
+            rev = (b, a)
+            if rev in directed_edges:
+                del directed_edges[rev]
+                canon = (a, b) if a < b else (b, a)
+                internal_edges_set.add(canon)
+            else:
+                directed_edges[(a, b)] = 1
+
+    # Chain directed outer edges into a single closed polygon loop
+    adj: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    for (a, b) in directed_edges.keys():
+        adj.setdefault(a, []).append(b)
+    if not adj:
+        return [], sorted(internal_edges_set)
+
+    start_v = min(adj.keys())
+    loop: List[Tuple[int, int]] = [start_v]
+    curr = start_v
+    prev_dir: Optional[Tuple[int, int]] = None
+    visited_edges: set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+
+    for _ in range(len(directed_edges) + 4):
+        cands = [nxt for nxt in adj.get(curr, []) if (curr, nxt) not in visited_edges]
+        if not cands:
+            break
+        # Prefer continuing straight or turning consistently if a vertex has degree > 1
+        chosen = cands[0]
+        if prev_dir is not None and len(cands) > 1:
+            for c in cands:
+                if (c[0] - curr[0], c[1] - curr[1]) != (-prev_dir[0], -prev_dir[1]):
+                    chosen = c
+                    break
+        visited_edges.add((curr, chosen))
+        prev_dir = (chosen[0] - curr[0], chosen[1] - curr[1])
+        if chosen == start_v:
+            break
+        loop.append(chosen)
+        curr = chosen
+
+    # Simplify collinear vertices along straight outer edges so rounded corners only appear on true corners
+    simplified: List[Tuple[int, int]] = []
+    n_v = len(loop)
+    for i in range(n_v):
+        p_prev = loop[(i - 1) % n_v]
+        p_curr = loop[i]
+        p_next = loop[(i + 1) % n_v]
+        dx1, dy1 = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+        dx2, dy2 = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+        if (dx1 * dy2 - dy1 * dx2) != 0:
+            simplified.append(p_curr)
+
+    return (simplified if len(simplified) >= 3 else loop), sorted(internal_edges_set)
+
+
+def build_metric_pitch_grid_zone(
+    origin_x_m: float,
+    origin_y_m: float,
+    grid_cells: Sequence[Tuple[int, int]],
+    cell_w_m: float,
+    cell_h_m: float,
+    H_img_to_world: np.ndarray,
+    src_w: int = 1920,
+    src_h: int = 1080,
+    attack_dir: int = 1,
+    label: str = "",
+    zone_id: str = "metric_zone",
+    appear_at_frame: int = 18,
+    corner_radius_px: int = 10,
+    grid_shape: str = "composite",
+    label_placement: str = "above",
+) -> Dict[str, Any]:
+    """
+    V5 True Metric 3D Pitch-Grid Zone Builder:
+      - Defines a multi-cell or composite rectilinear tactical zone strictly in real-world
+        pitch coordinates `(x_m, y_m)` using orthogonal pitch axes (X parallel to touchlines,
+        Y parallel to goal lines / mowed zebra grass columns).
+      - Projects every outer boundary vertex AND internal cell-divider line through the exact
+        3x3 pitch homography `H^{-1}` (`world meters -> image pixels -> screen %`).
+      - Supports 1x3 / 1x4 subdivided strips, L-shaped pockets, and stepped corridors.
+    """
+    H_arr = np.asarray(H_img_to_world, dtype=np.float64)
+    H_inv = np.linalg.inv(H_arr)
+    outer_verts_g, internal_edges_g = _trace_rectilinear_grid_boundary(grid_cells)
+
+    def _grid_to_metric(gx: int, gy: int) -> Tuple[float, float]:
+        xm = max(0.5, min(PITCH_LENGTH_M - 0.5, float(origin_x_m) + float(gx) * float(cell_w_m)))
+        ym = max(1.0, min(PITCH_WIDTH_M - 1.0, float(origin_y_m) + float(gy) * float(cell_h_m)))
+        return (round(xm, 3), round(ym, 3))
+
+    outer_metric: List[List[float]] = []
+    outer_pct: List[List[float]] = []
+    for gx, gy in outer_verts_g:
+        xm, ym = _grid_to_metric(gx, gy)
+        outer_metric.append([xm, ym])
+        outer_pct.append(project_world_to_pct(xm, ym, H_arr, src_w=src_w, src_h=src_h, attack_dir=attack_dir, H_world_to_img=H_inv))
+
+    grid_lines_metric: List[List[List[float]]] = []
+    grid_lines_pct: List[List[List[float]]] = []
+    for (g1, g2) in internal_edges_g:
+        m1 = _grid_to_metric(g1[0], g1[1])
+        m2 = _grid_to_metric(g2[0], g2[1])
+        grid_lines_metric.append([[m1[0], m1[1]], [m2[0], m2[1]]])
+        p1 = project_world_to_pct(m1[0], m1[1], H_arr, src_w=src_w, src_h=src_h, attack_dir=attack_dir, H_world_to_img=H_inv)
+        p2 = project_world_to_pct(m2[0], m2[1], H_arr, src_w=src_w, src_h=src_h, attack_dir=attack_dir, H_world_to_img=H_inv)
+        grid_lines_pct.append([p1, p2])
+
+    return {
+        "id": zone_id,
+        "quadPct": outer_pct,
+        "gridLinesPct": grid_lines_pct,
+        "outerMetricM": outer_metric,
+        "gridLinesMetricM": grid_lines_metric,
+        "gridShape": grid_shape,
+        "cellCount": len(set(grid_cells)),
+        "label": label,
+        "labelPlacement": label_placement,
+        "appearAtFrame": int(appear_at_frame),
+        "cornerRadiusPx": int(corner_radius_px),
+        "isMetricHomographyProjected": True,
+    }

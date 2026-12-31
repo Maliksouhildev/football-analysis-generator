@@ -468,23 +468,7 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
                 />
               )}
 
-              {/* Broadcast Graphic Guard: clean soft bottom-12% dark gradient mask if a mid-wipe bar was unavoidable */}
-              {data.freezeBottomMask && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: '13.5%',
-                    pointerEvents: 'none',
-                    zIndex: 63,
-                    opacity: freezeDimOpacity,
-                    background:
-                      'linear-gradient(180deg, rgba(4,8,12,0) 0%, rgba(4,8,12,0.86) 38%, rgba(4,8,12,0.98) 100%)',
-                  }}
-                />
-              )}
+              {/* V5 Glitch Fix: flickering bottom black mask rectangle removed cleanly (freeze picker already selects clean frames) */}
             </AbsoluteFill>
           )}
 

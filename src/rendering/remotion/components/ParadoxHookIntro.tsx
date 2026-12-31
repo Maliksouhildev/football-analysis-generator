@@ -77,20 +77,20 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
         ) : null}
       </AbsoluteFill>
 
-      {/* Soft top-edge gradient scrim ONLY behind upper-third title (bottom subtitle zone stays 100% clean) */}
+      {/* Soft upper-middle gradient scrim (keeps top scoreboard/LED boards & bottom subtitle zone 100% clean) */}
       <AbsoluteFill
         style={{
           opacity: hudFadeOut,
           background:
-            'linear-gradient(180deg, rgba(4,8,14,0.78) 0%, rgba(4,8,14,0.46) 24%, rgba(4,8,14,0.0) 48%, rgba(4,8,14,0.0) 100%)',
+            'linear-gradient(180deg, rgba(4,8,14,0.28) 0%, rgba(4,8,14,0.68) 22%, rgba(4,8,14,0.42) 40%, rgba(4,8,14,0.0) 56%, rgba(4,8,14,0.0) 100%)',
         }}
       />
 
-      {/* Crisp Phone-Readable Upper-Third Editorial Title */}
+      {/* Crisp Phone-Readable Upper-Middle Safe-Zone Editorial Title (never crowds top scoreboard or stadium LED boards) */}
       <div
         style={{
           position: 'absolute',
-          top: '9.5%',
+          top: '18.5%',
           left: '50%',
           width: '86%',
           maxWidth: 1480,
