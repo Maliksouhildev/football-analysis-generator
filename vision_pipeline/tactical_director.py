@@ -237,7 +237,10 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"dilemma|"
     r"impossible\s+1v1|"
     r"faces\s+a\s+(?:choice|1v1|test|problem)|"
-    r"caught\s+(?:high|out|flat|narrow)|"
+    r"caught\s+(?:high|out|flat|narrow|tracking)|"
+    r"flat[\s-]footed|"
+    r"completely\s+free|"
+    r"wide\s+open|"
     r"vacated|"
     r"unmarked|"
     r"isolated|"
@@ -252,7 +255,8 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r")\b"
     r"|\b(?:engage|dive|attack|contain|tackle|shut|concede|step|hold|cover|drop|track|close|stay|press|block|follow|commit|mark|challenge|protect|defend)\b[^.!?;]{2,48}\bor\b"
     r"|with\s+\w+(?:\s+\w+){0,3}\s+behind\s+the\s+ball"
-    r"|[:—]\s+\w+"
+    r"|\bif\s+[^.,;!?]{3,55},\s+\w+"
+    r"|[:—–]\s*\w+"
     r")",
     re.IGNORECASE,
 )
@@ -4934,8 +4938,9 @@ def generate_golden_plate_director_script(
         "4. SUB-BEAT EVENT-ALIGNED SYNC: Whenever `gp_01_live_buildup` has `sub_segments`, return `sub_narrations` with keys `gp_01_sub1_pre_event` and `gp_01_sub2_event_action`:\n"
         "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): set the late-game stakes and what the team on the ball is trying to do BEFORE the turnover. Fill 75%–95% of its `max_words` budget. NEVER spoil the turnover early!\n"
         "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens so the action verb lands on screen.\n"
-        "5. KILL 'BECAUSE'-SPAM & REPETITIVE FREEZES: Use 'because' AT MOST ONCE across the whole chapter. "
-        "Use active verbs ('forces', 'leaves', 'opens', 'traps', 'punishes') and varied freeze angles: "
+        "5. KILL 'BECAUSE'-SPAM, REQUIRE PLAIN-ENGLISH WHY ON EVERY BEAT & VARY FREEZES: Use 'because' AT MOST ONCE across the whole chapter, "
+        "but EVERY beat (`gp_01_live_buildup`, freezes, live transitions, and `gp_05_live_climax`) MUST include a plain-English cause-and-effect link "
+        "(`leaving ... free`, `forcing`, `trapping`, `opening`, `which`, `so`, `—`, or `if ..., ...`) explaining WHY the play breaks open—never pure play-by-play. "
         "Freeze 1 explains how the high line got caught out (NO '[Verb A] or [Verb B]' template on Freeze 1); "
         "Freeze 2 owns the split-second defender dilemma ('step out -> free striker; stay back -> free shot').\n"
         "6. CHRONOLOGICAL CARRIER & ON-SCREEN LOCK: Every live beat MUST describe ONLY players visibly on screen in `on_screen_players`. "
@@ -4981,7 +4986,13 @@ def generate_golden_plate_director_script(
                             "data": base64.b64encode(Path(strip_meta["path"]).read_bytes()).decode("ascii"),
                         }
                     })
-                body = {"contents": [{"parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25}}
+                body = {
+                    "contents": [{"parts": parts}],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": min(0.65, 0.25 + 0.12 * attempt),
+                    },
+                }
                 try:
                     resp = requests.post(url, json=body, timeout=90)
                     if resp.status_code == 200:
@@ -5004,7 +5015,10 @@ def generate_golden_plate_director_script(
                                 dur_c = float(bs_chk.get("freeze_duration_s", 5.0)) if bs_chk["beat_type"] == "freeze" else max(0.0, float(bs_chk["play_end_s"]) - float(bs_chk["play_start_s"]))
                                 needs_why_c = (bs_chk["beat_type"] == "freeze") or (dur_c >= 6.0)
                                 if needs_why_c and find_play_by_play_violations(txt_c):
-                                    why_issues.append(f"{bid_c}: missing causal WHY phrasing -> '{txt_c}'")
+                                    why_issues.append(
+                                        f"{bid_c}: previous text '{txt_c}' is missing a causal WHY word — "
+                                        f"rewrite it using one of: 'leaving', 'forcing', 'trapping', 'opening', 'so', 'which', or '—'"
+                                    )
                                 emo_c = find_emotional_or_fake_complexity_violations(txt_c)
                                 if emo_c:
                                     why_issues.append(f"{bid_c}: banned emotional/fake-complexity {emo_c}")
