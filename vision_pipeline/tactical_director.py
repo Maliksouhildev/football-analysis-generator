@@ -730,9 +730,165 @@ def emit_spoken_player_tags(
     return tags
 
 
+_STIFF_ACADEMIC_JARGON_PATTERNS = [
+    re.compile(r"\bpossession\s+circulates\b", re.I),
+    re.compile(r"\bcirculates?\s+(?:patiently|carefully|slowly|around)\b", re.I),
+    re.compile(r"\bprob(?:e|es|ing)\s+for\s+(?:an?\s+opening|a\s+lane|space)\b", re.I),
+    re.compile(r"\bcommits?\s+to\s+the\s+carrier\b", re.I),
+    re.compile(r"\bcentral\s+(?:cut[\s-]?back\s+)?lane\b", re.I),
+    re.compile(r"\bstructural\s+(?:cause|flaw|shape|trap)\b", re.I),
+]
+
+
+def find_stiff_jargon_violations(text: str) -> List[str]:
+    """
+    V5 Plain-English Storyteller Gate: rejects dry, academic textbook coaching phrases
+    ('possession circulates', 'probe for an opening', 'commit to the carrier',
+    'central lane', 'structural cause').
+    """
+    hits: List[str] = []
+    for pat in _STIFF_ACADEMIC_JARGON_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+def _all_narrated_text_from_beats(beats: Sequence[Dict[str, Any]]) -> str:
+    chunks: List[str] = []
+    for b in (beats or []):
+        nt = str(b.get("narration_text") or "").strip()
+        if nt:
+            chunks.append(nt)
+        for ss in (b.get("sub_segments") or []):
+            st = str(ss.get("text") or ss.get("narration_text") or "").strip()
+            if st:
+                chunks.append(st)
+    return " ".join(chunks)
+
+
+def _player_mentioned_in_text(player_name: str, narrated_text: str) -> bool:
+    nm = str(player_name or "").strip()
+    if not nm or not narrated_text:
+        return False
+    norm_txt = _normalize_ascii(narrated_text)
+    norm_full = _normalize_ascii(nm)
+    if norm_full and re.search(rf"(?<!\w){re.escape(norm_full)}(?!\w)", norm_txt):
+        return True
+    parts = [p for p in norm_full.split() if len(p) >= 3]
+    if parts:
+        last = parts[-1]
+        if re.search(rf"(?<!\w){re.escape(last)}(?:'s|s)?(?!\w)", norm_txt):
+            return True
+    return False
+
+
+def build_verified_outro_chain(
+    beats: Sequence[Dict[str, Any]],
+    ws_chain_summary: Optional[Dict[str, Any]] = None,
+    climax_scorer: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    V5 Strict Script-to-Outro Continuity Builder:
+    Builds the Outro summary chain (`StatsProofCard.debatePhase.question`) strictly from
+    players/events that actually appear in the narrated beats. Any off-screen player
+    (e.g., Arda Güler if never mentioned or shown in narration) is excluded cleanly.
+    """
+    narr_all = _all_narrated_text_from_beats(beats)
+    ws = ws_chain_summary or {}
+    tb = ws.get("throughball") or ws.get("decisive_throughball") or {}
+    ass = ws.get("assist") or ws.get("decisive_assist") or ws.get("takeon") or ws.get("decisive_takeon") or {}
+    goal = ws.get("goal") or ws.get("decisive_goal") or {}
+
+    passer_nm = str(tb.get("player") or "").strip()
+    tb_dist_m = int(round(float(tb.get("dist_m") or 30.0)))
+    assister_nm = str(ass.get("player") or "").strip()
+    scorer_nm = str((climax_scorer or {}).get("name") or goal.get("player") or goal.get("name") or "").strip()
+
+    steps: List[Dict[str, Any]] = []
+    players: List[str] = []
+
+    # 1) Include through-ball passer ONLY if narrated in the beats!
+    if passer_nm and _player_mentioned_in_text(passer_nm, narr_all):
+        steps.append({"player": passer_nm, "label": f"{passer_nm.split()[-1].upper()} {tb_dist_m}M PASS", "role": "pass"})
+        players.append(passer_nm)
+    else:
+        # Check if another recovery/trigger player is narrated in Beat 1 (e.g., Bellingham recovery)
+        trigger_found: Optional[str] = None
+        for b in (beats or [])[:2]:
+            for pt in (b.get("playerTags") or []):
+                cand_nm = str(pt.get("name") or "").strip()
+                if (
+                    cand_nm
+                    and _normalize_ascii(cand_nm) not in {_normalize_ascii(assister_nm), _normalize_ascii(scorer_nm)}
+                    and _player_mentioned_in_text(cand_nm, narr_all)
+                ):
+                    trigger_found = cand_nm
+                    break
+            if trigger_found:
+                break
+        if trigger_found:
+            steps.append({"player": trigger_found, "label": f"{trigger_found.split()[-1].upper()} WIN", "role": "trigger"})
+            players.append(trigger_found)
+        else:
+            steps.append({"player": None, "label": "HIGH LINE BROKEN", "role": "trigger"})
+
+    # 2) Assister / 1v1 driver (only credited by name if narrated)
+    if assister_nm and _player_mentioned_in_text(assister_nm, narr_all):
+        steps.append({"player": assister_nm, "label": f"{assister_nm.split()[-1].upper()} 1v1", "role": "assist"})
+        if assister_nm not in players:
+            players.append(assister_nm)
+    else:
+        steps.append({"player": None, "label": "BOX 1v1 CUT-BACK", "role": "assist"})
+
+    # 3) Finisher / scorer (only credited by name if narrated)
+    if scorer_nm and _player_mentioned_in_text(scorer_nm, narr_all):
+        steps.append({"player": scorer_nm, "label": f"{scorer_nm.split()[-1].upper()} FINISH", "role": "finish"})
+        if scorer_nm not in players:
+            players.append(scorer_nm)
+    else:
+        steps.append({"player": None, "label": "CLINICAL FINISH", "role": "finish"})
+
+    return {
+        "steps": steps,
+        "players": players,
+        "display_text": "  →  ".join(s["label"] for s in steps),
+    }
+
+
+def validate_outro_chain_continuity(script: Dict[str, Any]) -> List[str]:
+    """
+    Confirms every player entity listed on the Outro summary chain (`script['outro_chain']`)
+    actually appears in the narrated beats. Prevents off-screen credits like `GÜLER 28M PASS`
+    when Güler is never mentioned or shown.
+    """
+    chain = script.get("outro_chain")
+    if not isinstance(chain, dict):
+        return []
+    beats = list(script.get("beats") or [])
+    narr_all = _all_narrated_text_from_beats(beats)
+    if not narr_all.strip():
+        return []
+
+    violations: List[str] = []
+    credited_players: List[str] = []
+    for p in (chain.get("players") or []):
+        if p and str(p).strip():
+            credited_players.append(str(p).strip())
+    for step in (chain.get("steps") or []):
+        p = step.get("player") if isinstance(step, dict) else None
+        if p and str(p).strip() and str(p).strip() not in credited_players:
+            credited_players.append(str(p).strip())
+
+    for player_nm in credited_players:
+        if not _player_mentioned_in_text(player_nm, narr_all):
+            violations.append(f"outro_chain_unmentioned_player:{player_nm}")
+    return violations
+
+
 def validate_golden_plate_director_script(
     script: Dict[str, Any],
     strict_why_gate: Optional[bool] = None,
+    strict_storyteller_gate: bool = False,
 ) -> List[str]:
     """
     Validates ALL Golden-Plate `1.0x` Real-Time Director invariants:
@@ -820,8 +976,13 @@ def validate_golden_plate_director_script(
         tv = find_textbook_definition_violations(nt)
         if tv:
             errs.append(f"{bid}: textbook_definition={tv}")
+        if strict_storyteller_gate:
+            sj = find_stiff_jargon_violations(nt)
+            if sj:
+                errs.append(f"{bid}: stiff_jargon={sj}")
 
     errs.extend(find_because_spam_violations(beats, max_allowed=1))
+    errs.extend(validate_outro_chain_continuity(script))
 
     if not has_aligned_climax:
         errs.append(f"No live climax beat aligned within ±1.5s of t_climax_s={t_climax:.2f}")
@@ -4755,25 +4916,34 @@ def generate_golden_plate_director_script(
         )
 
     prompt = (
-        "You are an objective, natural-sounding tactical football analyst (The Athletic / Tifo cadence) explaining WHY a decisive play happened — NOT a play-by-play announcer.\n"
+        "You are a sharp, accessible football storyteller talking directly to casual-to-intermediate football fans — "
+        "NEVER a dry coaching textbook or play-by-play announcer. Explain WHY each moment breaks the game open in crisp, everyday English.\n"
         f"You are given objective `match_context` (minute, scoreline, game_state, fresh subs vs tired legs, rest_defense_ratio, turnover_cause), "
         f"`whoscored_possession_chain`, `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
         f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
-        "STRICT RULES:\n"
-        "1. SUB-BEAT EVENT-ALIGNED SYNC (CRITICAL): Whenever `gp_01_live_buildup` has `sub_segments`, also return `sub_narrations` with keys `gp_01_sub1_pre_event` and `gp_01_sub2_event_action`:\n"
-        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): narrate ONLY what is visibly happening BEFORE the turnover (late-game scoreline context + possession circulation probing for an opening). Fill 75%–95% of `gp_01_sub1_pre_event`'s `max_words` budget so dead silence before `gp_01_sub2_event_action` stays <= 1.2s! NEVER mention the turnover/recovery early!\n"
-        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): narrate the exact recovery/interception and release RIGHT as it happens on screen.\n"
-        "2. NATURAL ANALYST VOICE — KILL 'BECAUSE'-SPAM (CRITICAL): NEVER use the word 'because' MORE THAN ONCE across the ENTIRE chapter! "
-        "Explain WHY using varied, natural broadcast phrasing: active verbs ('forces', 'leaves', 'opens', 'traps', 'commits', 'exploits'), contrast ('yet', 'instead'), colon/em-dash dilemmas ('Step up and leave space behind — hold deep and concede the 1v1'), or spatial setups ('with three defenders behind the ball').\n"
-        "3. FORBID PURE PLAY-BY-PLAY: Every beat MUST explain a grounded tactical WHY tied directly to `match_context` + `golden_plate`. Only cite `rest_defense_ratio` as exposed if `rest_defense_ratio.is_exposed == true` (NEVER call a balanced midfield buildup 'exposed rest defense'!).\n"
-        "4. NON-REPETITIVE FREEZE TEMPLATES (CRITICAL): NEVER repeat the same '[Verb A] or [Verb B]' binary-dilemma sentence pattern on consecutive freezes!\n"
-        "   - Freeze 1 (`gp_02_freeze_cause1`): Diagnose the STRUCTURAL CAUSE / TRAP (how the flat high line gets stretched and why the channel opens behind the defender — do NOT use '[Verb A] or [Verb B]' phrasing on Freeze 1!).\n"
-        "   - Freeze 2 (`gp_04_freeze_cause2`): Reserve the sharp split-second DEFENDER DILEMMA for Freeze 2 (step to the wide carrier vs. protect the central cut-back lane).\n"
-        "5. CHRONOLOGICAL CARRIER LOCK (CRITICAL): Every live beat (`gp_03_live_transition`, `gp_05_live_climax`) MUST describe ONLY the ball-carrier and action visibly happening on screen during that exact `[play_start_s, play_end_s]` window (check `on_screen_players`). NEVER narrate a passer 5–6 seconds after the pass once that passer is off-screen!\n"
-        "6. HONESTY / ANTI-FORCED-COMPLEXITY: NEVER invent fake tactical masterplans, pressing traps, or emotional mind-reading ('lost hope', 'mentally defeated', 'given up', 'panicked', '4D chess'). State simple loose recoveries or tired legs plainly.\n"
-        "7. STRICT WORD BUDGETS (`max_words = floor(duration * 2.35)`): Obey EVERY beat and sub-segment's `max_words` strictly so Kokoro TTS speaks naturally at 1.05x–1.12x with ZERO audio rushing or clipping! (Keep 5.5s freezes to 10–13 punchy words; keep 2.7s live transitions to 6 words!)\n"
-        "8. HARD NON-SPOILER SYNC GATE: For ANY beat where `is_climax_beat == false` (`play_end_s < t_climax_s`), NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'.\n"
-        "9. ZERO JARGON OR BIAS: ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO banned clichés ('creates space', 'disciplined defensive block', 'shifts shape', 'pulls markers away', 'surges into the box'), ZERO raw clocks ('86:49'), ZERO 'units', ZERO 'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
+        "STRICT STORYTELLING & SYNC RULES:\n"
+        "1. PLAIN-ENGLISH EXPLAINER VOICE (ZERO STIFF JARGON — CRITICAL): Write like a smart fan breaking down a clip for a friend. "
+        "NEVER use dry textbook phrases like 'possession circulates', 'circulates patiently', 'probe for an opening', 'probing for a lane', "
+        "'commit to the carrier', 'central lane', 'central cut-back lane', or 'structural cause'.\n"
+        "2. VISUALIZE EVERY CONCEPT IN ONE PUNCHY CLAUSE: Whenever you mention a tactical idea (high line, 1v1 dilemma, overload, fresh legs), "
+        "immediately show what it looks like on the pitch in plain English — e.g., "
+        "'Barcelona pushed all the way up to the halfway line—leaving a massive empty highway behind them.' or "
+        "'If the defender steps out to stop Camavinga, Mbappé is left completely free in front of goal. If he stays with Mbappé, Camavinga walks straight in.'\n"
+        "3. SHORT, PUNCHY SENTENCES (8–16 WORDS EACH): Keep every sentence tight, conversational, and matched to each beat's exact `max_words` budget "
+        "so Kokoro TTS flows smoothly at 1.05x–1.12x with zero filler, zero rushing, and zero dead air.\n"
+        "4. SUB-BEAT EVENT-ALIGNED SYNC: Whenever `gp_01_live_buildup` has `sub_segments`, return `sub_narrations` with keys `gp_01_sub1_pre_event` and `gp_01_sub2_event_action`:\n"
+        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): set the late-game stakes and what the team on the ball is trying to do BEFORE the turnover. Fill 75%–95% of its `max_words` budget. NEVER spoil the turnover early!\n"
+        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens so the action verb lands on screen.\n"
+        "5. KILL 'BECAUSE'-SPAM & REPETITIVE FREEZES: Use 'because' AT MOST ONCE across the whole chapter. "
+        "Use active verbs ('forces', 'leaves', 'opens', 'traps', 'punishes') and varied freeze angles: "
+        "Freeze 1 explains how the high line got caught out (NO '[Verb A] or [Verb B]' template on Freeze 1); "
+        "Freeze 2 owns the split-second defender dilemma ('step out -> free striker; stay back -> free shot').\n"
+        "6. CHRONOLOGICAL CARRIER & ON-SCREEN LOCK: Every live beat MUST describe ONLY players visibly on screen in `on_screen_players`. "
+        "NEVER credit an off-screen passer 5 seconds later. Only cite `rest_defense_ratio` as exposed if `is_exposed == true`.\n"
+        "7. HONESTY, ZERO BIAS & NON-SPOILER GATE: NEVER invent fake masterplans or mind-reading ('lost hope', 'panicked', 'given up', '4D chess'). "
+        "For ANY beat where `is_climax_beat == false`, NEVER mention 'goal', 'scores', 'into the net', 'tap-in', 'save', 'shot', 'winner', or 'equalizer'. "
+        "ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO clichés ('creates space', 'disciplined defensive block', 'shifts shape'), "
+        "ZERO raw clocks ('86:49'), ZERO 'units'/'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
         f"{scorer_rule}"
         'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}, "sub_narrations": {"gp_01_sub1_pre_event": "...", "gp_01_sub2_event_action": "..."}}'
     )
@@ -4841,6 +5011,9 @@ def generate_golden_plate_director_script(
                                 fil_c = find_filler_violations(txt_c)
                                 if fil_c:
                                     why_issues.append(f"{bid_c}: banned filler {fil_c}")
+                                sj_c = find_stiff_jargon_violations(txt_c)
+                                if sj_c:
+                                    why_issues.append(f"{bid_c}: stiff academic jargon {sj_c} — rewrite in plain everyday football English")
                                 max_w_c = _beat_budget(bs_chk)
                                 if len(txt_c.split()) > max_w_c + 4:
                                     why_issues.append(f"{bid_c}: {len(txt_c.split())} words exceeds strict budget {max_w_c} words")
@@ -4945,14 +5118,14 @@ def generate_golden_plate_director_script(
             pre_txt = llm_sub_narrs.get(pre_spec["sub_id"])
             ev_txt = llm_sub_narrs.get(ev_spec["sub_id"])
             if not pre_txt:
-                pre_txt = f"Tied {sc_disp} in minute {min_disp}, {def_full} circulates patiently, probing for a lane."
+                pre_txt = f"Level at {sc_disp} late on, {def_full} push their defenders up to the halfway line—leaving huge open grass behind them."
             if not ev_txt:
-                ev_txt = llm_narrs.get(bid) or f"A loose midfield touch hands possession back, opening a direct transition forward."
+                ev_txt = llm_narrs.get(bid) or "One loose midfield pass hands the ball straight back, launching an instant sprint into open grass."
             # Prevent premature climax spoilers inside sub-segments too
             if find_climax_spoiler_violations(pre_txt, play_end_s=pre_spec["end_s"], t_climax_s=t_climax_s):
-                pre_txt = f"Tied {sc_disp} in minute {min_disp}, {def_full} circulates carefully, probing for space."
+                pre_txt = f"Level at {sc_disp} late on, {def_full} push high up the pitch—leaving open grass behind them."
             if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
-                ev_txt = f"The recovery flips possession instantly, leaving open grass ahead."
+                ev_txt = "That quick steal flips the pitch instantly, leaving wide-open grass ahead."
             sub_segs_out = [
                 {**pre_spec, "text": pre_txt},
                 {**ev_spec, "text": ev_txt},
@@ -4961,11 +5134,11 @@ def generate_golden_plate_director_script(
         elif bid in llm_narrs:
             nt = llm_narrs[bid]
         elif is_c:
-            nt = f"Stretched across the box, the cut-back leaves an open finish for a {finish_type}."
+            nt = f"With the defense stretched wide, the square ball leaves an easy {finish_type} right in front of goal."
         elif bs["beat_type"] == "freeze":
-            nt = f"This {arch_id} forces the nearest defender into a dilemma, leaving the central lane open."
+            nt = f"This {arch_id} traps the last defender—step out and leave the striker free, or stay back and give up the shot."
         else:
-            nt = f"{gp.get('attack_team', 'Attack')} circulates quickly, pinning the defensive line and opening space behind."
+            nt = f"{att_full} sprint straight into the gap, pinning the back four and opening a free run behind."
 
         # Sanitize any accidental spoiler/bias/emotional mind-reading (using natural varied phrasing — zero 'because'-spam!)
         if not is_c and find_climax_spoiler_violations(nt, play_end_s=bs["play_end_s"], t_climax_s=t_climax_s):
@@ -5039,6 +5212,20 @@ def generate_golden_plate_director_script(
     intro_hook_txt = f"Minute {min_disp}, {sc_disp}: how the high line broke."
     outro_close_txt = f"Fresh legs, precision, {scorer_last}'s winner."
 
+    ws_chain_summary = {
+        "t_pass_release_s": t_pass_release_s,
+        "throughball": tb_ev,
+        "takeon": ws_chain.get("decisive_takeon"),
+        "assist": ws_chain.get("decisive_assist"),
+        "beaten_defender": beaten_ev,
+        "goal": ws_chain.get("decisive_goal"),
+    }
+    verified_outro_chain = build_verified_outro_chain(
+        beats=beats_out,
+        ws_chain_summary=ws_chain_summary,
+        climax_scorer=resolved_climax_scorer,
+    )
+
     script_out = {
         "schema_version": "4.2_causal_why_realtime",
         "source": director_source,
@@ -5050,14 +5237,8 @@ def generate_golden_plate_director_script(
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
         "match_context": match_ctx,
-        "whoscored_chain_summary": {
-            "t_pass_release_s": t_pass_release_s,
-            "throughball": tb_ev,
-            "takeon": ws_chain.get("decisive_takeon"),
-            "assist": ws_chain.get("decisive_assist"),
-            "beaten_defender": beaten_ev,
-            "goal": ws_chain.get("decisive_goal"),
-        },
+        "whoscored_chain_summary": ws_chain_summary,
+        "outro_chain": verified_outro_chain,
         "intro_narration_text": intro_hook_txt,
         "outro_narration_text": outro_close_txt,
         "out_of_roster_excluded": sorted(out_of_roster_norm),

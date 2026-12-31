@@ -1853,6 +1853,22 @@ def validate_golden_plate_render_gate(
     if not audio_audit["passed"]:
         errors.extend([f"AudioSyncGate failed: {e}" for e in audio_audit["errors"]])
 
+    # V5 Strict Script-to-Outro Continuity Gate: every player credited on StatsProofCard MUST appear in narrated beats
+    from vision_pipeline.tactical_director import validate_outro_chain_continuity
+    outro_seg_v = next((s for s in (payload.get("segments") or []) if s.get("id") == "gp_99_outro"), None)
+    if outro_seg_v is not None:
+        odd = outro_seg_v.get("director_data") or {}
+        oc_meta = odd.get("outroChain")
+        if isinstance(oc_meta, dict) and oc_meta.get("players"):
+            narr_beats_for_check = [
+                {"narration_text": str((s.get("director_data") or {}).get("narrationText") or "")}
+                for s in (payload.get("segments") or [])
+                if s.get("id") not in ("gp_00_intro", "gp_99_outro")
+            ]
+            oc_errs = validate_outro_chain_continuity({"beats": narr_beats_for_check, "outro_chain": oc_meta})
+            if oc_errs:
+                errors.extend([f"OutroContinuityGate failed: {e}" for e in oc_errs])
+
     if errors:
         raise RuntimeError("HARD PRE-RENDER SAFETY GATE FAILED: " + " | ".join(errors))
     return {
@@ -1942,6 +1958,13 @@ def build_golden_plate_proof_payload(
                 verified_by_tid[tid_i] = {"name": pt["name"], "team": pt.get("team")}
 
     ws_sum = sc.get("whoscored_chain_summary") or {}
+    raw_beats = list(sc.get("beats") or [])
+    from vision_pipeline.tactical_director import build_verified_outro_chain
+    verified_outro_chain = sc.get("outro_chain") if isinstance(sc.get("outro_chain"), dict) and sc["outro_chain"].get("steps") else build_verified_outro_chain(
+        beats=raw_beats,
+        ws_chain_summary=ws_sum,
+        climax_scorer=sc.get("climax_scorer"),
+    )
     passer_nm = str((ws_sum.get("throughball") or {}).get("player") or "Arda Güler")
     assister_nm = str((ws_sum.get("assist") or ws_sum.get("takeon") or {}).get("player") or "Eduardo Camavinga")
     scorer_nm = str((sc.get("climax_scorer") or ws_sum.get("goal") or {}).get("name") or (ws_sum.get("goal") or {}).get("player") or "Kylian Mbappé")
@@ -1955,7 +1978,6 @@ def build_golden_plate_proof_payload(
     goal_video_ts_s: Optional[float] = None
     total_overlay_count = 0
 
-    raw_beats = list(sc.get("beats") or [])
     total_segs = len(raw_beats) + (1 if include_intro_sec > 0 else 0) + (1 if include_outro_sec > 0 else 0)
     seg_idx = 0
 
@@ -2067,9 +2089,12 @@ def build_golden_plate_proof_payload(
                     "paradoxHeadline": f"HOW {att_name.upper()} DISMANTLED {def_name.upper()}'S HIGH LINE",
                     "subtitle": match_eyebrow,
                     "statChips": [
-                        {"label": "KEY PASS", "value": f"{passer_nm.split()[-1].upper()} {tb_dist_m}M BALL", "accentColor": "#FACC15"},
-                        {"label": "ASSIST", "value": f"{assister_nm.split()[-1].upper()} CUT-BACK", "accentColor": "#38BDF8"},
-                        {"label": "FINISH", "value": f"{scorer_nm.split()[-1].upper()} 88'", "accentColor": "#10B981"},
+                        {
+                            "label": ("KEY PLAY" if idx_c == 0 else ("ASSIST" if idx_c == 1 else "FINISH")),
+                            "value": str(st_c.get("label") or ""),
+                            "accentColor": ("#FACC15" if idx_c == 0 else ("#38BDF8" if idx_c == 1 else "#10B981")),
+                        }
+                        for idx_c, st_c in enumerate((verified_outro_chain.get("steps") or [])[:3])
                     ],
                     "backgroundVideoUrl": f"{asset_base_url}/clips/{intro_clip}",
                 },
@@ -2583,7 +2608,7 @@ def build_golden_plate_proof_payload(
             "tail_margin_s": round(outro_dur_exact - (outro_lead_s + outro_aud_d), 4),
             "is_climax_crowd_moment": False,
         }
-        verdict_chain = f"{passer_nm.split()[-1].upper()} {tb_dist_m}M PASS  →  {assister_nm.split()[-1].upper()} 1v1  →  {scorer_nm.split()[-1].upper()} FINISH"
+        verdict_chain = str(verified_outro_chain.get("display_text") or "HIGH LINE BROKEN  →  BOX 1v1  →  FINISH")
         segments.append({
             "id": "gp_99_outro",
             "type": "clip",
@@ -2612,6 +2637,7 @@ def build_golden_plate_proof_payload(
                 "audioUrl": outro_aud_url,
                 "audioStartOffsetFrames": outro_lead_f,
                 "audioTiming": outro_audio_timing,
+                "outroChain": verified_outro_chain,
                 "freezeFrames": 0,
                 "resumeFrames": out_f,
                 "durationInFrames": out_f,
