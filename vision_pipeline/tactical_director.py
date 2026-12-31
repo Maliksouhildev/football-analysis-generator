@@ -958,16 +958,34 @@ def validate_golden_plate_director_script(
             pbp_hits = find_play_by_play_violations(nt) if needs_why_v else []
             if pbp_hits:
                 errs.append(f"{bid}: play_by_play_without_why={pbp_hits}")
-            # Verify sub-beat event alignment (±0.8s of event_anchor_s) when present
+            # Verify sub-beat event alignment when present
             for sub in (b.get("sub_segments") or []):
                 ev_a = sub.get("event_anchor_s")
                 if ev_a is not None and float(ev_a) > 0.0:
-                    s_start = float(sub.get("actual_start_s", sub.get("start_s", 0.0)))
-                    if abs(s_start - float(ev_a)) > 0.80 + 1e-6:
-                        errs.append(
-                            f"{bid}/{sub.get('sub_id')}: event sync error {abs(s_start - float(ev_a)):.2f}s > 0.80s "
-                            f"(start={s_start:.2f}s vs anchor={float(ev_a):.2f}s)"
-                        )
+                    s_role = str(sub.get("role") or "")
+                    if s_role == "climax_goal_finish" or sub.get("action_verb_time_s") is not None:
+                        if sub.get("action_verb_time_s") is not None:
+                            verb_t = float(sub["action_verb_time_s"])
+                            if abs(verb_t - float(ev_a)) > 0.50 + 1e-6:
+                                errs.append(
+                                    f"{bid}/{sub.get('sub_id')}: climax finish sync error {abs(verb_t - float(ev_a)):.2f}s > 0.50s "
+                                    f"(verb={verb_t:.2f}s vs goal={float(ev_a):.2f}s)"
+                                )
+                        else:
+                            # Pre-TTS planning check: Phrase B starts shortly before goal impact so finish verb hits ev_a
+                            s_start = float(sub.get("start_s", 0.0))
+                            if not (float(ev_a) - 1.65 <= s_start <= float(ev_a) + 0.50):
+                                errs.append(
+                                    f"{bid}/{sub.get('sub_id')}: climax finish window misaligned "
+                                    f"(start={s_start:.2f}s vs goal={float(ev_a):.2f}s)"
+                                )
+                    else:
+                        s_start = float(sub.get("actual_start_s", sub.get("start_s", 0.0)))
+                        if abs(s_start - float(ev_a)) > 0.80 + 1e-6:
+                            errs.append(
+                                f"{bid}/{sub.get('sub_id')}: event sync error {abs(s_start - float(ev_a)):.2f}s > 0.80s "
+                                f"(start={s_start:.2f}s vs anchor={float(ev_a):.2f}s)"
+                            )
         spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax)
         if spoiler_hits:
             errs.append(f"{bid}: premature_climax_spoiler={spoiler_hits} (play_end_s={p_end:.2f} < t_climax_s={t_climax:.2f})")
@@ -2403,11 +2421,13 @@ def synthesize_storyboard_audio(
     voice: str = "bm_george",
     tail_pad_sec: float = DEFAULT_TAIL_PAD_SEC,
     speed: float = DEFAULT_TTS_SPEED,
+    strict_kokoro: bool = True,
 ) -> Dict[str, Any]:
     """
     Synthesizes local CPU Kokoro TTS `.wav` files for every beat using phonetic football
     pronunciation overrides strictly for TTS (never mutating `narration_text` captions)
     and locks snappy segment durations (`speed=1.15`, `tail_pad_sec=0.20`).
+    Enforces `strict_kokoro=True` by default so silent Windows SAPI fallback is banned.
     """
     from src.rendering.audio_engine import AudioEngine
     from vision_pipeline.audio_mastering import (
@@ -2427,7 +2447,14 @@ def synthesize_storyboard_audio(
 
     eff_pad = max(0.15, min(0.25, float(tail_pad_sec)))
     base_speed = float(speed)
-    engine = AudioEngine(endpoint=kokoro_endpoint, voice=voice, speed=base_speed, timeout=120.0)
+    engine = AudioEngine(
+        endpoint=kokoro_endpoint,
+        voice=voice,
+        speed=base_speed,
+        timeout=120.0,
+        strict_kokoro=bool(strict_kokoro),
+    )
+    tts_engines_used: Set[str] = set()
     total_sec = 0.0
     for idx, beat in enumerate(sb.get("beats", []), 1):
         wav_p = out_dir / f"{beat['beat_id']}.wav"
@@ -2486,6 +2513,12 @@ def synthesize_storyboard_audio(
         beat["segment_duration_sec"] = round(seg_dur, 3)
         beat["tts_speed"] = beat_speed
         beat["tail_pad_sec"] = AUDIO_FIRST_PAD_SEC if btype == "freeze" else eff_pad
+        beat["tts_engine"] = str(getattr(engine, "last_tts_engine", "kokoro"))
+        tts_engines_used.add(beat["tts_engine"])
+        if beat.get("is_climax_beat") and isinstance(beat.get("sub_segments"), list) and len(beat["sub_segments"]) >= 2:
+            fin_sub = beat["sub_segments"][-1]
+            beat["goal_finish_call_local_s"] = fin_sub.get("action_verb_time_s", fin_sub.get("actual_start_s"))
+            beat["goal_finish_sync_err_s"] = fin_sub.get("event_sync_err_s")
         total_sec += seg_dur
 
     # Also synthesize intro & outro narration through the exact same pronunciation lexicon + silence trim
@@ -2504,11 +2537,13 @@ def synthesize_storyboard_audio(
             sb[f"{key_prefix}_audio_wav_path"] = str(wav_p)
             sb[f"{key_prefix}_audio_duration_sec"] = round(d_s, 3)
             sb[f"{key_prefix}_tts_dur_s"] = round(d_s, 3)
+            tts_engines_used.add(str(getattr(engine, "last_tts_engine", "kokoro")))
 
     sb["total_duration_sec"] = round(total_sec, 2)
     sb["kokoro_voice"] = voice
     sb["kokoro_speed"] = base_speed
     sb["tail_pad_sec"] = eff_pad
+    sb["tts_engine"] = "sapi_fallback" if any("sapi" in e or "fallback" in e for e in tts_engines_used) else "kokoro"
     sb_path.write_text(json.dumps(sb, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(
         "[Director TTS] Synthesized %d beat WAVs (total=%.2fs, voice=%s, base_speed=%.2fx, pad=%.2fs) -> %s",
@@ -4375,6 +4410,8 @@ def generate_golden_plate_director_script(
     tracking_report_path: Optional[Path | str] = None,
     whoscored_path: Optional[Path | str] = None,
     climax_scorer: Optional[Dict[str, Any]] = None,
+    vlm_event_anchors: Optional[Dict[str, Any]] = None,
+    vlm_anchor_llm_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Golden-Plate `1.0x` Real-Time Tactical Director:
@@ -4447,15 +4484,33 @@ def generate_golden_plate_director_script(
         if 4.0 <= g_rel <= slice_dur_s - 0.5:
             t_climax_s = max(t_climax_s, min(slice_dur_s - 1.5, g_rel - 0.4))
 
+    # Build strict match-roster allowlist so non-squad players (e.g. RODRI in BAR vs REA) are NEVER accepted!
+    from vision_pipeline.pass3_identity_solver import (
+        build_match_roster_allowlist,
+        is_player_in_roster_allowlist,
+    )
+    home_nm_meta = str((meta.get("home_team") or {}).get("name") or "")
+    away_nm_meta = str((meta.get("away_team") or {}).get("name") or "")
+    home_sh_meta = str((meta.get("home_team") or {}).get("short") or gp.get("defend_team") or "BAR")
+    away_sh_meta = str((meta.get("away_team") or {}).get("short") or gp.get("attack_team") or "REA")
+    roster_allowlist = build_match_roster_allowlist(
+        whoscored_path=eff_ws_path,
+        home_team=home_nm_meta,
+        away_team=away_nm_meta,
+        home_short=home_sh_meta,
+        away_short=away_sh_meta,
+    )
+
     # Collect unique verified player roster from timeline keyframes + Golden Plate involved_players,
-    # strictly filtering out subbed-off / out-of-roster identities (e.g., Bernardo Silva subbed off 82').
+    # strictly filtering out subbed-off / out-of-roster identities (e.g., Bernardo Silva subbed off 82', RODRI!).
     verified_players_map: Dict[int, Dict[str, Any]] = {}
     out_of_roster_tids: Set[int] = set()
     for kf in kfs:
         for p in kf.get("players") or []:
             if p.get("name"):
                 tid = int(p.get("track_id", -1))
-                if _normalize_ascii(p.get("name")) in out_of_roster_norm:
+                ok_roster, _r_reason = is_player_in_roster_allowlist(p.get("name"), p.get("team"), roster_allowlist)
+                if _normalize_ascii(p.get("name")) in out_of_roster_norm or not ok_roster:
                     if tid >= 0:
                         out_of_roster_tids.add(tid)
                     continue
@@ -4465,7 +4520,8 @@ def generate_golden_plate_director_script(
         for ip in arch.get("involved_players") or []:
             if ip.get("name"):
                 tid = int(ip.get("track_id", -1))
-                if _normalize_ascii(ip.get("name")) in out_of_roster_norm:
+                ok_roster, _r_reason = is_player_in_roster_allowlist(ip.get("name"), ip.get("team"), roster_allowlist)
+                if _normalize_ascii(ip.get("name")) in out_of_roster_norm or not ok_roster:
                     if tid >= 0:
                         out_of_roster_tids.add(tid)
                     continue
@@ -4577,6 +4633,7 @@ def generate_golden_plate_director_script(
     beaten_ev = ws_chain.get("beaten_defender")
     chosen_freezes: List[Dict[str, Any]] = []
     t_pass_release_s: Optional[float] = None
+    eff_vlm_anchors: Optional[Dict[str, Any]] = dict(vlm_event_anchors) if isinstance(vlm_event_anchors, dict) else None
     if tb_ev is not None and as_ev is not None:
         t_tb_raw = float(tb_ev.get("t_rel_s", 16.4))
         t_pass_release_s = round(t_tb_raw, 2)
@@ -4637,17 +4694,67 @@ def generate_golden_plate_director_script(
             },
         ]
     else:
-        pre_archs = [
-            a for a in (gp.get("archetypes") or [])
-            if 3.0 <= float(a.get("peak_t_s", -1.0)) <= max(3.5, t_climax_s - 2.5)
-        ]
-        pre_archs.sort(key=lambda a: (-int(a.get("confidence", 0)), float(a.get("peak_t_s", 0.0))))
-        for cand in pre_archs:
-            if all(abs(float(cand["peak_t_s"]) - float(x["peak_t_s"])) >= 4.0 for x in chosen_freezes):
-                chosen_freezes.append(cand)
-            if len(chosen_freezes) >= 2:
-                break
-        chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
+        # PRIORITY 1.5 (V5 Visual VLM Event & Freeze-Timestamp Anchoring when WhoScored JSON is absent!):
+        # Replaces blind midfield freezes (when defending team still holds ball) with visually verified timestamps.
+        if eff_vlm_anchors is None and vid_p.is_file() and (llm_fn is None or vlm_anchor_llm_fn is not None):
+            try:
+                from vision_pipeline.action_anchor import anchor_clip_tactical_events_vlm
+                eff_vlm_anchors = anchor_clip_tactical_events_vlm(
+                    video_path=vid_p,
+                    out_dir=out_p.parent,
+                    home_team=home_nm_meta,
+                    away_team=away_nm_meta,
+                    attack_team=str(gp.get("attack_team") or away_nm_meta),
+                    api_key=api_key,
+                    dotenv_path=dotenv_path,
+                    llm_fn=vlm_anchor_llm_fn,
+                )
+            except Exception as vlm_exc:
+                logger.warning("[GoldenPlate Director] VLM event anchoring unavailable (%s); using archetype peaks.", vlm_exc)
+
+        if eff_vlm_anchors and eff_vlm_anchors.get("freeze_1_sec") is not None and eff_vlm_anchors.get("freeze_2_sec") is not None:
+            if eff_vlm_anchors.get("goal_impact_sec") is not None:
+                t_climax_s = float(eff_vlm_anchors["goal_impact_sec"])
+            f1_vlm = float(eff_vlm_anchors["freeze_1_sec"])
+            f2_vlm = float(eff_vlm_anchors["freeze_2_sec"])
+            chosen_freezes = [
+                {
+                    "archetype_id": "LINE_BREAKING_PASS",
+                    "peak_t_s": round(f1_vlm, 2),
+                    "confidence": 96,
+                    "metrics": {"source": eff_vlm_anchors.get("source", "vlm_event_anchors"), "t_pass_release_s": round(f1_vlm, 2)},
+                    "involved_players": verified_players[:4],
+                    "causal_context": {
+                        "phase": "throughball_splits_high_line",
+                        "t_pass_release_s": round(f1_vlm, 2),
+                        "t_turnover_s": float(eff_vlm_anchors.get("turnover_sec") or 0.0),
+                        "possession_team_at_start": eff_vlm_anchors.get("possession_team_at_start"),
+                    },
+                },
+                {
+                    "archetype_id": "CUT_BACK_ISOLATION",
+                    "peak_t_s": round(f2_vlm, 2),
+                    "confidence": 96,
+                    "metrics": {"source": eff_vlm_anchors.get("source", "vlm_event_anchors")},
+                    "involved_players": verified_players[:4],
+                    "causal_context": {
+                        "phase": "box_1v1_cutback_lane",
+                        "unmarked_runner": (resolved_climax_scorer or {}).get("name"),
+                    },
+                },
+            ]
+        else:
+            pre_archs = [
+                a for a in (gp.get("archetypes") or [])
+                if 3.0 <= float(a.get("peak_t_s", -1.0)) <= max(3.5, t_climax_s - 2.5)
+            ]
+            pre_archs.sort(key=lambda a: (-int(a.get("confidence", 0)), float(a.get("peak_t_s", 0.0))))
+            for cand in pre_archs:
+                if all(abs(float(cand["peak_t_s"]) - float(x["peak_t_s"])) >= 4.0 for x in chosen_freezes):
+                    chosen_freezes.append(cand)
+                if len(chosen_freezes) >= 2:
+                    break
+            chosen_freezes.sort(key=lambda a: float(a["peak_t_s"]))
 
     # Fallback anchors if fewer than 2 archetypes sit inside [3.0, t_climax - 2.5]
     if len(chosen_freezes) == 0:
@@ -4674,6 +4781,11 @@ def generate_golden_plate_director_script(
     # event_action [t_turnover - 0.3 .. f1_s] (eliminating 8s early desync & 5.5s dead silence!).
     match_ctx = gp.get("match_context") if isinstance(gp.get("match_context"), dict) else {}
     t_turnover_s: Optional[float] = None
+    # Prefer VLM visually verified turnover_sec when present
+    if chosen_freezes and isinstance((chosen_freezes[0].get("causal_context") or {}).get("t_turnover_s"), (int, float)):
+        _vlm_tv = float(chosen_freezes[0]["causal_context"]["t_turnover_s"])
+        if 1.5 <= _vlm_tv <= f1_s - 1.5:
+            t_turnover_s = round(_vlm_tv, 2)
     att_short_u = str(gp.get("attack_team") or "").upper()
     for ev_w in (ws_chain.get("events") or []):
         ev_t = str(ev_w.get("type") or "")
@@ -4747,6 +4859,37 @@ def generate_golden_plate_director_script(
             "archetype_ref": chosen_freezes[0],
         },
     ]
+    def _build_climax_sub_specs(climax_start_s: float, climax_end_s: float) -> List[Dict[str, Any]]:
+        """
+        V5 Two-Phrase Climax Sync: splits climax beat around `goal_impact_sec` so Phrase A
+        covers the approach/through-ball (`[0 .. goal_local - 1.5s]`) and Phrase B lands
+        the finish verb within `±0.35s` of `goal_impact_sec` (NEVER 4s early at midfield!).
+        """
+        g_loc = round(t_climax_s - climax_start_s, 2)
+        c_span = max(1.0, climax_end_s - climax_start_s)
+        if g_loc < 2.2 or g_loc > c_span - 0.3:
+            return []
+        p1_end = round(max(1.2, g_loc - 1.5), 2)
+        p2_start = round(max(p1_end + 0.15, g_loc - 1.2), 2)
+        return [
+            {
+                "sub_id": "gp_05_sub1_approach",
+                "role": "climax_approach_pre_shot",
+                "start_s": 0.0,
+                "end_s": p1_end,
+                "event_anchor_s": 0.0,
+                "max_words": compute_max_words_for_duration(p1_end, wps=2.35),
+            },
+            {
+                "sub_id": "gp_05_sub2_finish",
+                "role": "climax_goal_finish",
+                "start_s": p2_start,
+                "end_s": round(c_span, 2),
+                "event_anchor_s": round(g_loc, 2),
+                "max_words": compute_max_words_for_duration(max(1.5, c_span - p2_start), wps=2.35),
+            },
+        ]
+
     if f2_s is not None and f2_s > f1_s + 1.5:
         beat_specs.extend([
             {
@@ -4778,6 +4921,7 @@ def generate_golden_plate_director_script(
                 "playbackRate": 1.0,
                 "is_climax_beat": True,
                 "archetype_ref": None,
+                "sub_segment_specs": _build_climax_sub_specs(round(f2_s, 2), round(slice_dur_s, 2)),
             },
         ])
     else:
@@ -4789,6 +4933,7 @@ def generate_golden_plate_director_script(
             "playbackRate": 1.0,
             "is_climax_beat": True,
             "archetype_ref": None,
+            "sub_segment_specs": _build_climax_sub_specs(round(f1_s, 2), round(slice_dur_s, 2)),
         })
 
     # Build 1fps timestamped visual contact strip (burned `t=XX.Xs` top-left of every tile)
@@ -4935,9 +5080,10 @@ def generate_golden_plate_director_script(
         "'If the defender steps out to stop Camavinga, Mbappé is left completely free in front of goal. If he stays with Mbappé, Camavinga walks straight in.'\n"
         "3. SHORT, PUNCHY SENTENCES (8–16 WORDS EACH): Keep every sentence tight, conversational, and matched to each beat's exact `max_words` budget "
         "so Kokoro TTS flows smoothly at 1.05x–1.12x with zero filler, zero rushing, and zero dead air.\n"
-        "4. SUB-BEAT EVENT-ALIGNED SYNC: Whenever `gp_01_live_buildup` has `sub_segments`, return `sub_narrations` with keys `gp_01_sub1_pre_event` and `gp_01_sub2_event_action`:\n"
-        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): set the late-game stakes and what the team on the ball is trying to do BEFORE the turnover. Fill 75%–95% of its `max_words` budget. NEVER spoil the turnover early!\n"
-        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens so the action verb lands on screen.\n"
+        "4. SUB-BEAT EVENT-ALIGNED SYNC (BUILD-UP + CLIMAX): Whenever a live beat has `sub_segments`, return `sub_narrations` for EVERY sub_id:\n"
+        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): set the late-game stakes BEFORE the turnover (fill 75%–95% of `max_words`). NEVER spoil the turnover early!\n"
+        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens.\n"
+        "   - If `gp_05_sub1_approach` & `gp_05_sub2_finish` exist on the climax beat: `gp_05_sub1_approach` describes ONLY the sprint/cut-back BEFORE the shot (NO goal/tap-in words!), and `gp_05_sub2_finish` delivers the exact finish call RIGHT as the ball hits the net!\n"
         "5. KILL 'BECAUSE'-SPAM, REQUIRE PLAIN-ENGLISH WHY ON EVERY BEAT & VARY FREEZES: Use 'because' AT MOST ONCE across the whole chapter, "
         "but EVERY beat (`gp_01_live_buildup`, freezes, live transitions, and `gp_05_live_climax`) MUST include a plain-English cause-and-effect link "
         "(`leaving ... free`, `forcing`, `trapping`, `opening`, `which`, `so`, `—`, or `if ..., ...`) explaining WHY the play breaks open—never pure play-by-play. "
@@ -5131,15 +5277,25 @@ def generate_golden_plate_director_script(
             pre_spec, ev_spec = sub_specs[0], sub_specs[1]
             pre_txt = llm_sub_narrs.get(pre_spec["sub_id"])
             ev_txt = llm_sub_narrs.get(ev_spec["sub_id"])
-            if not pre_txt:
-                pre_txt = f"Level at {sc_disp} late on, {def_full} push their defenders up to the halfway line—leaving huge open grass behind them."
-            if not ev_txt:
-                ev_txt = llm_narrs.get(bid) or "One loose midfield pass hands the ball straight back, launching an instant sprint into open grass."
-            # Prevent premature climax spoilers inside sub-segments too
-            if find_climax_spoiler_violations(pre_txt, play_end_s=pre_spec["end_s"], t_climax_s=t_climax_s):
-                pre_txt = f"Level at {sc_disp} late on, {def_full} push high up the pitch—leaving open grass behind them."
-            if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
-                ev_txt = "That quick steal flips the pitch instantly, leaving wide-open grass ahead."
+            if is_c:
+                sc_nm_c = str((resolved_climax_scorer or {}).get("name") or "the striker")
+                if not pre_txt:
+                    pre_txt = f"{att_full} drive straight into the box, pulling the last defender wide."
+                if not ev_txt:
+                    ev_txt = llm_narrs.get(bid) or f"The square pass leaves {sc_nm_c} wide open to finish the {finish_type}!"
+                # Phrase A MUST NOT spoil the goal before the shot!
+                if find_climax_spoiler_violations(pre_txt, play_end_s=float(bs["play_start_s"]) + pre_spec["end_s"], t_climax_s=t_climax_s):
+                    pre_txt = f"{att_full} drive into the box, pulling the last defender out of position."
+            else:
+                if not pre_txt:
+                    pre_txt = f"Level at {sc_disp} late on, {def_full} push their defenders up to the halfway line—leaving huge open grass behind them."
+                if not ev_txt:
+                    ev_txt = llm_narrs.get(bid) or "One loose midfield pass hands the ball straight back, launching an instant sprint into open grass."
+                # Prevent premature climax spoilers inside sub-segments too
+                if find_climax_spoiler_violations(pre_txt, play_end_s=pre_spec["end_s"], t_climax_s=t_climax_s):
+                    pre_txt = f"Level at {sc_disp} late on, {def_full} push high up the pitch—leaving open grass behind them."
+                if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
+                    ev_txt = "That quick steal flips the pitch instantly, leaving wide-open grass ahead."
             sub_segs_out = [
                 {**pre_spec, "text": pre_txt},
                 {**ev_spec, "text": ev_txt},
@@ -5166,14 +5322,15 @@ def generate_golden_plate_director_script(
                 beat_verified.append(climax_scorer_tag_candidate)
 
         if sub_segs_out:
-            # Emit spoken player tags strictly anchored to EACH sub-segment's true on-screen time window!
+            # Emit spoken player tags strictly anchored to EACH sub-segment's true clip-absolute time window!
             p_tags: List[Dict[str, Any]] = []
             seen_sub_tids: Set[int] = set()
+            beat_base_s = float(bs["play_start_s"])
             for ss_item in sub_segs_out:
                 s_tags = emit_spoken_player_tags(
                     narration_text=str(ss_item["text"]),
-                    play_start_s=float(ss_item["start_s"]),
-                    play_end_s=float(ss_item["end_s"]),
+                    play_start_s=beat_base_s + float(ss_item["start_s"]),
+                    play_end_s=beat_base_s + float(ss_item["end_s"]),
                     fps=fps,
                     verified_players=beat_verified,
                     keyframes=kfs,
@@ -5256,6 +5413,12 @@ def generate_golden_plate_director_script(
         "intro_narration_text": intro_hook_txt,
         "outro_narration_text": outro_close_txt,
         "out_of_roster_excluded": sorted(out_of_roster_norm),
+        "roster_allowlist": {
+            "enforced": bool(roster_allowlist.get("enforced")),
+            "source": roster_allowlist.get("source"),
+            "team_rosters": roster_allowlist.get("team_rosters") or {},
+        },
+        "vlm_event_anchors": eff_vlm_anchors,
         "slice_duration_s": round(slice_dur_s, 2),
         "contact_strip": strip_meta,
         "golden_plate_path": str(golden_plate_path),

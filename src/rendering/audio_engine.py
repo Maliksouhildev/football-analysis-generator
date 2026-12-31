@@ -50,11 +50,14 @@ class AudioEngine:
         voice: str = DEFAULT_VOICE,
         speed: float = DEFAULT_KOKORO_SPEED,
         timeout: float = 60.0,
+        strict_kokoro: bool = True,
     ):
         self.endpoint = endpoint
         self.voice = voice
         self.speed = float(speed)
         self.timeout = float(timeout)
+        self.strict_kokoro = bool(strict_kokoro)
+        self.last_tts_engine: str = "kokoro"
 
     @staticmethod
     def normalize_for_tts(text: str) -> str:
@@ -121,13 +124,31 @@ class AudioEngine:
         return res
 
     @staticmethod
+    def _strip_cue_tags_inline(raw_text: str) -> str:
+        """
+        Strips bracketed visual cue tags like `[candidate_passes]`, `[highlight:Player]`,
+        `[stat_card:Player]` without importing `src.rendering.tactical_narrator` / `pydantic`.
+        """
+        if not raw_text or not isinstance(raw_text, str):
+            return ""
+        tag_pat = re.compile(r"\[([a-zA-Z0-9_]+)(?::([^\]]+))?\]")
+
+        def _repl(m: re.Match[str]) -> str:
+            tag_type = (m.group(1) or "").lower()
+            val = (m.group(2) or "").strip()
+            if tag_type == "highlight" and val:
+                return val
+            return ""
+
+        return tag_pat.sub(_repl, raw_text)
+
+    @staticmethod
     def clean_commentary_text(raw_text: str) -> str:
         """
-        Formats text for natural Kokoro vocal cadence.
+        Formats text for natural Kokoro vocal cadence without importing `tactical_narrator`/`pydantic`.
         Ensures continuous, stutter-free narration without awkward mid-sentence pauses or ellipses.
         """
-        from src.rendering.tactical_narrator import TacticalNarrator
-        raw_clean, _ = TacticalNarrator.extract_cue_tags(raw_text)
+        raw_clean = AudioEngine._strip_cue_tags_inline(raw_text)
         norm = AudioEngine.normalize_for_tts(raw_clean)
         # Strip ellipses, dashes, or multi-dots that cause awkward 0.5s pauses/stutters mid-sentence
         text = re.sub(r'\.{2,}', '.', norm)
@@ -256,19 +277,24 @@ class AudioEngine:
         voice: Optional[str] = None,
         speed: Optional[float] = None,
         response_format: Optional[str] = None,
+        strict_kokoro: Optional[bool] = None,
     ) -> float:
         """
-        Synthesizes commentary text to an audio file and returns its exact duration in seconds.
+        Synthesizes commentary text to an audio file via Kokoro TTS and returns its exact duration in seconds.
+        When `strict_kokoro=True` (default), raises `RuntimeError` if Kokoro fails instead of
+        silently falling back to robotic Windows SAPI.
         """
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         is_wav = out_p.suffix.lower() == ".wav"
         fmt = response_format or ("wav" if is_wav else "mp3")
+        enforce_kokoro = self.strict_kokoro if strict_kokoro is None else bool(strict_kokoro)
 
         try:
             audio_bytes = self.synthesize_speech(text, voice=voice, speed=speed, response_format=fmt)
             with open(out_p, "wb") as f:
                 f.write(audio_bytes)
+            self.last_tts_engine = "kokoro"
 
             # If target is WAV, ensure standard broadcast 48kHz stereo WAV encoding
             # and trim leading/trailing silence > 80ms for sample-accurate beat sizing
@@ -307,7 +333,13 @@ class AudioEngine:
                 except Exception as te:
                     logger.warning(f"WAV silence trim notice ({te}); using raw duration.")
         except Exception as e:
+            if enforce_kokoro:
+                self.last_tts_engine = "kokoro_error"
+                raise RuntimeError(
+                    f"Kokoro TTS synthesis failed at {self.endpoint} (strict_kokoro=True; SAPI fallback banned): {e}"
+                ) from e
             logger.warning(f"Synthesis failed ({e}). Generating broadcast fallback audio for: '{text[:40]}...'")
+            self.last_tts_engine = "sapi_fallback"
             self._generate_fallback_wav(text, out_p)
 
         return self.get_audio_duration(out_p)
@@ -546,12 +578,12 @@ class AudioEngine:
         raw_text_2 = extract_text(beats.get("beat_2_cause"))
         raw_text_3 = extract_text(beats.get("beat_3_effect"))
 
-        from src.rendering.tactical_narrator import TacticalNarrator
         from src.rendering.match_stats_provider import MatchStatsProvider
 
-        text_1, tags_1 = TacticalNarrator.extract_cue_tags(raw_text_1)
-        text_2, tags_2 = TacticalNarrator.extract_cue_tags(raw_text_2)
-        text_3, tags_3 = TacticalNarrator.extract_cue_tags(raw_text_3)
+        text_1 = self._strip_cue_tags_inline(raw_text_1)
+        text_2 = self._strip_cue_tags_inline(raw_text_2)
+        text_3 = self._strip_cue_tags_inline(raw_text_3)
+        tags_1, tags_2, tags_3 = [], [], []
 
         beat_1_path = out_dir / "beat_1.wav"
         beat_2_path = out_dir / "beat_2.wav"

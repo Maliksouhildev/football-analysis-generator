@@ -2000,6 +2000,271 @@ def run_pass3b_identity(
     return new_certain, new_probable, summary
 
 
+# ---------------------------------------------------------------------------
+# V5 Strict Roster Allowlist, Kit-Color Team Lock & Referee Color Exclusion
+# ---------------------------------------------------------------------------
+
+def _norm_roster_ascii(text: Optional[str]) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    return " ".join(s.lower().strip().split())
+
+
+def build_match_roster_allowlist(
+    whoscored_path: Optional[Path | str] = None,
+    canonical_roster_path: Optional[Path | str] = None,
+    home_team: Optional[str] = None,
+    away_team: Optional[str] = None,
+    home_short: str = "",
+    away_short: str = "",
+) -> Dict[str, Any]:
+    """
+    Builds a strict match-squad allowlist `{norm_name -> {name, team}}` from:
+      1. Authoritative `whoscored_raw_*.json` (`home.players` + `away.players`) when available, OR
+      2. Explicit `canonical_roster_path` (or `test_data/canonical_el_clasico_roster.json` when
+         home/away teams are Barcelona vs Real Madrid and WhoScored JSON is absent).
+    Any player outside the active match squads (e.g., `RODRI` in Barcelona vs Real Madrid)
+    is rejected and never rendered.
+    """
+    by_norm: Dict[str, Dict[str, str]] = {}
+    by_last: Dict[str, List[Dict[str, str]]] = {}
+    team_rosters: Dict[str, List[str]] = {}
+    source = "none"
+
+    def _alias_team(t: str) -> str:
+        tu = str(t or "").strip().upper()
+        if tu in ("RMA", "REAL MADRID", "REA"):
+            return str(away_short or "REA").upper() if "REAL" in str(away_team or "").upper() or str(away_short or "").upper() in ("REA", "RMA") else "REA"
+        if tu in ("BAR", "FCB", "BARCELONA", "FC BARCELONA"):
+            return str(home_short or "BAR").upper() if "BARC" in str(home_team or "").upper() or str(home_short or "").upper() == "BAR" else "BAR"
+        return tu
+
+    def _register(name: str, team_code: str) -> None:
+        nm = str(name or "").strip()
+        tc = str(team_code or "").strip().upper()
+        if not nm or not tc:
+            return
+        nk = _norm_roster_ascii(nm)
+        entry = {"name": nm, "team": tc}
+        by_norm[nk] = entry
+        parts = [p for p in nk.split() if len(p) >= 3]
+        if parts:
+            last = parts[-1]
+            by_last.setdefault(last, []).append(entry)
+        team_rosters.setdefault(tc, [])
+        if nm not in team_rosters[tc]:
+            team_rosters[tc].append(nm)
+
+    ws_p = Path(whoscored_path) if whoscored_path else None
+    if ws_p is not None and ws_p.is_file():
+        try:
+            ws = json.loads(ws_p.read_text(encoding="utf-8"))
+            h_short = str(home_short or (ws.get("home") or {}).get("name", "HOM")[:3]).upper()
+            a_short = str(away_short or (ws.get("away") or {}).get("name", "AWY")[:3]).upper()
+            for side_key, t_code in (("home", h_short), ("away", a_short)):
+                for pl in ((ws.get(side_key) or {}).get("players") or []):
+                    if pl.get("name"):
+                        _register(str(pl["name"]), t_code)
+            if by_norm:
+                source = f"whoscored:{ws_p.name}"
+        except Exception as exc:
+            logger.warning("[RosterAllowlist] Could not parse WhoScored %s: %s", ws_p, exc)
+
+    if not by_norm:
+        cand_p = Path(canonical_roster_path) if canonical_roster_path else None
+        if cand_p is None:
+            pair = {_norm_roster_ascii(home_team), _norm_roster_ascii(away_team), _norm_roster_ascii(home_short), _norm_roster_ascii(away_short)}
+            if any("barc" in x or x == "bar" for x in pair) and any("madrid" in x or x in ("rea", "rma") for x in pair):
+                repo_root = Path(__file__).resolve().parent.parent
+                default_can = repo_root / "test_data" / "canonical_el_clasico_roster.json"
+                if default_can.is_file():
+                    cand_p = default_can
+        if cand_p is not None and cand_p.is_file():
+            try:
+                cr = json.loads(cand_p.read_text(encoding="utf-8"))
+                for side_key, fallback_code in (("home_team", home_short), ("away_team", away_short)):
+                    t_obj = cr.get(side_key) or {}
+                    tc = _alias_team(str(t_obj.get("short_name") or fallback_code))
+                    for grp in ("starting_xi", "substitutes"):
+                        for pl in (t_obj.get(grp) or []):
+                            if pl.get("name"):
+                                _register(str(pl["name"]), tc)
+                    for sub in (t_obj.get("substitutions") or []):
+                        if sub.get("player_in"):
+                            _register(str(sub["player_in"]), tc)
+                if by_norm:
+                    source = f"canonical:{cand_p.name}"
+            except Exception as exc:
+                logger.warning("[RosterAllowlist] Could not parse canonical roster %s: %s", cand_p, exc)
+
+    return {
+        "enforced": bool(by_norm),
+        "source": source,
+        "by_norm_name": by_norm,
+        "by_last_name": by_last,
+        "team_rosters": team_rosters,
+    }
+
+
+def is_player_in_roster_allowlist(
+    player_name: Optional[str],
+    team_code: Optional[str],
+    allowlist: Optional[Dict[str, Any]],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates `(player_name, team_code)` against the match roster allowlist.
+    Returns `(True, None)` if valid or if no allowlist is enforced;
+    returns `(False, reason)` when player is outside both squads (e.g., `RODRI` in BAR vs REA)
+    or assigned to the wrong club!
+    """
+    if not allowlist or not allowlist.get("enforced"):
+        return True, None
+    nm = str(player_name or "").strip()
+    if not nm:
+        return True, None
+    nk = _norm_roster_ascii(nm)
+    by_norm = allowlist.get("by_norm_name") or {}
+    by_last = allowlist.get("by_last_name") or {}
+
+    matched: Optional[Dict[str, str]] = by_norm.get(nk)
+    if matched is None:
+        parts = [p for p in nk.split() if len(p) >= 3]
+        if parts:
+            cands = by_last.get(parts[-1]) or []
+            if len(cands) == 1:
+                matched = cands[0]
+            elif len(cands) > 1 and team_code:
+                tc_u = str(team_code).strip().upper()
+                for c in cands:
+                    if c["team"] == tc_u:
+                        matched = c
+                        break
+
+    if matched is None:
+        return False, f"player_not_in_match_roster:{nm}"
+
+    if team_code:
+        tc_u = str(team_code).strip().upper()
+        if tc_u in ("RMA", "REA") and matched["team"] in ("RMA", "REA"):
+            return True, None
+        if tc_u != matched["team"]:
+            return False, f"roster_team_mismatch:{nm}({tc_u}!={matched['team']})"
+    return True, None
+
+
+def _sample_torso_hsv_signature(
+    frame_bgr: np.ndarray,
+    bbox: Sequence[float],
+) -> Dict[str, Any]:
+    """Samples non-green torso pixels inside `bbox` to classify light/white, dark, or referee kit."""
+    h_img, w_img = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    bw = max(4.0, x2 - x1)
+    bh = max(8.0, y2 - y1)
+    tx1 = max(0, int(round(x1 + 0.24 * bw)))
+    tx2 = min(w_img, int(round(x1 + 0.76 * bw)))
+    ty1 = max(0, int(round(y1 + 0.18 * bh)))
+    ty2 = min(h_img, int(round(y1 + 0.52 * bh)))
+    crop = frame_bgr[ty1:ty2, tx1:tx2]
+    if crop.size == 0:
+        return {"valid": False, "is_referee": False, "white_frac": 0.0, "dark_frac": 0.0, "cyan_frac": 0.0, "neon_frac": 0.0, "med_hsv": [0.0, 0.0, 0.0]}
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    h_c, s_c, v_c = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # Exclude green turf background
+    non_green = ~((h_c >= 28) & (h_c <= 92) & (s_c >= 42) & (v_c >= 35))
+    if int(np.count_nonzero(non_green)) < 10:
+        return {"valid": False, "is_referee": False, "white_frac": 0.0, "dark_frac": 0.0, "cyan_frac": 0.0, "neon_frac": 0.0, "med_hsv": [0.0, 0.0, 0.0]}
+
+    hn, sn, vn = h_c[non_green], s_c[non_green], v_c[non_green]
+    cyan_frac = float(np.mean((hn >= 82) & (hn <= 114) & (sn >= 58) & (vn >= 100)))
+    neon_frac = float(np.mean((hn >= 22) & (hn <= 42) & (sn >= 115) & (vn >= 150)))
+    white_frac = float(np.mean((sn <= 58) & (vn >= 155)))
+    dark_frac = float(np.mean(vn <= 115))
+    med_hsv = [float(np.median(hn)), float(np.median(sn)), float(np.median(vn))]
+    is_ref = bool(cyan_frac >= 0.22 or neon_frac >= 0.28)
+    return {
+        "valid": True,
+        "is_referee": is_ref,
+        "white_frac": round(white_frac, 4),
+        "dark_frac": round(dark_frac, 4),
+        "cyan_frac": round(cyan_frac, 4),
+        "neon_frac": round(neon_frac, 4),
+        "med_hsv": [round(v, 1) for v in med_hsv],
+    }
+
+
+def infer_team_kit_lightness_map(
+    frame_bgr: np.ndarray,
+    snapshot_players: Sequence[Dict[str, Any]],
+) -> Dict[str, str]:
+    """
+    Dynamically infers which team wears the LIGHT/WHITE kit vs DARK kit in `frame_bgr`
+    from median non-referee torso signatures (zero hardcoded club colors!).
+    Returns e.g. `{'REA': 'LIGHT', 'BAR': 'DARK'}` when the two teams clearly separate.
+    """
+    by_team: Dict[str, List[float]] = {}
+    for sp in snapshot_players:
+        tm = str(sp.get("team") or "").strip().upper()
+        if not tm or tm in ("REF", "REFEREE", "OFFICIAL") or sp.get("is_gk"):
+            continue
+        bbox = sp.get("bbox")
+        if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4):
+            px = sp.get("px")
+            if isinstance(px, (list, tuple)) and len(px) >= 2:
+                bbox = [float(px[0]) - 18.0, float(px[1]) - 72.0, float(px[0]) + 18.0, float(px[1])]
+            else:
+                continue
+        sig = _sample_torso_hsv_signature(frame_bgr, bbox)
+        if sig["valid"] and not sig["is_referee"]:
+            by_team.setdefault(tm, []).append(sig["white_frac"])
+    if len(by_team) < 2:
+        return {}
+    medians = {tm: float(np.median(vals)) for tm, vals in by_team.items() if vals}
+    teams_sorted = sorted(medians.items(), key=lambda kv: -kv[1])
+    if len(teams_sorted) >= 2 and (teams_sorted[0][1] - teams_sorted[-1][1]) >= 0.18:
+        return {teams_sorted[0][0]: "LIGHT", teams_sorted[-1][0]: "DARK"}
+    return {}
+
+
+def verify_track_kit_color_and_referee(
+    frame_bgr: np.ndarray,
+    bbox: Sequence[float],
+    expected_team: Optional[str],
+    team_kit_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Verifies a track's torso jersey color on `frame_bgr`:
+      1. Detects and excludes the referee color cluster (cyan/light-blue, neon yellow/lime).
+      2. When `team_kit_map` distinguishes LIGHT vs DARK teams (e.g., white vs dark blue/red),
+         verifies the track's jersey matches `expected_team`'s kit polarity — preventing a
+         Barcelona player like `CUBARSÍ` from EVER attaching to a white-kit Real Madrid track!
+    """
+    sig = _sample_torso_hsv_signature(frame_bgr, bbox)
+    if not sig["valid"]:
+        return {"is_referee": False, "matches_team": True, "detected_kit": "UNKNOWN", "reason": "crop_empty"}
+
+    if sig["is_referee"]:
+        return {
+            "is_referee": True,
+            "matches_team": False,
+            "detected_kit": "REF",
+            "reason": f"referee_kit_detected(cyan={sig['cyan_frac']:.2f},neon={sig['neon_frac']:.2f})",
+        }
+
+    detected_kit = "LIGHT" if sig["white_frac"] >= 0.34 else ("DARK" if sig["white_frac"] <= 0.16 else "MID")
+    exp_u = str(expected_team or "").strip().upper()
+    expected_pol = (team_kit_map or {}).get(exp_u)
+    if expected_pol and detected_kit in ("LIGHT", "DARK") and detected_kit != expected_pol:
+        return {
+            "is_referee": False,
+            "matches_team": False,
+            "detected_kit": detected_kit,
+            "reason": f"kit_color_team_mismatch(expected={exp_u}:{expected_pol},detected={detected_kit},white_frac={sig['white_frac']:.2f})",
+        }
+    return {"is_referee": False, "matches_team": True, "detected_kit": detected_kit, "reason": "ok"}
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Pass 3A Deterministic Identity Prep (Zero API Cost)")
     ap.add_argument("--run-dir", default="output/screen_rec_171709_v12_final")

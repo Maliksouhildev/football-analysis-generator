@@ -812,10 +812,25 @@ def _snapshot_players_at_time(
     verified_name_by_tid: Dict[int, Dict[str, Any]],
     src_w: int = 1920,
     src_h: int = 1080,
+    frame_bgr: Optional[np.ndarray] = None,
+    roster_allowlist: Optional[Dict[str, Any]] = None,
+    team_kit_map: Optional[Dict[str, str]] = None,
+    audit_events: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Extracts dense-interpolated player positions (feet in screen %) at an exact freeze timestamp."""
+    """
+    Extracts dense-interpolated player positions (feet in screen %) at an exact freeze timestamp,
+    enforcing:
+      1. Referee exclusion (metadata team label + HSV kit-color referee cluster check).
+      2. Strict match-roster allowlist (rejects non-squad names like `RODRI` in BAR vs REA).
+      3. Kit-color team lock (a Barcelona player like `CUBARSÍ` can NEVER attach to a white-kit track).
+    """
     if not isinstance(timeline, dict):
         return []
+    from vision_pipeline.pass3_identity_solver import (
+        is_player_in_roster_allowlist,
+        verify_track_kit_color_and_referee,
+    )
+
     dense_tracks = timeline.get("dense_tracks") if isinstance(timeline.get("dense_tracks"), dict) else {}
     kfs = timeline.get("keyframes_1hz") or []
     if not kfs:
@@ -829,19 +844,72 @@ def _snapshot_players_at_time(
             continue
         seen.add(tid)
         dpx = _dense_px_at_time(dense_tracks, tid, t_sec)
+        bbox = p.get("bbox")
         if dpx is None:
-            bbox = p.get("bbox")
             if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
                 dpx = [0.5 * (float(bbox[0]) + float(bbox[2])), float(bbox[3])]
             else:
                 continue
+        eff_bbox = (
+            [float(v) for v in bbox[:4]]
+            if (isinstance(bbox, (list, tuple)) and len(bbox) == 4)
+            else [float(dpx[0]) - 18.0, float(dpx[1]) - 72.0, float(dpx[0]) + 18.0, float(dpx[1])]
+        )
         pct = _px_to_pct(dpx, src_w, src_h)
         meta_p = verified_name_by_tid.get(tid) or {}
+        p_name = meta_p.get("name") or p.get("name")
+        p_team = meta_p.get("team") or p.get("team")
+        team_u = str(p_team or "").strip().upper()
+        if team_u in ("REF", "REFEREE", "OFFICIAL"):
+            if audit_events is not None:
+                audit_events.append({"track_id": tid, "kind": "referee_excluded_meta", "team": team_u})
+            continue
+
+        # Kit-color verification & referee color-cluster exclusion on real freeze-frame pixels
+        if frame_bgr is not None and frame_bgr.size > 0:
+            kit_ver = verify_track_kit_color_and_referee(
+                frame_bgr,
+                eff_bbox,
+                expected_team=p_team,
+                team_kit_map=team_kit_map,
+            )
+            if kit_ver.get("is_referee"):
+                if audit_events is not None:
+                    audit_events.append({"track_id": tid, "kind": "referee_excluded_hsv", "reason": kit_ver.get("reason")})
+                continue
+            if not kit_ver.get("matches_team", True):
+                if audit_events is not None:
+                    audit_events.append({
+                        "track_id": tid,
+                        "kind": "kit_color_mismatch_dropped",
+                        "name": p_name,
+                        "expected_team": p_team,
+                        "reason": kit_ver.get("reason"),
+                    })
+                # Clear mismatched player identity and drop from wrong-team overlays!
+                p_name = None
+                det_pol = kit_ver.get("detected_kit")
+                corrected_team = next((t_k for t_k, pol in (team_kit_map or {}).items() if pol == det_pol), None)
+                if corrected_team:
+                    p_team = corrected_team
+                else:
+                    continue
+
+        # Strict match-roster allowlist check (zero out-of-squad names like RODRI)
+        if p_name and roster_allowlist and roster_allowlist.get("enforced"):
+            ok_r, r_reason = is_player_in_roster_allowlist(p_name, p_team, roster_allowlist)
+            if not ok_r:
+                if audit_events is not None:
+                    audit_events.append({"track_id": tid, "kind": "out_of_roster_dropped", "name": p_name, "reason": r_reason})
+                p_name = None
+
         out.append({
             "track_id": tid,
-            "name": meta_p.get("name") or p.get("name"),
-            "team": meta_p.get("team") or p.get("team"),
+            "name": p_name,
+            "team": p_team,
             "is_gk": bool(p.get("is_gk")),
+            "is_referee": False,
+            "bbox": [round(v, 1) for v in eff_bbox],
             "px": [round(dpx[0], 1), round(dpx[1], 1)],
             "pct": pct,
         })
@@ -1088,24 +1156,65 @@ def map_golden_plate_overlays_to_beat(
     is_climax_beat: bool = False,
     t_climax_s: Optional[float] = None,
     freeze_homography_H: Optional[np.ndarray] = None,
+    frame_bgr: Optional[np.ndarray] = None,
+    roster_allowlist: Optional[Dict[str, Any]] = None,
+    team_kit_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
       - Live moving beats (`beat_type == "live"`): ONLY dense per-frame tracked player rings/pills
         (`spokenTags`), triggered AT the spoken word's exact `startMs` (zero 3–6s lag!) and dropped
         immediately when the player leaves the frame (zero floating screen-locked arrows).
-      - Freeze beats (`beat_type == "freeze"`): full broadcast Le Coach / Football Meta composition —
-        focal `zoomTarget` (1.32x), 42% pitch spotlight dimming (`backdropDimOpacity: 0.42`),
-        2–3 spotlighted actors/beams, connected red dashed back-line `connectors`, pulsing
-        `hatchedPockets` open corridor, and animated pass/run `arrows` with VO-synced staggered
-        `appearAtFrame` across 0% -> 60% of the freeze, plus strict zero-stale-pill filtering!
+      - Freeze beats (`beat_type == "freeze"`): full broadcast DK FALCON pitch-grounded neon
+        composition with strict roster allowlist, kit-color team lock, referee exclusion, and
+        minimum 2 real players anchored per tactical zone.
     """
+    from vision_pipeline.pass3_identity_solver import (
+        is_player_in_roster_allowlist,
+        verify_track_kit_color_and_referee,
+    )
+
     visual_layers: List[str] = []
     spoken_tags_out: List[Dict[str, Any]] = []
     overlay_count = 0
 
     beat_dur_s = max(0.25, float(beat_play_end_s) - float(beat_play_start_s))
-    snap_list = list(freeze_snapshot_players or [])
+    has_snap_arg = freeze_snapshot_players is not None
+    # Filter referees out of freeze_snapshot_players unconditionally
+    snap_list: List[Dict[str, Any]] = []
+    for sp in (freeze_snapshot_players or []):
+        sp_tm = str(sp.get("team") or "").strip().upper()
+        if sp.get("is_referee") or sp_tm in ("REF", "REFEREE", "OFFICIAL"):
+            continue
+        if frame_bgr is not None and frame_bgr.size > 0:
+            sp_bbox = sp.get("bbox")
+            if not (isinstance(sp_bbox, (list, tuple)) and len(sp_bbox) == 4):
+                sp_px = sp.get("px")
+                if not (isinstance(sp_px, (list, tuple)) and len(sp_px) >= 2) and isinstance(sp.get("pct"), (list, tuple)) and len(sp["pct"]) >= 2:
+                    sp_px = [float(sp["pct"][0]) * src_w / 100.0, float(sp["pct"][1]) * src_h / 100.0]
+                if isinstance(sp_px, (list, tuple)) and len(sp_px) >= 2:
+                    sp_bbox = [float(sp_px[0]) - 18.0, float(sp_px[1]) - 72.0, float(sp_px[0]) + 18.0, float(sp_px[1])]
+            if sp_bbox is not None:
+                kv = verify_track_kit_color_and_referee(frame_bgr, sp_bbox, expected_team=sp_tm, team_kit_map=team_kit_map)
+                if kv.get("is_referee"):
+                    continue
+                if not kv.get("matches_team", True):
+                    # Drop mismatched team player identity so e.g. CUBARSÍ never attaches to white-kit player
+                    sp = dict(sp)
+                    sp["name"] = None
+                    det_pol = kv.get("detected_kit")
+                    corr_t = next((tk for tk, pol in (team_kit_map or {}).items() if pol == det_pol), None)
+                    if corr_t:
+                        sp["team"] = corr_t
+                    else:
+                        continue
+        if sp.get("name") and roster_allowlist and roster_allowlist.get("enforced"):
+            ok_r, _ = is_player_in_roster_allowlist(sp.get("name"), sp.get("team"), roster_allowlist)
+            if not ok_r:
+                sp = dict(sp)
+                sp["name"] = None
+        snap_list.append(sp)
+
     snap_tids = {int(sp.get("track_id", -1)) for sp in snap_list if int(sp.get("track_id", -1)) >= 0}
     snap_names = {_normalize_ascii(sp.get("name") or "") for sp in snap_list if sp.get("name")}
     prev_passer_norm = _normalize_ascii((causal_context or {}).get("passer") or "")
@@ -1133,6 +1242,19 @@ def map_golden_plate_overlays_to_beat(
             continue
         pt_tid = int(pt.get("track_id", -1))
         pt_name = str(pt.get("name") or "")
+        pt_team = str(pt.get("team") or "")
+        pt_team_u = pt_team.strip().upper()
+        if pt.get("is_referee") or pt_team_u in ("REF", "REFEREE", "OFFICIAL"):
+            continue
+        if pt_name and roster_allowlist and roster_allowlist.get("enforced"):
+            ok_r, _ = is_player_in_roster_allowlist(pt_name, pt_team, roster_allowlist)
+            if not ok_r:
+                continue
+        if frame_bgr is not None and frame_bgr.size > 0 and beat_type == "freeze":
+            pt_bbox = [float(anc_px[0]) - 18.0, float(anc_px[1]) - 72.0, float(anc_px[0]) + 18.0, float(anc_px[1])]
+            kv_pt = verify_track_kit_color_and_referee(frame_bgr, pt_bbox, expected_team=pt_team, team_kit_map=team_kit_map)
+            if kv_pt.get("is_referee") or not kv_pt.get("matches_team", True):
+                continue
         pt_norm = _normalize_ascii(pt_name)
         pt_label = str(pt.get("label") or (pt_name.split()[-1].upper() if pt_name.split() else ""))
 
@@ -1279,8 +1401,21 @@ def map_golden_plate_overlays_to_beat(
         f_t3 = max(25, int(round(seg_frames * 0.36)))
         f_t4 = max(38, int(round(seg_frames * 0.52)))
 
-        snap = list(freeze_snapshot_players or [])
+        snap = list(snap_list)
         phase = str((causal_context or {}).get("phase") or "")
+        att_outfield = [p for p in snap if str(p.get("team") or "") == attack_team and not p.get("is_gk")]
+        def_outfield = [p for p in snap if str(p.get("team") or "") == defend_team and not p.get("is_gk")]
+
+        def _safe_tag_label(candidate_name: Optional[str], expected_team: Optional[str]) -> Optional[str]:
+            nm = str(candidate_name or "").strip()
+            if not nm:
+                return None
+            if roster_allowlist and roster_allowlist.get("enforced"):
+                ok_r, _ = is_player_in_roster_allowlist(nm, expected_team, roster_allowlist)
+                if not ok_r:
+                    return None
+            parts = nm.split()
+            return parts[-1].upper() if parts else None
 
         def _find_snap_by_name(target_name: Optional[str]) -> Optional[Dict[str, Any]]:
             if not target_name:
@@ -1317,7 +1452,6 @@ def map_golden_plate_overlays_to_beat(
             return _homog_helper.project_point(px_x, px_y, attack_dir=1, H=H_freeze)
 
         # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") strictly between actual backline defenders
-        def_outfield = [p for p in snap if str(p.get("team") or "") == defend_team and not p.get("is_gk")]
         if len(def_outfield) >= 2:
             deepest_x = max(float(p["pct"][0]) for p in def_outfield)
             # Keep defensive red lines strictly between actual backline defenders (within 14% depth of deepest CB)
@@ -1359,10 +1493,11 @@ def map_golden_plate_overlays_to_beat(
             if cam_sp is not None:
                 cx_p, cy_p = cam_sp["pct"]
                 cam_xm, cam_ym = _pct_to_metric_m([cx_p, cy_p])
-                # V5 True Metric 3D Pitch-Grid Zone: 1x3 subdivided horizontal corridor behind the high line
-                # Every vertex & internal divider is projected strictly through H_freeze (aligned to pitch axes!)
-                zones.append(
-                    build_metric_pitch_grid_zone(
+                # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
+                if len(def_outfield) >= 2 or len(att_outfield) >= 2:
+                    # V5 True Metric 3D Pitch-Grid Zone: 1x3 subdivided horizontal corridor behind the high line
+                    # Every vertex & internal divider is projected strictly through H_freeze (aligned to pitch axes!)
+                    z1_obj = build_metric_pitch_grid_zone(
                         origin_x_m=min(86.0, max(20.0, cam_xm + 2.5)),
                         origin_y_m=max(6.0, min(52.0, cam_ym - 6.0)),
                         grid_cells=[(0, 0), (1, 0), (2, 0)],
@@ -1378,17 +1513,22 @@ def map_golden_plate_overlays_to_beat(
                         grid_shape="1x3_strip",
                         label_placement="above",
                     )
-                )
-                overlay_count += 1
+                    z1_obj["anchoredPlayerCount"] = max(len(def_outfield), len(att_outfield))
+                    zones.append(z1_obj)
+                    overlay_count += 1
 
                 # Focus GroundDiscs + Borderless FloatingTags (ZERO vertical beams, ZERO pill boxes!)
-                discs.append({"id": "cam_focus_disc", "trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.12})
-                tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "xPct": cx_p, "yPct": cy_p, "label": "CAMAVINGA", "variant": "player", "appearAtFrame": f_t1 + 3})
+                discs.append({"id": "cam_focus_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_p, "yPct": cy_p, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.12})
+                cam_lbl = _safe_tag_label(cam_sp.get("name"), attack_team)
+                if cam_lbl:
+                    tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "playerName": cam_sp.get("name"), "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_p, "yPct": cy_p, "label": cam_lbl, "variant": "player", "appearAtFrame": f_t1 + 3})
                 focus_nodes = [[cx_p, cy_p]]
 
                 if mbp_sp is not None:
-                    discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.05})
-                    tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": "MBAPPÉ", "variant": "player", "appearAtFrame": f_t3 + 3})
+                    discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.05})
+                    mbp_lbl = _safe_tag_label(mbp_sp.get("name"), attack_team)
+                    if mbp_lbl:
+                        tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "playerName": mbp_sp.get("name"), "team": mbp_sp.get("team"), "isReferee": False, "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": mbp_lbl, "variant": "player", "appearAtFrame": f_t3 + 3})
                     focus_nodes.append(mbp_sp["pct"])
                     # Thin glowing lemon-yellow attacking web linking runner -> far-post threat
                     webs.append({"id": "att_focus_web", "pointsPct": focus_nodes, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
@@ -1401,6 +1541,8 @@ def map_golden_plate_overlays_to_beat(
                     radars.append({
                         "id": "cubarsi_dilemma_radar",
                         "trackId": cub_sp["track_id"],
+                        "team": cub_sp.get("team"),
+                        "isReferee": False,
                         "xPct": cub_sp["pct"][0],
                         "yPct": cub_sp["pct"][1],
                         "facingDeg": face_deg,
@@ -1409,7 +1551,9 @@ def map_golden_plate_overlays_to_beat(
                         "radiusPx": 136,
                         "appearAtFrame": f_t2,
                     })
-                    tags.append({"id": "cub_tag", "trackId": cub_sp["track_id"], "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": "CUBARSÍ", "variant": "player", "appearAtFrame": f_t2 + 2})
+                    cub_lbl = _safe_tag_label(cub_sp.get("name"), defend_team)
+                    if cub_lbl:
+                        tags.append({"id": "cub_tag", "trackId": cub_sp["track_id"], "playerName": cub_sp.get("name"), "team": cub_sp.get("team"), "isReferee": False, "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": cub_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
                     tags.append({"id": "dilemma_callout", "xPct": round(min(90.0, cub_sp["pct"][0] + 6.5), 2), "yPct": cub_sp["pct"][1], "label": "+1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
                     overlay_count += 2
 
@@ -1466,10 +1610,11 @@ def map_golden_plate_overlays_to_beat(
                 target_x = round(min(78.0, max(mx_p + 12.0, (mx_p + cx_c) * 0.54)), 2)
                 target_y = round(max(36.0, min(58.0, my_p + 2.5)), 2)
                 tgt_xm, tgt_ym = _pct_to_metric_m([target_x, target_y])
-                # V5 True Metric 3D Pitch-Grid Zone: L-shaped composite 4-cell pocket hugging the cut-back corridor
-                eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
-                zones.append(
-                    build_metric_pitch_grid_zone(
+                # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
+                if len(att_outfield) >= 2:
+                    # V5 True Metric 3D Pitch-Grid Zone: L-shaped composite 4-cell pocket hugging the cut-back corridor
+                    eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
+                    z2_obj = build_metric_pitch_grid_zone(
                         origin_x_m=max(65.0, min(94.0, tgt_xm - 4.5)),
                         origin_y_m=max(10.0, min(50.0, tgt_ym - 6.0)),
                         grid_cells=[(0, 0), (1, 0), (1, 1), (1, 2)],
@@ -1485,13 +1630,18 @@ def map_golden_plate_overlays_to_beat(
                         grid_shape="l_shape",
                         label_placement="above",
                     )
-                )
+                    z2_obj["anchoredPlayerCount"] = len(att_outfield)
+                    zones.append(z2_obj)
 
                 # Ball-carrier pure-white pool (Camavinga) + luminous yellow focus disc (Mbappé)
-                discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
-                tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "xPct": cx_c, "yPct": cy_c, "label": "CAMAVINGA", "variant": "player", "appearAtFrame": f_t1 + 3})
-                discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
-                tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "xPct": mx_p, "yPct": my_p, "label": "MBAPPÉ", "variant": "player", "appearAtFrame": f_t3 + 3})
+                discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
+                cam_lbl2 = _safe_tag_label(cam_sp.get("name"), attack_team)
+                if cam_lbl2:
+                    tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "playerName": cam_sp.get("name"), "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_c, "yPct": cy_c, "label": cam_lbl2, "variant": "player", "appearAtFrame": f_t1 + 3})
+                discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
+                mbp_lbl2 = _safe_tag_label(mbp_sp.get("name"), attack_team)
+                if mbp_lbl2:
+                    tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "playerName": mbp_sp.get("name"), "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "label": mbp_lbl2, "variant": "player", "appearAtFrame": f_t3 + 3})
 
                 # Dashed white sightline connecting carrier -> unmarked back-post finisher
                 webs.append({"id": "cutback_sightline", "pointsPct": [[cx_c, cy_c], [mx_p, my_p]], "variant": "sightline", "dashed": True, "appearAtFrame": f_t2 + 4})
@@ -1499,11 +1649,13 @@ def map_golden_plate_overlays_to_beat(
                 # Dilemma defender 360° VisionRadar + crimson blind-spot behind him toward Mbappé!
                 dilemma_sp = cub_sp or gk_sp
                 if dilemma_sp is not None:
-                    d_lbl = "CUBARSÍ" if cub_sp is not None else "GARCÍA"
+                    d_lbl = _safe_tag_label(dilemma_sp.get("name"), defend_team)
                     face_deg = _bearing_deg(dilemma_sp["pct"], [cx_c, cy_c])
                     radars.append({
                         "id": "box_dilemma_radar",
                         "trackId": dilemma_sp["track_id"],
+                        "team": dilemma_sp.get("team"),
+                        "isReferee": False,
                         "xPct": dilemma_sp["pct"][0],
                         "yPct": dilemma_sp["pct"][1],
                         "facingDeg": face_deg,
@@ -1512,7 +1664,8 @@ def map_golden_plate_overlays_to_beat(
                         "radiusPx": 134,
                         "appearAtFrame": f_t2,
                     })
-                    tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
+                    if d_lbl:
+                        tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "playerName": dilemma_sp.get("name"), "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
                     tags.append({"id": "box_1v1_callout", "xPct": round(min(90.0, dilemma_sp["pct"][0] + 6.5), 2), "yPct": dilemma_sp["pct"][1], "label": "1V1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
 
                 # Sleek pure-white fading-tail cut-back pass arrow + Mbappé arrival arrow
@@ -1547,9 +1700,14 @@ def map_golden_plate_overlays_to_beat(
             pts = _archetype_coords_pct(archetype or {}, src_w, src_h)
 
             if pts:
-                def _metric_strip_around(ref_pct: Sequence[float], z_id: str, z_lbl: str, z_frame: int) -> Dict[str, Any]:
+                # Enforce minimum 2 real non-referee players anchored to a zone whenever freeze_snapshot_players is supplied
+                allow_generic_zone = (not has_snap_arg) or (len(att_outfield) >= 2) or (len(def_outfield) >= 2)
+
+                def _append_zone_if_anchored(ref_pct: Sequence[float], z_id: str, z_lbl: str, z_frame: int) -> None:
+                    if not allow_generic_zone:
+                        return
                     rx_m, ry_m = _pct_to_metric_m(ref_pct)
-                    return build_metric_pitch_grid_zone(
+                    z_gen = build_metric_pitch_grid_zone(
                         origin_x_m=max(6.0, min(88.0, rx_m - 6.0)),
                         origin_y_m=max(6.0, min(54.0, ry_m - 5.0)),
                         grid_cells=[(0, 0), (1, 0), (2, 0)],
@@ -1565,10 +1723,12 @@ def map_golden_plate_overlays_to_beat(
                         grid_shape="1x3_strip",
                         label_placement="above",
                     )
+                    z_gen["anchoredPlayerCount"] = max(len(att_outfield), len(def_outfield)) if has_snap_arg else len(pts)
+                    zones.append(z_gen)
 
                 if prim == "pressing_cage" and len(pts) >= 3:
                     webs.append({"id": "press_web", "pointsPct": pts + [pts[0]], "variant": "threat_link", "dashed": False, "appearAtFrame": f_t2})
-                    zones.append(_metric_strip_around(pts[0], "press_zone", lbl, f_t2))
+                    _append_zone_if_anchored(pts[0], "press_zone", lbl, f_t2)
                     overlay_count += 2
                 elif prim == "cover_shadow_cone" and len(pts) >= 2:
                     p0, p1 = pts[0], pts[1]
@@ -1579,24 +1739,24 @@ def map_golden_plate_overlays_to_beat(
                     overlay_count += 3
                 elif prim in ("pass_vector", "curved_arrow") and len(pts) >= 2:
                     p0, p1 = pts[0], pts[-1]
-                    zones.append(_metric_strip_around(p1, "target_neon_zone", lbl or "TARGET ZONE", f_t2))
+                    _append_zone_if_anchored(p1, "target_neon_zone", lbl or "TARGET ZONE", f_t2)
                     arrows.append({"id": "vector_arrow", "fromXPct": p0[0], "fromYPct": p0[1], "toXPct": p1[0], "toYPct": p1[1], "curveLiftPx": 38 if prim == "curved_arrow" else 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim in ("pass_vector", "curved_arrow"):
-                    zones.append(_metric_strip_around(pts[0], "target_neon_zone", lbl, f_t2))
+                    _append_zone_if_anchored(pts[0], "target_neon_zone", lbl, f_t2)
                     arrows.append({"id": "vector_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": min(92.0, pts[0][0] + 10.0), "toYPct": max(14.0, pts[0][1] - 3.0), "curveLiftPx": 0, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim == "hatched_zone":
-                    zones.append(_metric_strip_around(pts[0], "neon_pocket_zone", lbl, f_t2))
+                    _append_zone_if_anchored(pts[0], "neon_pocket_zone", lbl, f_t2)
                     if len(pts) >= 2:
                         webs.append({"id": "pocket_link", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
                     overlay_count += 2
                 elif prim in ("formation_line", "offside_line") and len(pts) >= 2:
                     webs.append({"id": "formation_web", "pointsPct": pts, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t2})
-                    zones.append(_metric_strip_around(pts[0], "formation_zone", lbl, f_t3))
+                    _append_zone_if_anchored(pts[0], "formation_zone", lbl, f_t3)
                     overlay_count += 2
                 else:
-                    zones.append(_metric_strip_around(pts[0], "iso_neon_zone", lbl, f_t2))
+                    _append_zone_if_anchored(pts[0], "iso_neon_zone", lbl, f_t2)
                     if len(pts) >= 2:
                         arrows.append({"id": "iso_arrow", "fromXPct": pts[0][0], "fromYPct": pts[0][1], "toXPct": pts[-1][0], "toYPct": pts[-1][1], "curveLiftPx": 22, "appearAtFrame": f_t3})
                     overlay_count += 2
@@ -1605,10 +1765,16 @@ def map_golden_plate_overlays_to_beat(
                 disc_variants = ["focus", "threat", "focus"]
                 disc_frames = [f_t1, f_t2, f_t3]
                 for bi_idx, pt_b in enumerate(pts[:3]):
-                    b_nm = str((inv_pl[bi_idx] if bi_idx < len(inv_pl) else {}).get("name") or "").strip()
-                    b_lbl = b_nm.split()[-1].upper() if b_nm else None
+                    inv_i = inv_pl[bi_idx] if bi_idx < len(inv_pl) else {}
+                    b_tm = str(inv_i.get("team") or "").strip().upper()
+                    if inv_i.get("is_referee") or b_tm in ("REF", "REFEREE", "OFFICIAL"):
+                        continue
+                    b_nm = str(inv_i.get("name") or "").strip()
+                    b_lbl = _safe_tag_label(b_nm, b_tm or None)
                     discs.append({
                         "id": f"arch_disc_{bi_idx}",
+                        "team": b_tm or None,
+                        "isReferee": False,
                         "xPct": pt_b[0],
                         "yPct": pt_b[1],
                         "variant": disc_variants[bi_idx],
@@ -1617,6 +1783,9 @@ def map_golden_plate_overlays_to_beat(
                     if b_lbl:
                         tags.append({
                             "id": f"arch_tag_{bi_idx}",
+                            "playerName": b_nm,
+                            "team": b_tm or None,
+                            "isReferee": False,
                             "xPct": pt_b[0],
                             "yPct": pt_b[1],
                             "label": b_lbl,
@@ -1849,9 +2018,10 @@ def validate_golden_plate_render_gate(
     payload: Dict[str, Any],
     fps: float = 30.0,
     public_mode: bool = True,
+    require_kokoro: bool = False,
 ) -> Dict[str, Any]:
     """
-    Hard Pre-Render Safety Gate (Gates G5, G6, G7 + Pacing) — ABORTS loudly before calling Remotion if ANY fail:
+    Hard Pre-Render Safety Gate (Gates G5, G6, G7 + Pacing + V5 Factual Grounding & Kokoro Gates):
       1. `overlay_count == 0` on any tactical chapter/segment
       2. Any live beat has `playbackRate < 0.90`
       3. `t_climax` is outside the sliced clip window `[0, slice_duration_s]`
@@ -1859,7 +2029,19 @@ def validate_golden_plate_render_gate(
       5. Any single freeze exceeds `7.0s` OR total frozen ratio exceeds `45.0%`
       6. Gate G6 (Subtitle Schema): every subtitle entry must use `{word, startMs, endMs}` (ms, `endMs > startMs`)
       7. Gate G7 (Broadcast Hygiene): when `public_mode=True`, zero internal engineering strings leaked on-screen
+      8. V5 Gate (a) TTS Engine: fails if TTS fell back to Windows SAPI (`"sapi"`/`"fallback"`/`"error"`),
+         or if `require_kokoro=True` and `tts_engine != "kokoro"`.
+      9. V5 Gate (b) Roster Allowlist & Kit-Color Team Lock: fails if any rendered player tag is outside
+         the active match roster (e.g., `RODRI` in BAR vs REA) or mismatches its track's team kit.
+     10. V5 Gate (c) Referee Exclusion: fails if any zone, arrow, disc, radar, or tag targets a referee track.
+     11. V5 Gate (d) Climax Goal-Finish Sync: fails if the goal-finish phrase lands > 0.50s early/late
+         relative to `goal_impact_sec`.
     """
+    from vision_pipeline.pass3_identity_solver import (
+        build_match_roster_allowlist,
+        is_player_in_roster_allowlist,
+    )
+
     meta = payload.get("metadata") or {}
     errors: List[str] = []
 
@@ -1871,10 +2053,110 @@ def validate_golden_plate_render_gate(
     if t_climax is None or slice_dur is None or not (0.0 <= float(t_climax) <= float(slice_dur)):
         errors.append(f"t_climax_s={t_climax} is outside sliced clip window [0, {slice_dur}]")
 
+    # V5 Gate (a): Ban silent SAPI fallback
+    meta_tts = str(meta.get("tts_engine") or "").strip().lower()
+    if any(bad in meta_tts for bad in ("sapi", "fallback", "error")):
+        errors.append(f"TTSGate failed: silent SAPI/fallback TTS banned (metadata.tts_engine='{meta.get('tts_engine')}')")
+    if require_kokoro and meta_tts != "kokoro":
+        errors.append(f"TTSGate failed: require_kokoro=True but metadata.tts_engine='{meta.get('tts_engine')}'")
+
+    # Build/load roster allowlist for Gate (b)
+    raw_al = meta.get("roster_allowlist")
+    if isinstance(raw_al, dict) and raw_al.get("enforced") and isinstance(raw_al.get("by_norm_name"), dict):
+        gate_allowlist = raw_al
+    elif isinstance(raw_al, dict) and raw_al.get("enforced") and isinstance(raw_al.get("team_rosters"), dict):
+        # Rehydrate lookup maps from compact serialized team_rosters
+        re_norm: Dict[str, Dict[str, str]] = {}
+        re_last: Dict[str, List[Dict[str, str]]] = {}
+        for t_code, names_list in (raw_al.get("team_rosters") or {}).items():
+            for nm_item in (names_list or []):
+                nk = _normalize_ascii(nm_item)
+                ent = {"name": str(nm_item), "team": str(t_code).upper()}
+                re_norm[nk] = ent
+                pts_n = [p for p in nk.split() if len(p) >= 3]
+                if pts_n:
+                    re_last.setdefault(pts_n[-1], []).append(ent)
+        gate_allowlist = {
+            "enforced": bool(re_norm),
+            "source": raw_al.get("source"),
+            "by_norm_name": re_norm,
+            "by_last_name": re_last,
+            "team_rosters": raw_al.get("team_rosters") or {},
+        }
+    else:
+        gate_allowlist = build_match_roster_allowlist(
+            home_team=str(payload.get("homeTeam") or ""),
+            away_team=str(payload.get("awayTeam") or ""),
+        )
+
+    def _is_ref_obj(obj: Dict[str, Any]) -> bool:
+        if bool(obj.get("isReferee")) or bool(obj.get("is_referee")):
+            return True
+        for k_tm in ("team", "targetTeam", "sourceTeam", "role"):
+            if str(obj.get(k_tm) or "").strip().upper() in ("REF", "REFEREE", "OFFICIAL"):
+                return True
+        return False
+
     total_overlays = 0
     is_v2_broadcast = str(meta.get("engine") or "") == "broadcast_tactical_v2"
     for raw_idx, seg in enumerate(payload.get("segments") or []):
         dd = seg.get("director_data") or {}
+        bid_cur = str(dd.get("beatId") or seg.get("id") or f"seg_{raw_idx}")
+
+        # Per-beat TTS check (Gate a)
+        beat_tts = str(dd.get("ttsEngine") or "").strip().lower()
+        if any(bad in beat_tts for bad in ("sapi", "fallback", "error")):
+            errors.append(f"TTSGate failed: {bid_cur} used forbidden TTS engine '{dd.get('ttsEngine')}'")
+
+        # Per-beat Roster / Kit / Referee checks (Gates b & c)
+        for st in (dd.get("spokenTags") or []):
+            if not isinstance(st, dict):
+                continue
+            if _is_ref_obj(st):
+                errors.append(f"RefereeExclusionGate failed: {bid_cur} spokenTag targets referee ({st.get('label') or st.get('trackId')})")
+            if bool(st.get("kitMismatch")):
+                errors.append(f"KitColorGate failed: {bid_cur} spokenTag '{st.get('playerName') or st.get('label')}' mismatches track kit color")
+            st_nm = str(st.get("playerName") or st.get("label") or "").strip()
+            if st_nm and gate_allowlist.get("enforced"):
+                ok_r, r_rsn = is_player_in_roster_allowlist(st_nm, st.get("team"), gate_allowlist)
+                if not ok_r:
+                    errors.append(f"RosterGate failed: {bid_cur} spokenTag '{st_nm}' rejected ({r_rsn})")
+
+        dkf_check = dd.get("dkFalcon") if isinstance(dd.get("dkFalcon"), dict) else {}
+        for k_grp in ("tags", "discs", "arrows", "zones", "radars"):
+            for item in (dkf_check.get(k_grp) or []):
+                if not isinstance(item, dict):
+                    continue
+                if _is_ref_obj(item):
+                    errors.append(f"RefereeExclusionGate failed: {bid_cur} dkFalcon.{k_grp} targets referee ({item.get('id') or item.get('label')})")
+                if bool(item.get("kitMismatch")):
+                    errors.append(f"KitColorGate failed: {bid_cur} dkFalcon.{k_grp} '{item.get('playerName') or item.get('label') or item.get('id')}' mismatches track kit color")
+                if k_grp == "tags" and str(item.get("variant") or "player") == "player":
+                    t_nm = str(item.get("playerName") or item.get("label") or "").strip()
+                    if t_nm and gate_allowlist.get("enforced"):
+                        ok_r, r_rsn = is_player_in_roster_allowlist(t_nm, item.get("team"), gate_allowlist)
+                        if not ok_r:
+                            errors.append(f"RosterGate failed: {bid_cur} dkFalcon.tag '{t_nm}' rejected ({r_rsn})")
+
+        # Gate (d): Climax goal-finish phrase sync check (must land within ±0.50s of goal_impact_sec)
+        at_cur = dd.get("audioTiming") if isinstance(dd.get("audioTiming"), dict) else {}
+        if at_cur.get("is_climax_crowd_moment") or dd.get("climaxPunchIn"):
+            g_err = at_cur.get("goal_finish_sync_err_s")
+            if g_err is not None and abs(float(g_err)) > 0.50 + 1e-6:
+                errors.append(
+                    f"ClimaxSyncGate failed: {bid_cur} goal-finish phrase error {abs(float(g_err)):.2f}s > 0.50s"
+                )
+            elif (
+                at_cur.get("goal_finish_call_s") is not None
+                and meta.get("goal_rendered_video_ts_s") is not None
+                and abs(float(at_cur["goal_finish_call_s"]) - float(meta["goal_rendered_video_ts_s"])) > 0.50 + 1e-6
+            ):
+                diff_g = abs(float(at_cur["goal_finish_call_s"]) - float(meta["goal_rendered_video_ts_s"]))
+                errors.append(
+                    f"ClimaxSyncGate failed: {bid_cur} goal-finish call={float(at_cur['goal_finish_call_s']):.2f}s "
+                    f"vs goal_impact={float(meta['goal_rendered_video_ts_s']):.2f}s (err={diff_g:.2f}s > 0.50s)"
+                )
+
         role = str(dd.get("beatRole") or "")
         if role in ("paradox_hook", "stats_proof_outro"):
             continue
@@ -2041,13 +2323,31 @@ def build_golden_plate_proof_payload(
     def_name = str((tl_meta.get("home_team") or {}).get("name") or ("Barcelona" if def_team == "BAR" else def_team))
     excluded_norm = {_normalize_ascii(x) for x in (sc.get("out_of_roster_excluded") or []) if x}
 
-    # Build verified track_id -> player metadata map from script playerTags (includes bound Camavinga/Mbappé!)
+    # Build strict match-roster allowlist (rejects non-squad names like RODRI in BAR vs REA!)
+    from vision_pipeline.pass3_identity_solver import (
+        build_match_roster_allowlist,
+        infer_team_kit_lightness_map,
+        is_player_in_roster_allowlist,
+    )
+    roster_allowlist = build_match_roster_allowlist(
+        home_team=def_name,
+        away_team=att_name,
+        home_short=def_team,
+        away_short=att_team,
+    )
+
+    # Build verified track_id -> player metadata map from script playerTags (strictly roster-filtered!)
     verified_by_tid: Dict[int, Dict[str, Any]] = {}
     for b_tmp in (sc.get("beats") or []):
         for pt in (b_tmp.get("playerTags") or []):
             tid_i = int(pt.get("track_id", -1))
             if tid_i >= 0 and pt.get("name") and _normalize_ascii(pt.get("name")) not in excluded_norm:
-                verified_by_tid[tid_i] = {"name": pt["name"], "team": pt.get("team")}
+                ok_r, _ = is_player_in_roster_allowlist(pt.get("name"), pt.get("team"), roster_allowlist)
+                if ok_r:
+                    verified_by_tid[tid_i] = {"name": pt["name"], "team": pt.get("team")}
+
+    freeze_homography_sources: Dict[str, str] = {}
+    kit_audit_events: List[Dict[str, Any]] = []
 
     ws_sum = sc.get("whoscored_chain_summary") or {}
     raw_beats = list(sc.get("beats") or [])
@@ -2245,6 +2545,8 @@ def build_golden_plate_proof_payload(
         freeze_ball_pct_val: Optional[List[float]] = None
         beat_zone_x_m: Optional[float] = None
         freeze_homog_H: Optional[np.ndarray] = None
+        fz_bgr: Optional[np.ndarray] = None
+        team_kit_map_fz: Dict[str, str] = {}
         if btype == "freeze":
             fallback_fz = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             f_dur, audio_start_local_s = compute_audio_first_beat_duration("freeze", aud_sec, fallback_fz, max_dur_s=7.0)
@@ -2272,9 +2574,27 @@ def build_golden_plate_proof_payload(
                 freeze_bottom_mask = False
                 fz_bgr = cv2.imread(str(assets_frames / freeze_name))
                 if fz_bgr is not None:
-                    from vision_pipeline.pitch_homography import estimate_freeze_homography
+                    from vision_pipeline.pitch_homography import (
+                        detect_pitch_geometry_from_frame,
+                        estimate_freeze_homography,
+                    )
+                    geom_fz = detect_pitch_geometry_from_frame(fz_bgr)
+                    freeze_homography_sources[bid] = str(geom_fz.get("homography_source") or "fallback_prior")
                     freeze_homog_H = estimate_freeze_homography(fz_bgr, src_w=src_w, src_h=src_h)
-            freeze_snap = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
+            raw_snap_for_kit = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
+            if fz_bgr is not None and raw_snap_for_kit:
+                team_kit_map_fz = infer_team_kit_lightness_map(fz_bgr, raw_snap_for_kit)
+            freeze_snap = _snapshot_players_at_time(
+                timeline_data,
+                clean_fz_s,
+                verified_by_tid,
+                src_w=src_w,
+                src_h=src_h,
+                frame_bgr=fz_bgr,
+                roster_allowlist=roster_allowlist,
+                team_kit_map=team_kit_map_fz,
+                audit_events=kit_audit_events,
+            )
             # Resolve visible ball screen-% at freeze time (for grounded arrow origin)
             if isinstance(timeline_data, dict):
                 kfs_tl = timeline_data.get("keyframes_1hz") or []
@@ -2456,6 +2776,9 @@ def build_golden_plate_proof_payload(
             is_climax_beat=bool(beat.get("is_climax_beat")),
             t_climax_s=t_climax_s,
             freeze_homography_H=freeze_homog_H,
+            frame_bgr=fz_bgr,
+            roster_allowlist=roster_allowlist,
+            team_kit_map=team_kit_map_fz,
         )
         # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
         # track the primary visible attacking carrier/runner in this window so no live beat is naked!
@@ -2574,10 +2897,20 @@ def build_golden_plate_proof_payload(
                     "sub_id": ss.get("sub_id"),
                     "actual_start_s": float(ss.get("actual_start_s", ss.get("start_s", 0.0)) or 0.0),
                     "actual_end_s": float(ss.get("actual_end_s", ss.get("end_s", 0.0)) or 0.0),
+                    "action_verb_time_s": ss.get("action_verb_time_s"),
                     "event_sync_err_s": ss.get("event_sync_err_s"),
                 }
                 for ss in sub_segs
             ]
+        if is_climax_beat_flag:
+            if beat.get("goal_finish_call_local_s") is not None:
+                beat_audio_timing["goal_finish_call_s"] = round(cursor_s + float(beat["goal_finish_call_local_s"]), 4)
+            elif verb_align_info.get("action_verb_local_s") is not None:
+                beat_audio_timing["goal_finish_call_s"] = round(cursor_s + float(verb_align_info["action_verb_local_s"]), 4)
+            if beat.get("goal_finish_sync_err_s") is not None:
+                beat_audio_timing["goal_finish_sync_err_s"] = round(float(beat["goal_finish_sync_err_s"]), 4)
+            elif verb_align_info.get("event_sync_err_s") is not None:
+                beat_audio_timing["goal_finish_sync_err_s"] = round(float(verb_align_info["event_sync_err_s"]), 4)
 
         dd = {
             "beatId": bid,
@@ -2588,6 +2921,8 @@ def build_golden_plate_proof_payload(
             "title": beat_title,
             "clock": f"87'" if is_el_clasico else f"{p_start:.0f}s",
             "narrationText": narr,
+            "ttsEngine": beat.get("tts_engine") or sc.get("tts_engine"),
+            "homographySource": freeze_homography_sources.get(bid),
             "playbackMode": "freeze" if btype == "freeze" else "normal_1.0x",
             "playbackRate": p_rate,
             "videoUrl": video_url,
@@ -2786,6 +3121,14 @@ def build_golden_plate_proof_payload(
             "engine": "broadcast_tactical_v2",
             "public_mode": bool(public_mode),
             "director_mode": str(sc.get("director_mode") or "unknown"),
+            "tts_engine": sc.get("tts_engine"),
+            "roster_allowlist": {
+                "enforced": bool(roster_allowlist.get("enforced")),
+                "source": roster_allowlist.get("source"),
+                "team_rosters": roster_allowlist.get("team_rosters") or {},
+            },
+            "freeze_homography_sources": freeze_homography_sources,
+            "kit_and_referee_audit_drops": kit_audit_events,
             "t_climax_s": round(t_climax_s, 2),
             "climax_scorer": sc.get("climax_scorer"),
             "slice_duration_s": round(src_dur, 2),
