@@ -2106,6 +2106,320 @@ def build_match_roster_allowlist(
     }
 
 
+def _infer_side_from_position(pos: str) -> str:
+    pu = str(pos or "").strip().upper()
+    if pu in ("LB", "DL", "LWB", "LW", "LM", "AML", "FWL", "DML"):
+        return "left"
+    if pu in ("RB", "DR", "RWB", "RW", "RM", "AMR", "FWR", "DMR"):
+        return "right"
+    return "center"
+
+
+def load_active_xi_for_minute(
+    lineup_json_path: Optional[Path | str],
+    match_minute: int,
+    home_short: str = "",
+    away_short: str = "",
+) -> Dict[str, Any]:
+    """
+    HARD-LOCKS the closed Active-XI player allowlist for `match_minute` strictly from a real
+    match lineup JSON (`1.0_match_lineup_active_xi` OR `whoscored_raw_*.json`).
+    Raises FileNotFoundError/ValueError loudly if missing or malformed — NEVER silently
+    falls back to stale rosters or lets Gemini guess player names from memory!
+    """
+    if not lineup_json_path:
+        raise FileNotFoundError(
+            "Active-XI match lineup JSON is REQUIRED before any player name can be used. "
+            "Pass --lineup-json / lineup_json_path pointing to the real match lineup or WhoScored JSON."
+        )
+    lp = Path(lineup_json_path)
+    if not lp.is_file():
+        raise FileNotFoundError(
+            f"Active-XI match lineup JSON not found at '{lp}'. "
+            "Provide the real match lineup / WhoScored JSON before rendering."
+        )
+
+    raw = json.loads(lp.read_text(encoding="utf-8"))
+    m_min = int(match_minute)
+    active_by_team: Dict[str, List[Dict[str, Any]]] = {}
+    by_norm: Dict[str, Dict[str, Any]] = {}
+    by_last: Dict[str, List[Dict[str, Any]]] = {}
+    team_rosters: Dict[str, List[str]] = {}
+    all_known_out_of_xi: Set[str] = set()
+
+    def _norm_team_code(raw_code: str, fallback: str) -> str:
+        cu = str(raw_code or fallback or "").strip().upper()
+        if cu == "RMA":
+            return str(away_short or "REA").upper() if str(away_short or "").upper() in ("REA", "RMA") else "REA"
+        return cu[:3]
+
+    def _add_active(entry: Dict[str, Any]) -> None:
+        nm = str(entry["name"]).strip()
+        tc = str(entry["team"]).strip().upper()
+        nk = _norm_roster_ascii(nm)
+        active_by_team.setdefault(tc, []).append(entry)
+        by_norm[nk] = entry
+        parts = [p for p in nk.split() if len(p) >= 3]
+        if parts:
+            by_last.setdefault(parts[-1], []).append(entry)
+        team_rosters.setdefault(tc, [])
+        if nm not in team_rosters[tc]:
+            team_rosters[tc].append(nm)
+
+    if isinstance(raw.get("home_team"), dict) and isinstance(raw.get("away_team"), dict):
+        # Schema: 1.0_match_lineup_active_xi / match lineup JSON
+        for side_key, fb_code in (("home_team", home_short or "HOM"), ("away_team", away_short or "AWY")):
+            t_obj = raw[side_key]
+            tc = _norm_team_code(str(t_obj.get("short_name") or fb_code), fb_code)
+            current: Dict[str, Dict[str, Any]] = {}
+            for pl in (t_obj.get("starting_xi") or []):
+                nm = str(pl.get("name") or "").strip()
+                if not nm:
+                    continue
+                pos = str(pl.get("position") or pl.get("role") or "MF").strip().upper()
+                side = str(pl.get("side") or _infer_side_from_position(pos)).strip().lower()
+                is_gk = bool(pl.get("is_gk") or pos == "GK")
+                current[_norm_roster_ascii(nm)] = {
+                    "name": nm,
+                    "shirt_number": int(pl.get("shirt_number") or pl.get("number") or 0),
+                    "position": pos,
+                    "side": side,
+                    "is_gk": is_gk,
+                    "team": tc,
+                }
+            for sub in (t_obj.get("substitutions") or []):
+                sub_m = int(sub.get("minute") or 999)
+                p_out = str(sub.get("player_out") or "").strip()
+                p_in = str(sub.get("player_in") or "").strip()
+                if sub_m <= m_min:
+                    if p_out:
+                        current.pop(_norm_roster_ascii(p_out), None)
+                        all_known_out_of_xi.add(_norm_roster_ascii(p_out))
+                    if p_in:
+                        pos_in = str(sub.get("in_position") or sub.get("in_role") or "MF").strip().upper()
+                        side_in = str(sub.get("in_side") or _infer_side_from_position(pos_in)).strip().lower()
+                        current[_norm_roster_ascii(p_in)] = {
+                            "name": p_in,
+                            "shirt_number": int(sub.get("in_number") or 0),
+                            "position": pos_in,
+                            "side": side_in,
+                            "is_gk": bool(pos_in == "GK"),
+                            "team": tc,
+                        }
+                else:
+                    if p_in:
+                        all_known_out_of_xi.add(_norm_roster_ascii(p_in))
+            for ent in current.values():
+                _add_active(ent)
+    elif isinstance(raw.get("home"), dict) and isinstance(raw.get("away"), dict):
+        # Schema: WhoScored raw match JSON
+        for side_key, fb_code in (("home", home_short or "HOM"), ("away", away_short or "AWY")):
+            t_obj = raw[side_key]
+            tc = _norm_team_code(str(fb_code or str(t_obj.get("name") or "")[:3]), fb_code)
+            for pl in (t_obj.get("players") or []):
+                nm = str(pl.get("name") or "").strip()
+                if not nm:
+                    continue
+                is_starter = bool(pl.get("isFirstEleven"))
+                sub_in = pl.get("subbedInExpandedMinute")
+                sub_out = pl.get("subbedOutExpandedMinute")
+                on_pitch = False
+                if is_starter:
+                    on_pitch = (sub_out is None) or (float(sub_out) > float(m_min))
+                elif sub_in is not None:
+                    on_pitch = (float(sub_in) <= float(m_min)) and ((sub_out is None) or (float(sub_out) > float(m_min)))
+                if not on_pitch:
+                    all_known_out_of_xi.add(_norm_roster_ascii(nm))
+                    continue
+                pos = str(pl.get("position") or "MF").strip().upper()
+                _add_active({
+                    "name": nm,
+                    "shirt_number": int(pl.get("shirtNo") or 0),
+                    "position": pos,
+                    "side": _infer_side_from_position(pos),
+                    "is_gk": bool(pos == "GK"),
+                    "team": tc,
+                })
+    else:
+        raise ValueError(f"Unrecognized match lineup JSON schema in '{lp}'")
+
+    if len(by_norm) < 10:
+        raise ValueError(f"Active-XI lineup JSON '{lp}' yielded only {len(by_norm)} active players at minute {m_min}' (expected ~22)")
+
+    return {
+        "enforced": True,
+        "active_xi_locked": True,
+        "source": f"active_xi:{lp.name}",
+        "source_path": str(lp),
+        "match_minute": m_min,
+        "active_xi_by_team": active_by_team,
+        "by_norm_name": by_norm,
+        "by_last_name": by_last,
+        "team_rosters": team_rosters,
+        "out_of_xi_norm": sorted(all_known_out_of_xi - set(by_norm.keys())),
+    }
+
+
+def check_player_position_and_gk_sanity(
+    player_meta: Optional[Dict[str, Any]],
+    x_pct: Optional[float] = None,
+    y_pct: Optional[float] = None,
+    attack_dir_x: float = 1.0,
+    is_outfield_action: bool = True,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Positional & Goalkeeper Sanity Check:
+      1. NEVER attach a goalkeeper's name to an outfield midfield/attacking action or a track
+         outside their own penalty-box third (`x_pct > 26%` when attacking +X, `< 74%` when -X).
+      2. NEVER attach a dedicated left-side player (`LB`/`LW`/`LM`) to a far right-wing track,
+         or a dedicated right-side player (`RB`/`RW`/`RM`) to a far left-wing track!
+         (Left-to-right attack: top touchline `y < 36%` = team's LEFT flank, bottom `y > 64%` = RIGHT flank;
+          right-to-left attack: inverted.)
+    """
+    if not isinstance(player_meta, dict):
+        return True, None
+    pos = str(player_meta.get("position") or "").strip().upper()
+    is_gk = bool(player_meta.get("is_gk") or pos == "GK")
+    side = str(player_meta.get("side") or _infer_side_from_position(pos)).strip().lower()
+    atk_sign = -1.0 if float(attack_dir_x) < 0.0 else 1.0
+
+    if is_gk:
+        if x_pct is not None:
+            own_box_ok = (float(x_pct) <= 26.0) if atk_sign > 0 else (float(x_pct) >= 74.0)
+            if not own_box_ok:
+                return False, f"gk_assigned_to_outfield_track(x={float(x_pct):.1f}%)"
+        elif is_outfield_action:
+            return False, "gk_assigned_to_outfield_action"
+
+    if y_pct is not None and side in ("left", "right"):
+        yp = float(y_pct)
+        # In broadcast wide camera: attacking left-to-right (+1), team's LEFT flank is top of screen (y < 36%),
+        # team's RIGHT flank is bottom of screen (y > 64%). Attacking right-to-left (-1) swaps top/bottom.
+        track_flank = "center"
+        if atk_sign > 0:
+            if yp < 34.0:
+                track_flank = "left"
+            elif yp > 66.0:
+                track_flank = "right"
+        else:
+            if yp < 34.0:
+                track_flank = "right"
+            elif yp > 66.0:
+                track_flank = "left"
+        if track_flank != "center" and track_flank != side:
+            return False, f"positional_flank_mismatch({player_meta.get('name')}:{pos}/{side} on {track_flank} wing y={yp:.1f}%)"
+
+    return True, None
+
+
+_COMMON_NON_PLAYER_PROPER_WORDS = {
+    "barcelona", "real", "madrid", "el", "clasico", "la", "liga", "camp", "nou", "bernabeu",
+    "minute", "first", "second", "half", "freeze", "goal", "box", "press", "pass", "shot",
+    "line", "space", "midfield", "defense", "defence", "attack", "wing", "left", "right",
+    "center", "centre", "open", "high", "low", "wide", "deep", "clean", "calm", "sharp",
+    "quick", "fast", "one", "two", "three", "four", "five", "the", "a", "an", "if", "as",
+    "at", "in", "on", "to", "by", "for", "from", "with", "into", "over", "under", "now",
+    "here", "watch", "look", "step", "steps", "cut", "back", "run", "runs", "play", "plays",
+    "ball", "pitch", "grass", "penalty", "touchline", "halfway", "third", "channel", "pocket",
+    "dilemma", "overload", "winner", "finish", "chance", "big", "break", "trap", "stop",
+    "stretch", "key", "fresh", "legs", "precision", "movement", "opening", "carved", "broken",
+    "home", "away", "fc", "cf", "bar", "rma", "rea", "hom", "awy", "madrid's", "barcelona's",
+    "barca", "barca's", "catalans", "visitors", "hosts", "keeper", "goalkeeper", "striker",
+    "winger", "midfielder", "defender", "fullback", "backline", "front", "post", "far", "near",
+    "spanish", "european", "tactical", "breakdown", "verdict", "setup", "outcome", "turning",
+    "point", "when", "while", "then", "that", "this", "they", "their", "them", "he", "his",
+    "it", "its", "instead", "suddenly", "immediately", "forcing", "leaving", "opening", "pulling",
+    "dragging", "splitting", "breaking", "bypassing", "exposing", "creating", "creating", "decisive",
+    "smart", "calmly", "effortless", "rapid", "instant", "direct", "vertical", "central", "narrow",
+    "compact", "flat", "tight", "free", "unmarked", "isolated", "outnumbered", "caught", "trapped",
+}
+
+
+def find_out_of_active_xi_names_in_text(
+    text: str,
+    active_xi_allowlist: Optional[Dict[str, Any]],
+) -> List[str]:
+    """
+    Audits narration/VO/Outro text against a locked Active-XI allowlist:
+      1. Explicitly rejects any known bench/subbed-off/ex-player name in `out_of_xi_norm`
+         or common historical non-XI footballers (e.g. 'Iñaki Peña', 'Lewandowski', 'Balde' at 24').
+      2. Flags any mid-sentence capitalized proper-name span (`[A-Z][a-z]+`) that is NOT in
+         `active_xi_allowlist` and not a standard English/football word.
+    """
+    if not active_xi_allowlist or not active_xi_allowlist.get("active_xi_locked"):
+        return []
+    txt = str(text or "").strip()
+    if not txt:
+        return []
+    import re as _re
+
+    by_norm = dict(active_xi_allowlist.get("by_norm_name") or {})
+    by_last = dict(active_xi_allowlist.get("by_last_name") or {})
+    if not by_norm:
+        # Hydrate directly from compact serialized `active_xi_by_team` or `team_rosters`
+        for tm_k, pl_list in (active_xi_allowlist.get("active_xi_by_team") or {}).items():
+            for pl_d in (pl_list or []):
+                if isinstance(pl_d, dict) and pl_d.get("name"):
+                    nk_d = _norm_roster_ascii(pl_d["name"])
+                    by_norm[nk_d] = pl_d
+                    pts_d = [p for p in nk_d.split() if len(p) >= 3]
+                    if pts_d:
+                        by_last.setdefault(pts_d[-1], []).append(pl_d)
+        for tm_k, nm_list in (active_xi_allowlist.get("team_rosters") or {}).items():
+            for nm_s in (nm_list or []):
+                if nm_s:
+                    nk_s = _norm_roster_ascii(nm_s)
+                    if nk_s not in by_norm:
+                        by_norm[nk_s] = {"name": str(nm_s), "team": str(tm_k)}
+                    pts_s = [p for p in nk_s.split() if len(p) >= 3]
+                    if pts_s:
+                        by_last.setdefault(pts_s[-1], []).append(by_norm[nk_s])
+    valid_tokens: Set[str] = set()
+    for nk in by_norm.keys():
+        for tok in nk.split():
+            if len(tok) >= 2:
+                valid_tokens.add(tok)
+    for lk in by_last.keys():
+        valid_tokens.add(lk)
+
+    norm_txt = _norm_roster_ascii(txt)
+    violations: List[str] = []
+
+    # 1) Explicit check against known out-of-XI players (e.g. subs not yet on pitch like Balde at 24'!)
+    for out_nm in (active_xi_allowlist.get("out_of_xi_norm") or []):
+        parts_o = [p for p in str(out_nm).split() if len(p) >= 3]
+        if out_nm and _re.search(rf"(?<!\w){_re.escape(out_nm)}(?!\w)", norm_txt):
+            violations.append(f"not_in_active_xi:{out_nm}")
+        elif parts_o and parts_o[-1] not in valid_tokens:
+            if _re.search(rf"(?<!\w){_re.escape(parts_o[-1])}(?:'s)?(?!\w)", norm_txt):
+                violations.append(f"not_in_active_xi:{out_nm}")
+
+    # 2) Catch ANY capitalized player-name tokens mid-sentence (or multi-word proper names anywhere) not in Active XI
+    # Split into sentences so sentence-initial ordinary English words don't false-positive,
+    # while multi-word Capitalized Pairs (e.g. 'Iñaki Peña', 'Robert Lewandowski') ARE caught even at sentence start!
+    for m_pair in _re.finditer(r"\b([A-ZÀ-Ý][a-zà-ÿ']+(?:\s+(?:de|da|van|von|del|el))?\s+[A-ZÀ-Ý][a-zà-ÿ']+)\b", txt):
+        span = m_pair.group(1)
+        ns = _norm_roster_ascii(span)
+        toks = [t.rstrip("'s") for t in ns.split() if len(t) >= 2]
+        if all(t in _COMMON_NON_PLAYER_PROPER_WORDS or t in valid_tokens for t in toks):
+            continue
+        if ns not in by_norm:
+            violations.append(f"unknown_player_not_in_active_xi:{span}")
+
+    # Mid-sentence single capitalized names (e.g. '... pass to Lewandowski ...')
+    for sent in _re.split(r"[.!?—–\n]+", txt):
+        words_s = _re.findall(r"[A-Za-zÀ-ÿ']+", sent.strip())
+        for w_s in words_s[1:]:
+            if len(w_s) >= 3 and w_s[0].isupper() and any(ch.islower() for ch in w_s[1:]):
+                nw = _norm_roster_ascii(w_s).replace("'s", "")
+                if nw in _COMMON_NON_PLAYER_PROPER_WORDS or nw in valid_tokens:
+                    continue
+                violations.append(f"unknown_player_not_in_active_xi:{w_s}")
+
+    # Deduplicate preserving order
+    return list(dict.fromkeys(violations))
+
+
 def is_player_in_roster_allowlist(
     player_name: Optional[str],
     team_code: Optional[str],

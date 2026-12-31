@@ -829,6 +829,55 @@ def find_start_zone_contradictions(text: str, start_zone: Optional[str]) -> List
     return hits
 
 
+_BORING_PBP_FILLER_PATTERNS = [
+    re.compile(r"\bcarr(?:y|ies|ying)\s+the\s+ball\s+forward\s+cleanly\b", re.I),
+    re.compile(r"\bdriv(?:e|es|ing)\s+into\s+the\s+final\s+third\b", re.I),
+    re.compile(r"\bopens?\s+up\s+valuable\s+space\s+in\s+midfield\b", re.I),
+    re.compile(r"\bfir(?:e|es|ing)\s+a\s+sharp\s+shot\s+toward\s+goal\b", re.I),
+    re.compile(r"\bworks?\s+the\s+ball\s+out\s+from\s+deep\s+territory\b", re.I),
+    re.compile(r"\bstarts?\s+the\s+sequence\s+cleanly\b", re.I),
+]
+
+
+def find_boring_pbp_filler_violations(text: str) -> List[str]:
+    """Bans flat play-by-play filler phrases that state the obvious without revealing a tactical insight."""
+    hits: List[str] = []
+    for pat in _BORING_PBP_FILLER_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+def generate_tactical_puzzle_headline(
+    action_type: str,
+    att_name: str,
+    def_name: str,
+    actual_pattern: Optional[str] = None,
+    is_goal: bool = False,
+) -> str:
+    """
+    Generates a punchy tactical puzzle/hook headline (e.g., 'HOW ONE PASS BROKE REAL MADRID'S ENTIRE PRESS')
+    instead of dull descriptive titles like 'BARCELONA ATTACKING BUILD-UP LEADING TO A CHANCE IN THE BOX'.
+    """
+    att_u = str(att_name or "THE ATTACK").strip().upper()
+    def_u = str(def_name or "THE DEFENSE").strip().upper()
+    pat = str(actual_pattern or "").strip().lower()
+    at = str(action_type or "chance_created").strip().lower()
+    if is_goal:
+        return f"HOW {att_u} BROKE {def_u}'S HIGH LINE"
+    if pat == "press_resistant_buildup" or at == "build_up_break":
+        return f"HOW ONE PASS BROKE {def_u}'S ENTIRE PRESS"
+    if pat == "edge_of_box_shot" or at == "chance_created":
+        return f"HOW {att_u} BAITED {def_u}'S PRESS TO OPEN A SHOT"
+    if pat == "switch_of_play":
+        return f"HOW ONE SWITCH EXPOSED {def_u}'S WEAK SIDE"
+    if at == "pressing_trap":
+        return f"HOW {att_u} TRAPPED {def_u} WITH ZERO EXIT"
+    if at == "defensive_recovery":
+        return f"HOW {def_u} SHUT DOWN A GUARANTEED CHANCE"
+    return f"HOW {att_u} PULLED {def_u} OUT OF SHAPE"
+
+
 def _all_narrated_text_from_beats(beats: Sequence[Dict[str, Any]]) -> str:
     chunks: List[str] = []
     for b in (beats or []):
@@ -935,12 +984,14 @@ def build_verified_outro_chain(
     climax_scorer: Optional[Dict[str, Any]] = None,
     action_type: str = "goal",
     is_goal: Optional[bool] = None,
+    active_xi_allowlist: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Universal Script-to-Outro Continuity Builder (works for BOTH goals & non-goal sequences):
     Builds the Outro summary chain (`StatsProofCard.debatePhase.question`) strictly from
-    players/events that actually appear in the narrated beats. Never hardcodes `FINISH` or
-    `WINNER` on non-goal sequences (`is_goal=False`).
+    outfield Active-XI players/events that actually appear in the narrated beats.
+    Never hardcodes `FINISH`/`WINNER` on non-goal sequences, never credits a goalkeeper
+    with an outfield action, and guarantees 100% VO-to-Outro player consistency!
     """
     spec = get_action_type_spec(action_type=action_type, is_goal=is_goal)
     eff_is_goal = bool(spec["is_goal"])
@@ -962,16 +1013,47 @@ def build_verified_outro_chain(
     players: List[str] = []
 
     if not eff_is_goal:
-        # Collect narrated players directly from beat playerTags in chronological order
         narrated_actors: List[str] = []
         seen_a: Set[str] = set()
+
+        def _is_gk_in_xi(p_name: str) -> bool:
+            if not active_xi_allowlist or not isinstance(active_xi_allowlist.get("by_norm_name"), dict):
+                return False
+            ent = active_xi_allowlist["by_norm_name"].get(_normalize_ascii(p_name))
+            return bool(ent and (ent.get("is_gk") or str(ent.get("position") or "").upper() == "GK"))
+
+        cand_pool: List[str] = []
+        if active_xi_allowlist and isinstance(active_xi_allowlist.get("by_norm_name"), dict):
+            cand_pool = [str(v["name"]) for v in active_xi_allowlist["by_norm_name"].values() if v.get("name")]
         for b in (beats or []):
             for pt in (b.get("playerTags") or []):
                 cn = str(pt.get("name") or "").strip()
+                if cn and cn not in cand_pool:
+                    cand_pool.append(cn)
+
+        for b in (beats or []):
+            b_txt = str(b.get("narration_text") or "")
+            if not b_txt.strip():
+                continue
+            norm_b = _normalize_ascii(b_txt)
+            hits_in_b: List[Tuple[int, str]] = []
+            for cn in cand_pool:
                 nk = _normalize_ascii(cn)
-                if cn and nk and nk not in seen_a and _player_mentioned_in_text(cn, narr_all):
+                if not nk or nk in seen_a or _is_gk_in_xi(cn):
+                    continue
+                if _player_mentioned_in_text(cn, b_txt):
+                    pos_idx = norm_b.find(nk)
+                    if pos_idx < 0:
+                        last_p = [p for p in nk.split() if len(p) >= 3]
+                        pos_idx = norm_b.find(last_p[-1]) if last_p else 9999
+                    hits_in_b.append((pos_idx if pos_idx >= 0 else 9999, cn))
+            hits_in_b.sort(key=lambda x: x[0])
+            for _pos, cn in hits_in_b:
+                nk = _normalize_ascii(cn)
+                if nk not in seen_a:
                     seen_a.add(nk)
                     narrated_actors.append(cn)
+
         for idx_s in range(3):
             if idx_s < len(narrated_actors):
                 p_nm = narrated_actors[idx_s]
@@ -1141,6 +1223,15 @@ def validate_golden_plate_director_script(
             ph_hits = find_placeholder_role_violations(nt)
             if ph_hits:
                 errs.append(f"{bid}: placeholder_role_banned={ph_hits}")
+            pbp_fill = find_boring_pbp_filler_violations(nt)
+            if pbp_fill:
+                errs.append(f"{bid}: boring_pbp_filler={pbp_fill}")
+        al_sc = script.get("roster_allowlist")
+        if isinstance(al_sc, dict) and al_sc.get("active_xi_locked"):
+            from vision_pipeline.pass3_identity_solver import find_out_of_active_xi_names_in_text
+            xi_bad = find_out_of_active_xi_names_in_text(nt, al_sc)
+            if xi_bad:
+                errs.append(f"{bid}: out_of_active_xi_names={xi_bad}")
         if enforce_why:
             b_dur_v = float(b.get("freeze_duration_s", 5.0)) if btype == "freeze" else max(0.0, p_end - p_start)
             needs_why_v = (btype == "freeze") or (b_dur_v >= 6.0)
@@ -4610,6 +4701,8 @@ def generate_golden_plate_director_script(
     match_minute: Optional[int] = None,
     headline_override: Optional[str] = None,
     vlm_identified_players: Optional[List[Dict[str, Any]]] = None,
+    lineup_json_path: Optional[Path | str] = None,
+    require_active_xi: bool = False,
 ) -> Dict[str, Any]:
     """
     Universal Golden-Plate `1.0x` Real-Time Tactical Director (supports BOTH goals and non-goal sequences):
@@ -4684,22 +4777,41 @@ def generate_golden_plate_director_script(
         if 4.0 <= g_rel <= slice_dur_s - 0.5:
             t_climax_s = max(t_climax_s, min(slice_dur_s - 1.5, g_rel - 0.4))
 
-    # Build strict match-roster allowlist so non-squad players (e.g. RODRI in BAR vs REA) are NEVER accepted!
+    # Build strict Active-XI closed allowlist!
+    # When `lineup_json_path` is provided OR `require_active_xi=True`, HARD-LOCK strictly to the real match
+    # lineup JSON for the exact match minute (failing loudly if missing — NEVER guessing ex-players!).
     from vision_pipeline.pass3_identity_solver import (
         build_match_roster_allowlist,
+        find_out_of_active_xi_names_in_text,
         is_player_in_roster_allowlist,
+        load_active_xi_for_minute,
     )
     home_nm_meta = str((meta.get("home_team") or {}).get("name") or "")
     away_nm_meta = str((meta.get("away_team") or {}).get("name") or "")
     home_sh_meta = str((meta.get("home_team") or {}).get("short") or gp.get("defend_team") or "BAR")
     away_sh_meta = str((meta.get("away_team") or {}).get("short") or gp.get("attack_team") or "REA")
-    roster_allowlist = build_match_roster_allowlist(
-        whoscored_path=eff_ws_path,
-        home_team=home_nm_meta,
-        away_team=away_nm_meta,
-        home_short=home_sh_meta,
-        away_short=away_sh_meta,
+    eff_min_for_xi = int(
+        (vlm_event_anchors or {}).get("match_minute")
+        or ((vlm_event_anchors or {}).get("scoreboard_clock") or {}).get("match_minute")
+        or match_minute
+        or (int(clip_minute) + 1 if clip_minute is not None else 24)
     )
+    eff_lineup_src = lineup_json_path or eff_ws_path
+    if require_active_xi or lineup_json_path is not None:
+        roster_allowlist = load_active_xi_for_minute(
+            lineup_json_path=eff_lineup_src,
+            match_minute=eff_min_for_xi,
+            home_short=home_sh_meta,
+            away_short=away_sh_meta,
+        )
+    else:
+        roster_allowlist = build_match_roster_allowlist(
+            whoscored_path=eff_ws_path,
+            home_team=home_nm_meta,
+            away_team=away_nm_meta,
+            home_short=home_sh_meta,
+            away_short=away_sh_meta,
+        )
 
     # Collect unique verified player roster from timeline keyframes + Golden Plate involved_players,
     # strictly filtering out subbed-off / out-of-roster identities (e.g., Bernardo Silva subbed off 82', RODRI!).
@@ -5270,6 +5382,11 @@ def generate_golden_plate_director_script(
             "freeze_1_truth": vlm_f1_truth or None,
             "freeze_2_truth": vlm_f2_truth or None,
         },
+        "closed_active_xi": (
+            roster_allowlist.get("active_xi_by_team")
+            if roster_allowlist.get("active_xi_locked")
+            else roster_allowlist.get("team_rosters")
+        ),
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
         "match_context": {
@@ -5396,9 +5513,12 @@ def generate_golden_plate_director_script(
         + "\n"
     )
     placeholder_ban_rule = (
-        "10. REAL PLAYER NAMES & PLACEHOLDER BAN (CRITICAL): NEVER say 'the carrier', 'the runner', 'CARRIER', 'RUNNER', or '1V1' in ANY narration! "
-        "Use verified real player names from `verified_players` / `on_screen_players` whenever available; if a player's name is unknown, use natural football phrasing "
-        "(e.g., 'Barcelona's midfielder', 'the goalkeeper', 'the left-back', 'the winger').\n"
+        "10. CLOSED ACTIVE-XI LOCK, ZERO HALLUCINATED PLAYERS & ZERO BORING PLAY-BY-PLAY (CRITICAL):\n"
+        "   - NEVER invent, guess, or recall ANY player name outside `closed_active_xi`! Every player name you mention MUST appear verbatim in `closed_active_xi` for that team & minute.\n"
+        "   - NEVER credit a goalkeeper (`position == 'GK'`) with an outfield press-breaking dribble or midfield carry!\n"
+        "   - NEVER say 'the carrier', 'the runner', 'CARRIER', 'RUNNER', or '1V1' in ANY narration.\n"
+        "   - BAN flat play-by-play filler ('carries the ball forward cleanly', 'drives into the final third', 'opens up valuable space in midfield', 'fires a sharp shot toward goal', 'works the ball out from deep territory', 'starts the sequence cleanly').\n"
+        "   - Every single beat MUST reveal a specific cause-and-effect tactical insight the viewer would miss at full speed (e.g., WHICH defender got dragged out of shape, HOW MANY pressers one pass bypassed, or WHY the shooting pocket opened).\n"
     )
 
     prompt = (
@@ -5504,7 +5624,14 @@ def generate_golden_plate_director_script(
                                     why_issues.append(f"{bid_c}: stiff academic jargon {sj_c} — rewrite in plain everyday football English")
                                 ph_c = find_placeholder_role_violations(txt_c)
                                 if ph_c:
-                                    why_issues.append(f"{bid_c}: banned placeholder terms {ph_c} — use real player names or natural football terms ('the midfielder', 'the winger', 'the left-back')")
+                                    why_issues.append(f"{bid_c}: banned placeholder terms {ph_c} — use real player names from closed_active_xi or natural football terms ('the midfielder', 'the winger')")
+                                pbp_f = find_boring_pbp_filler_violations(txt_c)
+                                if pbp_f:
+                                    why_issues.append(f"{bid_c}: boring play-by-play filler {pbp_f} — replace with a sharp cause-and-effect tactical insight (which defender got dragged out, how many pressers one pass beat, why the shooting lane opened)")
+                                if roster_allowlist.get("active_xi_locked"):
+                                    xi_bad_c = find_out_of_active_xi_names_in_text(txt_c, roster_allowlist)
+                                    if xi_bad_c:
+                                        why_issues.append(f"{bid_c}: OUT-OF-ACTIVE-XI PLAYER NAMES {xi_bad_c} — use ONLY exact names from closed_active_xi!")
                                 tv_c = find_turnover_hallucination_violations(txt_c, vlm_had_turnover)
                                 if tv_c:
                                     why_issues.append(f"{bid_c}: hallucinated turnover {tv_c} when had_turnover=False — remove all turnover/steal/counter-attack words!")
@@ -5757,7 +5884,18 @@ def generate_golden_plate_director_script(
         climax_scorer=resolved_climax_scorer if eff_is_goal else None,
         action_type=eff_action_type,
         is_goal=eff_is_goal,
+        active_xi_allowlist=roster_allowlist if roster_allowlist.get("active_xi_locked") else None,
     )
+
+    eff_headline = str(headline_override or "").strip()
+    if (not eff_headline) or re.search(r"attacking\s+build[-\s]?up\s+leading\s+to\s+a\s+chance", eff_headline, re.I):
+        eff_headline = generate_tactical_puzzle_headline(
+            action_type=eff_action_type,
+            att_name=att_full,
+            def_name=def_full,
+            actual_pattern=vlm_pattern,
+            is_goal=eff_is_goal,
+        )
 
     script_out = {
         "schema_version": "4.4_factual_universal_realtime",
@@ -5773,7 +5911,7 @@ def generate_golden_plate_director_script(
         "attack_direction": vlm_attack_dir,
         "freeze_1_truth": vlm_f1_truth or None,
         "freeze_2_truth": vlm_f2_truth or None,
-        "headline": str(headline_override or "").strip() or None,
+        "headline": eff_headline,
         "source": director_source,
         "director_mode": director_mode,
         "token_usage": token_usage,
@@ -5791,8 +5929,13 @@ def generate_golden_plate_director_script(
         "out_of_roster_excluded": sorted(out_of_roster_norm),
         "roster_allowlist": {
             "enforced": bool(roster_allowlist.get("enforced")),
+            "active_xi_locked": bool(roster_allowlist.get("active_xi_locked")),
             "source": roster_allowlist.get("source"),
+            "source_path": roster_allowlist.get("source_path"),
+            "match_minute": roster_allowlist.get("match_minute"),
             "team_rosters": roster_allowlist.get("team_rosters") or {},
+            "active_xi_by_team": roster_allowlist.get("active_xi_by_team") or {},
+            "out_of_xi_norm": roster_allowlist.get("out_of_xi_norm") or [],
         },
         "vlm_event_anchors": eff_vlm_anchors,
         "slice_duration_s": round(slice_dur_s, 2),

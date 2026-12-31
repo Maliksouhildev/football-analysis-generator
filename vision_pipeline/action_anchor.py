@@ -500,6 +500,58 @@ _VALID_TACTICAL_PATTERNS = (
     "box_cutback",
 )
 
+BANNED_GENERIC_ZONE_LABELS = {
+    "DEFENSIVE THIRD",
+    "DEFENSIVE THIRD BUILDUP",
+    "ATTACKING MIDFIELD",
+    "ATTACKING THIRD",
+    "MIDFIELD",
+    "MIDFIELD BUILDUP",
+    "MIDFIELD TRANSITION",
+    "ATTACKING WING SPACE",
+    "CENTER CIRCLE",
+    "CENTRE CIRCLE",
+    "OWN HALF",
+    "OPPONENT HALF",
+    "PENALTY BOX",
+    "TARGET ZONE",
+}
+
+
+def is_generic_zone_label(label: Optional[str]) -> bool:
+    """Returns True if `label` is a vague geographic pitch region rather than a tactical vulnerability."""
+    u = re.sub(r"\s+", " ", str(label or "").strip().upper())
+    if not u:
+        return True
+    if u in BANNED_GENERIC_ZONE_LABELS:
+        return True
+    # Also catch bare phrases like 'LEFT MIDFIELD', 'RIGHT THIRD', 'DEFENSIVE HALF'
+    if re.fullmatch(r"(?:LEFT|RIGHT|CENTRAL|MIDDLE|UPPER|LOWER|OWN|OPPONENT)?\s*(?:DEFENSIVE|ATTACKING|MIDDLE)?\s*(?:THIRD|MIDFIELD|HALF)(?:\s+(?:BUILDUP|TRANSITION|SPACE|ZONE))?", u):
+        return True
+    return False
+
+
+def sanitize_tactical_zone_label(
+    label: Optional[str],
+    x_pct: Optional[float] = None,
+    attack_dir_x: float = 1.0,
+    is_final_third_freeze: bool = False,
+) -> str:
+    """Replaces banned generic pitch-region labels with sharp tactical vulnerability titles."""
+    u = re.sub(r"\s+", " ", str(label or "").strip().upper())
+    if u and not is_generic_zone_label(u):
+        return u[:32]
+    if is_final_third_freeze:
+        return "CENTRAL SHOOTING LANE"
+    if x_pct is not None:
+        prog_x = float(x_pct) if float(attack_dir_x) >= 0.0 else (100.0 - float(x_pct))
+        if prog_x >= 68.0:
+            return "CENTRAL SHOOTING LANE"
+        if prog_x >= 45.0:
+            return "EXPOSED HALF-SPACE"
+        return "PRESS BAIT POCKET"
+    return "EXPOSED HALF-SPACE"
+
 
 def parse_match_minute_from_clock(clock_mmss: Optional[str]) -> Optional[int]:
     """Converts a broadcast scoreboard clock string like '23:18' or '86:49' to football match minute `int(MM) + 1` (24, 87)."""
@@ -698,7 +750,10 @@ def ground_freeze_ball_carrier_and_players_vlm(
           4. Pick a genuine open-grass tactical space (`open_space_xy_pct`) NOT occupied by a defender.
           5. Identify key players' real roster names from jersey numbers / hairstyles / positions.
     """
-    from vision_pipeline.pass3_identity_solver import is_player_in_roster_allowlist
+    from vision_pipeline.pass3_identity_solver import (
+        check_player_position_and_gk_sanity,
+        is_player_in_roster_allowlist,
+    )
 
     out_p = Path(out_dir) if out_dir else None
     cache_p = (out_p / f"{cache_tag}_vlm_grounding.json") if out_p else None
@@ -767,32 +822,42 @@ def ground_freeze_ball_carrier_and_players_vlm(
         board_jpg = out_p / f"{cache_tag}_vlm_markers.jpg"
         cv2.imwrite(str(board_jpg), board, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
 
+    active_xi_by_team = (roster_allowlist or {}).get("active_xi_by_team") if isinstance(roster_allowlist, dict) else None
     team_rosters = (roster_allowlist or {}).get("team_rosters") if isinstance(roster_allowlist, dict) else {}
+    roster_prompt_obj = active_xi_by_team if active_xi_by_team else (team_rosters or {})
     marker_summary = [
         {"marker": m_i, "team": pl.get("team"), "x_pct": round(float(pl["pct"][0]), 1), "y_pct": round(float(pl["pct"][1]), 1)}
         for m_i, pl in marker_map.items()
     ]
     dir_desc = "LEFT-TO-RIGHT (+X)" if attack_direction != "right_to_left" else "RIGHT-TO-LEFT (-X)"
+    flank_desc = (
+        "top of screen (y < 35%) = team's LEFT wing, bottom of screen (y > 65%) = team's RIGHT wing"
+        if attack_direction != "right_to_left"
+        else "top of screen (y < 35%) = team's RIGHT wing, bottom of screen (y > 65%) = team's LEFT wing"
+    )
     prompt = (
         f"You are grounding a single football tactical freeze frame.\n"
-        f"Attacking team: {attack_team} (attacking {dir_desc}). Defending team: {defend_team}.\n"
+        f"Attacking team: {attack_team} (attacking {dir_desc}; {flank_desc}). Defending team: {defend_team}.\n"
         f"Context of this freeze frame: {freeze_truth or 'Tactical freeze frame.'}\n"
         f"Tracked numbered players (#1..#{len(marker_map)}): {json.dumps(marker_summary)}\n"
-        f"Active match rosters (ONLY pick names from these exact lists!): {json.dumps(team_rosters or {}, ensure_ascii=False)}\n\n"
+        f"CLOSED ACTIVE-XI ALLOWLIST (name, shirt_number, position, side — NEVER invent or guess ANY player outside this exact list!): "
+        f"{json.dumps(roster_prompt_obj, ensure_ascii=False)}\n\n"
         "Look closely at the annotated frame (top) and zoomed torso/jersey crops (bottom) to return STRICT visual ground truth:\n"
         "1. `ball_xy_pct`: `[x_pct, y_pct]` (0..100) of the EXACT white football on the pitch right now.\n"
-        "2. `carrier_marker`: integer `#` of the attacking-team player closest to / possessing or about to play the ball "
-        "(MUST be an attacking-team marker near `ball_xy_pct` — NEVER a player 15 yards away or a defender!).\n"
+        "2. `carrier_marker`: integer `#` of the attacking-team player ACTUALLY TOUCHING or closest to `ball_xy_pct` "
+        "(MUST be an attacking-team marker right next to the ball — NEVER a player 15 feet away or a defender!).\n"
         "3. `target_marker`: integer `#` of the BEST forward attacking-team teammate AHEAD of the ball in the attacking direction "
         f"({dir_desc}) who is an open passing option — or `null` if no forward teammate is clearly visible ahead.\n"
         "4. `closest_defender_marker`: integer `#` of the defending-team player closest to the ball/carrier (or `null`).\n"
         "5. `open_space_xy_pct`: `[x_pct, y_pct]` (0..100) of the TRUE empty grass pocket AHEAD of the ball in the attacking direction "
         "(MUST be open grass with NO defender standing on top of it!).\n"
-        "6. `zone_label`: short 2-3 word factual label describing that exact open space (e.g. 'MIDFIELD POCKET', 'RIGHT HALF-SPACE', 'BACK-POST SPACE', 'WIDE CORRIDOR').\n"
-        "7. `identified_players`: list of players you can identify from jersey number, kit, hairstyle, and field role using ONLY names from the roster lists above "
-        "(each item: `{\"marker\": 3, \"name\": \"Player Name\", \"team\": \"HOM\", \"confidence\": 0.85}`). Be honest—only include players with confidence >= 0.72.\n\n"
+        "6. `zone_label`: short 2-3 word TACTICAL VULNERABILITY title — BANNED generic regions ('DEFENSIVE THIRD', 'ATTACKING MIDFIELD', 'MIDFIELD', 'ATTACKING THIRD')! "
+        "Use specific vulnerability titles like 'PRESS BAIT POCKET', 'CENTRAL SHOOTING LANE', 'EXPOSED HALF-SPACE', 'WEAK-SIDE OVERLOAD', or 'LINE-BREAKING CORRIDOR'.\n"
+        "7. `identified_players`: list of players you can identify from visible shirt number, position, side of pitch, and appearance using ONLY names from the CLOSED ACTIVE-XI ALLOWLIST above "
+        "(each item: `{\"marker\": 3, \"name\": \"Player Name\", \"team\": \"HOM\", \"confidence\": 0.85}`). "
+        "CRITICAL: NEVER assign a GK to an outfield track, NEVER assign a left-sided player (LB/LW) to a right-wing track, and NEVER output any player not in the Active-XI list! Only include confidence >= 0.72.\n\n"
         'Return ONLY valid JSON: {"ball_xy_pct": [50.0, 50.0], "carrier_marker": 1, "target_marker": 2, '
-        '"closest_defender_marker": 3, "open_space_xy_pct": [62.0, 48.0], "zone_label": "OPEN MIDFIELD POCKET", '
+        '"closest_defender_marker": 3, "open_space_xy_pct": [62.0, 48.0], "zone_label": "EXPOSED HALF-SPACE", '
         '"identified_players": [{"marker": 1, "name": "...", "team": "...", "confidence": 0.85}]}'
     )
 
@@ -825,18 +890,18 @@ def ground_freeze_ball_carrier_and_players_vlm(
             return pl
 
         car_pl = _resolve_m(parsed.get("carrier_marker"), req_team=attack_team)
-        # Hard ball-proximity check: if ball_pct is known and car_pl is > 10% away while another attacker is <= 6% away, snap!
+        # Hard ball-proximity check: snap carrier strictly to the player actually touching/closest to the ball!
         if ball_pct is not None:
             att_cands = [p for p in marker_map.values() if str(p.get("team") or "").upper() == str(attack_team).upper()]
             if att_cands:
                 nearest_att = min(att_cands, key=lambda p: ((p["pct"][0] - ball_pct[0]) ** 2 + (p["pct"][1] - ball_pct[1]) ** 2) ** 0.5)
                 d_near = ((nearest_att["pct"][0] - ball_pct[0]) ** 2 + (nearest_att["pct"][1] - ball_pct[1]) ** 2) ** 0.5
                 if car_pl is None:
-                    if d_near <= 8.0:
+                    if d_near <= 6.5:
                         car_pl = nearest_att
                 else:
                     d_car = ((car_pl["pct"][0] - ball_pct[0]) ** 2 + (car_pl["pct"][1] - ball_pct[1]) ** 2) ** 0.5
-                    if d_car > 8.0 and d_near <= 6.0:
+                    if d_car > 4.5 and d_near < d_car - 1.5 and d_near <= 6.5:
                         car_pl = nearest_att
 
         tgt_pl = _resolve_m(parsed.get("target_marker"), req_team=attack_team)
@@ -851,6 +916,7 @@ def ground_freeze_ball_carrier_and_players_vlm(
 
         ident_out: List[Dict[str, Any]] = []
         used_names: set[str] = set()
+        by_norm_al = (roster_allowlist or {}).get("by_norm_name") if isinstance(roster_allowlist, dict) else {}
         for item in (parsed.get("identified_players") or []):
             if not isinstance(item, dict):
                 continue
@@ -868,16 +934,42 @@ def ground_freeze_ball_carrier_and_players_vlm(
                 ok_r, _ = is_player_in_roster_allowlist(nm, pl_tm, roster_allowlist)
                 if not ok_r:
                     continue
+            # Positional & GK sanity check: reject GK on outfield tracks and LB/LW on right wing!
+            p_meta_al = None
+            if isinstance(by_norm_al, dict):
+                import unicodedata as _ud
+                nk_nm = _ud.normalize("NFKD", nm).encode("ascii", "ignore").decode("ascii").lower().strip()
+                p_meta_al = by_norm_al.get(nk_nm)
+            if p_meta_al is not None:
+                p_atk_sign = atk_sign if pl_tm == str(attack_team).upper() else -atk_sign
+                ok_pos, pos_rsn = check_player_position_and_gk_sanity(
+                    p_meta_al,
+                    x_pct=float(pl["pct"][0]),
+                    y_pct=float(pl["pct"][1]),
+                    attack_dir_x=p_atk_sign,
+                    is_outfield_action=True,
+                )
+                if not ok_pos:
+                    logger.info("[FreezeVLM PositionGuard] Rejected %s on T%s: %s", nm, pl["track_id"], pos_rsn)
+                    continue
             used_names.add(nm.lower())
             ident_out.append({
                 "track_id": int(pl["track_id"]),
                 "name": nm,
                 "team": pl_tm,
+                "position": (p_meta_al or {}).get("position"),
+                "is_gk": bool((p_meta_al or {}).get("is_gk")),
                 "confidence": round(conf, 2),
                 "x_pct": round(float(pl["pct"][0]), 2),
                 "y_pct": round(float(pl["pct"][1]), 2),
             })
 
+        clean_z_lbl = sanitize_tactical_zone_label(
+            parsed.get("zone_label"),
+            x_pct=(open_pct[0] if open_pct else None),
+            attack_dir_x=atk_sign,
+            is_final_third_freeze=("freeze_cause2" in str(cache_tag)),
+        )
         return {
             "source": source,
             "ball_xy_pct": ball_pct,
@@ -887,7 +979,7 @@ def ground_freeze_ball_carrier_and_players_vlm(
             "target_xy_pct": list(tgt_pl["pct"]) if tgt_pl is not None else None,
             "closest_defender_track_id": int(def_pl["track_id"]) if def_pl is not None else None,
             "open_space_xy_pct": open_pct,
-            "zone_label": str(parsed.get("zone_label") or "").strip().upper()[:32] or None,
+            "zone_label": clean_z_lbl,
             "identified_players": ident_out,
         }
 
@@ -1051,9 +1143,10 @@ def anchor_clip_tactical_events_vlm(
         "'line_breaking_carry', 'edge_of_box_shot', 'high_line_break', 'box_cutback'.\n"
         "- `attack_direction`: direction the featured/attacking team moves on screen — 'left_to_right' or 'right_to_left'.\n"
         "- `freeze_1_truth`: 1 factual sentence describing literally what is happening on the pitch at `freeze_1_sec`.\n"
-        "- `freeze_1_zone_label`: short 2-3 word factual space label for Freeze 1 (e.g. 'OPEN MIDFIELD POCKET', 'RIGHT HALF-SPACE', 'EXPOSED CHANNEL').\n"
+        "- `freeze_1_zone_label`: short 2-3 word TACTICAL VULNERABILITY title — NEVER use generic regions ('DEFENSIVE THIRD', 'ATTACKING MIDFIELD', 'MIDFIELD', 'ATTACKING THIRD')! "
+        "Use specific vulnerability titles like 'PRESS BAIT POCKET', 'LINE-BREAKING CORRIDOR', 'EXPOSED HALF-SPACE', or 'WEAK-SIDE OVERLOAD'.\n"
         "- `freeze_2_truth`: 1 factual sentence describing literally what is happening on the pitch at `freeze_2_sec`.\n"
-        "- `freeze_2_zone_label`: short 2-3 word factual space label for Freeze 2 (e.g. 'EDGE-OF-BOX POCKET', 'RIGHT CHANNEL', 'PENALTY SPOT POCKET').\n"
+        "- `freeze_2_zone_label`: short 2-3 word TACTICAL VULNERABILITY title (e.g. 'CENTRAL SHOOTING LANE', 'EXPOSED HALF-SPACE', 'EDGE-OF-BOX POCKET', 'WEAK-SIDE OVERLOAD').\n"
     )
 
     if eff_is_goal:
@@ -1084,10 +1177,10 @@ def anchor_clip_tactical_events_vlm(
             "Look CAREFULLY at the TWO teams' jersey colors, wide broadcast camera framing (avoid any zoom/replay cuts!), and ball movement:\n"
             "1. `possession_team_at_start`: which team (by kit color) controls the ball at t=0s..2s.\n"
             "2. `turnover_sec`: exact second possession changes (STRICTLY 0.0 if `had_turnover=false`!).\n"
-            "3. `freeze_1_sec`: exact wide-camera tactical setup moment where the structural cause is clearest "
-            "(MUST be >= 5.0s into the clip and 4.0–8.0s BEFORE `climax_event_sec` — strictly wide camera, NO bottom score banner!).\n"
-            "4. `freeze_2_sec`: exact second tactical turning point 2.0–4.5 seconds after `freeze_1_sec` and 1.5–3.5s BEFORE `climax_event_sec` "
-            "(the decisive pass lane, progressive carry into the final third, box entry, trap closure, or recovery sprint).\n"
+            "3. `freeze_1_sec`: exact wide-camera LINE-BREAKING PROGRESSION PASS that beats the opponent's press "
+            "(NEVER waste Freeze 1 on a trivial goalkeeper touch inside the 6-yard box; pick the moment one pass bypasses the first/second pressing line, >= 5.0s into the clip and 4.5–9.0s BEFORE `climax_event_sec`!).\n"
+            "4. `freeze_2_sec`: exact FINAL-THIRD SHOT-CREATION / DECISIVE CHANCE-CREATION moment STRICTLY 1.5–3.5 seconds BEFORE `climax_event_sec` "
+            "(showing the decoy run, dragged defender, or open central shooting pocket right before the shot/final action — NEVER in the defensive third or center circle!).\n"
             "5. `climax_event_sec`: exact second of the FINAL decisive NON-GOAL climax near the end of the clip (e.g., the shot/save/block, "
             "decisive interception, or final line-breaking entry — typically in the final 2–5 seconds of the clip, NOT an early midfield pass!).\n"
             f"{factual_fields_spec}\n"
@@ -1116,9 +1209,18 @@ def anchor_clip_tactical_events_vlm(
         tv_s = max(0.0, min(g_s - 3.0, tv_s))
         f1_min = max(4.0, tv_s) if clip_dur >= 14.0 else max(2.0, tv_s)
         f1_s = float(parsed.get("freeze_1_sec", max(tv_s + 1.5, g_s - 6.0)))
-        f1_s = max(f1_min, min(g_s - 2.5, f1_s))
-        f2_s = float(parsed.get("freeze_2_sec", max(f1_s + 2.0, g_s - 1.8)))
-        f2_s = max(f1_s + 1.5, min(g_s - 0.6, f2_s))
+        if eff_action_type in ("chance_created", "build_up_break") and clip_dur >= 14.0:
+            # Never waste both freezes in the defensive third / center circle:
+            # Freeze 1 = line-breaking progression pass; Freeze 2 = final-third shot-creation (1.5s–3.5s before climax)!
+            f1_s = max(f1_min, min(g_s - 4.0, f1_s))
+            f2_raw = float(parsed.get("freeze_2_sec", g_s - 2.2))
+            f2_lo = max(f1_s + 2.0, g_s - 3.5)
+            f2_hi = max(f2_lo, g_s - 1.5)
+            f2_s = max(f2_lo, min(f2_hi, f2_raw))
+        else:
+            f1_s = max(f1_min, min(g_s - 2.5, f1_s))
+            f2_s = float(parsed.get("freeze_2_sec", max(f1_s + 2.0, g_s - 1.8)))
+            f2_s = max(f1_s + 1.5, min(g_s - 0.6, f2_s))
 
         sz = str(parsed.get("start_zone") or "midfield").strip().lower()
         if sz not in _VALID_START_ZONES:
@@ -1144,10 +1246,10 @@ def anchor_clip_tactical_events_vlm(
             "turnover_sec": round(tv_s, 2),
             "freeze_1_sec": round(f1_s, 2),
             "freeze_1_truth": str(parsed.get("freeze_1_truth") or "").strip(),
-            "freeze_1_zone_label": str(parsed.get("freeze_1_zone_label") or "").strip().upper()[:32] or None,
+            "freeze_1_zone_label": sanitize_tactical_zone_label(parsed.get("freeze_1_zone_label"), is_final_third_freeze=False),
             "freeze_2_sec": round(f2_s, 2),
             "freeze_2_truth": str(parsed.get("freeze_2_truth") or "").strip(),
-            "freeze_2_zone_label": str(parsed.get("freeze_2_zone_label") or "").strip().upper()[:32] or None,
+            "freeze_2_zone_label": sanitize_tactical_zone_label(parsed.get("freeze_2_zone_label"), is_final_third_freeze=True),
             "climax_event_sec": round(g_s, 2),
             "goal_impact_sec": round(g_s, 2),
             "reasoning": str(parsed.get("reasoning") or "").strip(),
