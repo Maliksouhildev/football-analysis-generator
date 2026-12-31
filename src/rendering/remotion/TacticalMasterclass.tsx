@@ -958,9 +958,22 @@ export const TacticalMasterclass: React.FC<TacticalMasterclassProps> = ({
             sanitizedSegments.forEach((sg) => {
               const { durationFrames: df } = calculateSegmentDurations(sg, fps);
               const durMs = (df / fps) * 1000;
-              const lift = (sg.director_data as any)?.captionBottomOffsetPx ?? 0;
-              if (lift > 0) {
-                wins.push({ startMs: accMs, endMs: accMs + durMs, liftPx: lift });
+              const ddAny = (sg.director_data as any) || {};
+              const subWins = Array.isArray(ddAny.captionLiftWindows) ? ddAny.captionLiftWindows : [];
+              if (subWins.length > 0) {
+                for (const sw of subWins) {
+                  const sMs = Math.max(0, Number(sw.startMs ?? 0));
+                  const eMs = Math.min(durMs, Number(sw.endMs ?? durMs));
+                  const lPx = Number(sw.liftPx ?? 0);
+                  if (lPx > 0 && eMs > sMs) {
+                    wins.push({ startMs: accMs + sMs, endMs: accMs + eMs, liftPx: lPx });
+                  }
+                }
+              } else {
+                const lift = Number(ddAny.captionBottomOffsetPx ?? 0);
+                if (lift > 0) {
+                  wins.push({ startMs: accMs, endMs: accMs + durMs, liftPx: lift });
+                }
               }
               accMs += durMs;
             });

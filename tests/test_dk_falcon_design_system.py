@@ -195,7 +195,7 @@ class TestDkFalconDesignSystem(unittest.TestCase):
         ph = apply_pronunciation_overrides("1-1 for Real Madrid as Mbappé finishes.")
         self.assertIn("one-one", ph)
         self.assertIn("Reh-al Mah-drid", ph)
-        self.assertIn("Em-bah-pay", ph)
+        self.assertIn("Mbah-pay", ph)
         self.assertNotIn("Um-bap-pay", ph)
         self.assertNotIn("Ray-ahl", ph)
 

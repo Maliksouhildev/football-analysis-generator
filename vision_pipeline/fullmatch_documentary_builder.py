@@ -959,33 +959,47 @@ def detect_bottom_broadcast_bar_in_frame(image_path: Path | str) -> bool:
     return bool(float(banner_px.mean()) >= 0.035 or float((edges_bc > 0).mean()) >= 0.045)
 
 
+def _frame_has_bottom_score_banner(fr: np.ndarray) -> bool:
+    """
+    Detects high-contrast bottom-center broadcast lower-third / score-wipe boxes
+    in `y in [78%, 95%]`, `x in [30%, 70%]` (e.g., La Liga `FC BARCELONA 1-1 REAL MADRID` banner).
+    Combines low-saturation dark/white ratio with horizontal edge density so slim dark
+    banners over grass are caught reliably without false-triggering on plain turf.
+    """
+    h, w = fr.shape[:2]
+    if h < 180 or w < 320:
+        return False
+    bc = fr[int(h * 0.78):int(h * 0.95), int(w * 0.30):int(w * 0.70)]
+    hsv = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
+    # Non-green pixels (broadcast graphics are black/white/blue/red/gold, never pitch green)
+    non_green = ~((hsv[:, :, 0] >= 28) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] >= 35) & (hsv[:, :, 2] >= 35))
+    bw = (hsv[:, :, 1] < 45) & ((hsv[:, :, 2] > 195) | (hsv[:, :, 2] < 46))
+    gray = cv2.cvtColor(bc, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 55, 150)
+    bw_frac = float(bw.mean())
+    ng_frac = float(non_green.mean())
+    edge_frac = float((edges > 0).mean())
+    return bool(bw_frac > 0.032 or (ng_frac > 0.095 and edge_frac > 0.018))
+
+
 def detect_bottom_banner_lift_px(
     media_path: Path | str,
-    lift_px: int = 124,
-    sample_count: int = 16,
+    lift_px: int = 148,
+    sample_count: int = 24,
 ) -> int:
     """
     Scans a live subclip `.mp4` or freeze `.jpg` for active bottom-center TV score-wipe /
-    lower-third graphics (`y: 78%..96%, x: 30%..70%`, e.g., La Liga `1–1` banner).
-    Returns `lift_px` (default `124px`, clearing `y=[920, 999]` on 1080p) when active,
-    otherwise `0`.
+    lower-third graphics (`y: 78%..95%, x: 30%..70%`).
+    Returns `lift_px` (default `148px` on 1080p -> lifts subtitles into safe `bottom: 16%` band)
+    when active, otherwise `0`.
     """
     mp = Path(media_path)
     if not mp.is_file():
         return 0
 
-    def _has_banner(fr: np.ndarray) -> bool:
-        h, w = fr.shape[:2]
-        if h < 180 or w < 320:
-            return False
-        bc = fr[int(h * 0.78):int(h * 0.96), int(w * 0.30):int(w * 0.70)]
-        hsv = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
-        bw = (hsv[:, :, 1] < 38) & ((hsv[:, :, 2] > 205) | (hsv[:, :, 2] < 38))
-        return float(bw.mean()) > 0.045
-
     if mp.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
         img = cv2.imread(str(mp))
-        return int(lift_px) if (img is not None and _has_banner(img)) else 0
+        return int(lift_px) if (img is not None and _frame_has_bottom_score_banner(img)) else 0
 
     cap = cv2.VideoCapture(str(mp))
     if not cap.isOpened():
@@ -998,12 +1012,188 @@ def detect_bottom_banner_lift_px(
             ok, fr = cap.read()
             if not ok or fr is None:
                 break
-            if idx % step == 0 and _has_banner(fr):
+            if idx % step == 0 and _frame_has_bottom_score_banner(fr):
                 return int(lift_px)
             idx += 1
         return 0
     finally:
         cap.release()
+
+
+def detect_bottom_banner_lift_windows(
+    media_path: Path | str,
+    lift_px: int = 148,
+    sample_fps: float = 2.5,
+    pad_ms: float = 250.0,
+) -> List[Dict[str, Any]]:
+    """
+    Scans a live `.mp4` (at `sample_fps`) or freeze `.jpg` and returns exact merged time windows
+    `[{"startMs": ..., "endMs": ..., "liftPx": lift_px}]` where a bottom-center broadcast
+    lower-third score-wipe box (`y in [78%, 95%]`, `x in [30%, 70%]`) is active so Remotion
+    automatically lifts subtitles cleanly into `bottom: 16%` during those exact frames!
+    """
+    mp = Path(media_path)
+    if not mp.is_file():
+        return []
+    if mp.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        img = cv2.imread(str(mp))
+        if img is not None and _frame_has_bottom_score_banner(img):
+            return [{"startMs": 0, "endMs": 60000, "liftPx": int(lift_px)}]
+        return []
+
+    cap = cv2.VideoCapture(str(mp))
+    if not cap.isOpened():
+        return []
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        total_f = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+        dur_ms = (total_f / max(1.0, fps)) * 1000.0
+        step = max(1, int(round(fps / max(0.5, float(sample_fps)))))
+        hit_times_ms: List[float] = []
+        idx = 0
+        while True:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            if idx % step == 0 and _frame_has_bottom_score_banner(fr):
+                hit_times_ms.append((idx / max(1.0, fps)) * 1000.0)
+            idx += 1
+        if not hit_times_ms:
+            return []
+        step_ms = (step / max(1.0, fps)) * 1000.0
+        merge_tol = max(700.0, step_ms * 1.8)
+        windows: List[Dict[str, Any]] = []
+        cur_s = max(0.0, hit_times_ms[0] - pad_ms)
+        cur_e = min(dur_ms, hit_times_ms[0] + step_ms + pad_ms)
+        for t_ms in hit_times_ms[1:]:
+            if t_ms - cur_e <= merge_tol:
+                cur_e = min(dur_ms, t_ms + step_ms + pad_ms)
+            else:
+                windows.append({"startMs": int(round(cur_s)), "endMs": int(round(cur_e)), "liftPx": int(lift_px)})
+                cur_s = max(0.0, t_ms - pad_ms)
+                cur_e = min(dur_ms, t_ms + step_ms + pad_ms)
+        windows.append({"startMs": int(round(cur_s)), "endMs": int(round(cur_e)), "liftPx": int(lift_px)})
+        return windows
+    finally:
+        cap.release()
+
+
+_FREEZE_YOLO_SINGLETON: Any = None
+
+
+def _snap_freeze_snapshot_to_frame_detections(
+    frame_bgr: np.ndarray,
+    freeze_snap: List[Dict[str, Any]],
+    team_kit_map: Dict[str, str],
+    attack_team: str,
+    defend_team: str,
+    src_w: int = 1920,
+    src_h: int = 1080,
+) -> List[Dict[str, Any]]:
+    """
+    Runs local OpenVINO YOLOv8n directly on a freeze frame BGR image (`< 60ms` on CPU) to:
+      1. Snap every `freeze_snap` player's `(px, pct, bbox)` onto pixel-exact detected feet
+         so NO spotlight ring or arrow origin EVER sits on empty grass!
+      2. Drop stale 1Hz `nearest_kf` ghosts that no longer correspond to any real person on `frame_bgr`.
+      3. Harvest any real non-referee players visible on `frame_bgr` (e.g. Mbappé/Camavinga in box)
+         missed by 1Hz keyframes, strictly classified by `verify_track_kit_color_and_referee()`.
+    """
+    global _FREEZE_YOLO_SINGLETON
+    if frame_bgr is None or frame_bgr.size == 0:
+        return list(freeze_snap)
+    repo_root = Path(__file__).resolve().parent.parent
+    ov_dir = repo_root / "models" / "yolov8n_openvino_model"
+    if not ov_dir.is_dir():
+        return list(freeze_snap)
+    try:
+        if _FREEZE_YOLO_SINGLETON is None:
+            from ultralytics import YOLO
+            _FREEZE_YOLO_SINGLETON = YOLO(str(ov_dir), task="detect")
+        res = _FREEZE_YOLO_SINGLETON.predict(frame_bgr, classes=[0], conf=0.22, iou=0.55, verbose=False)
+    except Exception as exc:
+        logger.debug("[FreezeSnap] Local YOLO freeze snap skipped: %s", exc)
+        return list(freeze_snap)
+
+    if not res or res[0].boxes is None or len(res[0].boxes) == 0:
+        return list(freeze_snap)
+
+    from vision_pipeline.pass3_identity_solver import verify_track_kit_color_and_referee
+
+    fh, fw = frame_bgr.shape[:2]
+    det_boxes: List[Dict[str, Any]] = []
+    for box in res[0].boxes.xyxy.cpu().numpy():
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        cx = 0.5 * (x1 + x2)
+        cy = y2
+        # Exclude crowd/stadium stands above pitch top or bottom graphics bar
+        if cy < 0.17 * fh or cy > 0.96 * fh or (y2 - y1) < 24.0:
+            continue
+        kv = verify_track_kit_color_and_referee(frame_bgr, [x1, y1, x2, y2], expected_team=None, team_kit_map=team_kit_map)
+        if kv.get("is_referee"):
+            continue
+        det_pol = kv.get("detected_kit")
+        inferred_tm = next((tk for tk, pol in (team_kit_map or {}).items() if pol == det_pol), None)
+        det_boxes.append({
+            "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+            "px": [round(cx, 1), round(cy, 1)],
+            "pct": _px_to_pct([cx, cy], fw, fh),
+            "team": inferred_tm,
+            "detected_kit": det_pol,
+            "used": False,
+        })
+
+    if not det_boxes:
+        return list(freeze_snap)
+
+    # 1) Snap existing snapshot players to nearest matching real detection within <= 6.5% screen distance
+    snapped: List[Dict[str, Any]] = []
+    for sp in freeze_snap:
+        sp_pct = sp.get("pct")
+        if not (isinstance(sp_pct, (list, tuple)) and len(sp_pct) >= 2):
+            continue
+        sp_tm = str(sp.get("team") or "")
+        best_di: Optional[int] = None
+        best_d = 6.5
+        for di, db in enumerate(det_boxes):
+            if db["used"]:
+                continue
+            d = math.hypot(db["pct"][0] - float(sp_pct[0]), db["pct"][1] - float(sp_pct[1]))
+            # Prefer matching team kit polarity when available
+            if db["team"] and sp_tm and db["team"] != sp_tm:
+                continue
+            if d < best_d:
+                best_d = d
+                best_di = di
+        if best_di is not None:
+            db = det_boxes[best_di]
+            db["used"] = True
+            sp_new = dict(sp)
+            sp_new["bbox"] = db["bbox"]
+            sp_new["px"] = db["px"]
+            sp_new["pct"] = db["pct"]
+            snapped.append(sp_new)
+        # If no real person detection exists near this stale 1Hz position, drop it (prevents empty-grass rings!)
+
+    # 2) Harvest any real visible players on the freeze frame missed by 1Hz keyframes
+    synth_tid = 90000
+    for db in det_boxes:
+        if db["used"] or not db["team"]:
+            continue
+        if db["team"] not in (attack_team, defend_team):
+            continue
+        synth_tid += 1
+        snapped.append({
+            "track_id": synth_tid,
+            "name": None,
+            "team": db["team"],
+            "is_gk": False,
+            "is_referee": False,
+            "bbox": db["bbox"],
+            "px": db["px"],
+            "pct": db["pct"],
+        })
+
+    return snapped if snapped else list(freeze_snap)
 
 
 def _clean_topleft_black_box_clip(clip_path: Path | str) -> int:
@@ -1135,11 +1325,44 @@ def _deduplicate_and_route_arrows(
     return kept
 
 
+def _enforce_grounded_discs_and_arrows(
+    discs: List[Dict[str, Any]],
+    arrows: List[Dict[str, Any]],
+    snap: Sequence[Dict[str, Any]],
+    max_dist_pct: float = 2.5,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Snaps EVERY spotlight ring (`GroundDisc`) and EVERY movement/pass arrow origin strictly
+    to a tracked player's `(foot_x, foot_y)` within `<= max_dist_pct` (2.5% screen distance).
+    Drops any orphan ring or arrow origin on empty grass when `snap` is populated.
+    """
+    player_feet: List[Tuple[float, float]] = [
+        (float(sp["pct"][0]), float(sp["pct"][1]))
+        for sp in (snap or [])
+        if isinstance(sp.get("pct"), (list, tuple)) and len(sp["pct"]) >= 2
+    ]
+    if not player_feet:
+        return list(discs), _enforce_grounded_arrow_origins(arrows, discs, snap, max_snap_dist_pct=max_dist_pct)
+
+    grounded_discs: List[Dict[str, Any]] = []
+    for d in (discs or []):
+        dx, dy = float(d.get("xPct", -999.0)), float(d.get("yPct", -999.0))
+        best_f = min(player_feet, key=lambda f: math.hypot(f[0] - dx, f[1] - dy))
+        if math.hypot(best_f[0] - dx, best_f[1] - dy) <= float(max_dist_pct):
+            dc = dict(d)
+            dc["xPct"] = round(best_f[0], 2)
+            dc["yPct"] = round(best_f[1], 2)
+            grounded_discs.append(dc)
+
+    grounded_arrows = _enforce_grounded_arrow_origins(arrows, grounded_discs, snap, max_snap_dist_pct=max_dist_pct)
+    return grounded_discs, grounded_arrows
+
+
 def _enforce_grounded_arrow_origins(
     arrows: List[Dict[str, Any]],
     discs: Sequence[Dict[str, Any]],
     snap: Sequence[Dict[str, Any]],
-    max_snap_dist_pct: float = 4.5,
+    max_snap_dist_pct: float = 2.5,
 ) -> List[Dict[str, Any]]:
     """
     Guarantees every movement/pass arrow starts at an actual tracked player's foot
@@ -1492,13 +1715,42 @@ def map_golden_plate_overlays_to_beat(
             px_y = (float(pct_xy[1]) / 100.0) * float(src_h)
             return _homog_helper.project_point(px_x, px_y, attack_dir=1, H=H_freeze)
 
-        # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") strictly between actual backline defenders
-        if len(def_outfield) >= 2:
-            deepest_x = max(float(p["pct"][0]) for p in def_outfield)
-            # Keep defensive red lines strictly between actual backline defenders (within 14% depth of deepest CB)
-            backline_only = [p for p in def_outfield if (deepest_x - float(p["pct"][0])) <= 14.0]
+        def _metric_dist_m(pct_a: Sequence[float], pct_b: Sequence[float]) -> float:
+            axm, aym = _pct_to_metric_m(pct_a)
+            bxm, bym = _pct_to_metric_m(pct_b)
+            return math.hypot(axm - bxm, aym - bym)
+
+        def _closest_defender_to(ref_pct: Sequence[float], max_m: Optional[float] = None) -> Optional[Dict[str, Any]]:
+            if not def_outfield:
+                return None
+            ranked = sorted(def_outfield, key=lambda p: _metric_dist_m(p["pct"], ref_pct))
+            best_d = ranked[0]
+            if max_m is not None and _metric_dist_m(best_d["pct"], ref_pct) > float(max_m):
+                return None
+            return best_d
+
+        # Determine active focal reference point (ball or primary carrier) for <= 22m defensive-line relevance
+        focal_ref_pct: Optional[List[float]] = (
+            list(freeze_ball_pct[:2])
+            if (isinstance(freeze_ball_pct, (list, tuple)) and len(freeze_ball_pct) >= 2)
+            else None
+        )
+        if focal_ref_pct is None and att_outfield:
+            lead_att = max(att_outfield, key=lambda p: float(p["pct"][0]))
+            focal_ref_pct = list(lead_att["pct"])
+
+        # 1) Threat Back-Line Link (`PitchWeb` variant="threat_link") strictly between actual backline
+        #    defenders within <= 22m of the ball/carrier (NEVER connect back to distant midfielders!)
+        relevant_defenders = (
+            [p for p in def_outfield if _metric_dist_m(p["pct"], focal_ref_pct) <= 22.0]
+            if focal_ref_pct is not None
+            else list(def_outfield)
+        )
+        if len(relevant_defenders) >= 2:
+            deepest_x = max(float(p["pct"][0]) for p in relevant_defenders)
+            backline_only = [p for p in relevant_defenders if (deepest_x - float(p["pct"][0])) <= 14.0]
             if len(backline_only) < 2:
-                backline_only = sorted(def_outfield, key=lambda p: -float(p["pct"][0]))[:3]
+                backline_only = sorted(relevant_defenders, key=lambda p: -float(p["pct"][0]))[:3]
             deepest = sorted(backline_only, key=lambda p: -float(p["pct"][0]))[:4]
             deepest.sort(key=lambda p: float(p["pct"][1]))
             chain_pts = [p["pct"] for p in deepest]
@@ -1513,6 +1765,8 @@ def map_golden_plate_overlays_to_beat(
                 discs.append({
                     "id": f"def_disc_{di}",
                     "trackId": dp["track_id"],
+                    "team": dp.get("team"),
+                    "isReferee": False,
                     "xPct": dp["pct"][0],
                     "yPct": dp["pct"][1],
                     "variant": "threat",
@@ -1523,11 +1777,18 @@ def map_golden_plate_overlays_to_beat(
 
         # 2) Rich DK FALCON Causal Freeze Compositions (True Metric 3D Pitch-Grid Projected Zones!)
         if phase == "throughball_splits_high_line" and snap:
-            cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or next(
-                (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
-                None,
+            cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or (
+                min(att_outfield, key=lambda p: _metric_dist_m(p["pct"], freeze_ball_pct))
+                if (att_outfield and isinstance(freeze_ball_pct, (list, tuple)) and len(freeze_ball_pct) >= 2)
+                else next((p for p in sorted(att_outfield, key=lambda q: -float(q["pct"][0]))), None)
             )
-            cub_sp = _find_snap_by_name((causal_context or {}).get("beaten_defender")) or (def_outfield[0] if def_outfield else None)
+            # Pick the defender CLOSEST to the ball / carrier (never an arbitrary trailing player 35yds behind!)
+            cub_ref_pct = (cam_sp["pct"] if cam_sp is not None else focal_ref_pct)
+            cub_named = _find_snap_by_name((causal_context or {}).get("beaten_defender"))
+            if cub_named is not None and cub_ref_pct is not None and _metric_dist_m(cub_named["pct"], cub_ref_pct) <= 20.0:
+                cub_sp = cub_named
+            else:
+                cub_sp = _closest_defender_to(cub_ref_pct, max_m=20.0) if cub_ref_pct is not None else None
             mbp_sp = _find_snap_by_name("Kylian Mbappé")
             gul_sp = _find_snap_by_name((causal_context or {}).get("passer"))
 
@@ -1536,8 +1797,6 @@ def map_golden_plate_overlays_to_beat(
                 cam_xm, cam_ym = _pct_to_metric_m([cx_p, cy_p])
                 # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
                 if len(def_outfield) >= 2 or len(att_outfield) >= 2:
-                    # V5 True Metric 3D Pitch-Grid Zone: 1x3 subdivided horizontal corridor behind the high line
-                    # Every vertex & internal divider is projected strictly through H_freeze (aligned to pitch axes!)
                     z1_obj = build_metric_pitch_grid_zone(
                         origin_x_m=min(86.0, max(20.0, cam_xm + 2.5)),
                         origin_y_m=max(6.0, min(52.0, cam_ym - 6.0)),
@@ -1558,25 +1817,38 @@ def map_golden_plate_overlays_to_beat(
                     zones.append(z1_obj)
                     overlay_count += 1
 
-                # Focus GroundDiscs + Borderless FloatingTags (ZERO vertical beams, ZERO pill boxes!)
+                # Always tag the primary ball carrier on Freeze 1!
                 discs.append({"id": "cam_focus_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_p, "yPct": cy_p, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.12})
-                cam_lbl = _safe_tag_label(cam_sp.get("name"), attack_team)
-                if cam_lbl:
-                    tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "playerName": cam_sp.get("name"), "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_p, "yPct": cy_p, "label": cam_lbl, "variant": "player", "appearAtFrame": f_t1 + 3})
+                cam_lbl = (
+                    _safe_tag_label(cam_sp.get("name"), attack_team)
+                    or _safe_tag_label((causal_context or {}).get("runner"), attack_team)
+                    or "CARRIER"
+                )
+                tags.append({
+                    "id": "cam_tag",
+                    "trackId": cam_sp["track_id"],
+                    "playerName": cam_sp.get("name") or (causal_context or {}).get("runner") or "",
+                    "team": cam_sp.get("team"),
+                    "isReferee": False,
+                    "xPct": cx_p,
+                    "yPct": cy_p,
+                    "label": cam_lbl,
+                    "variant": "player" if cam_lbl != "CARRIER" else "callout",
+                    "appearAtFrame": f_t1 + 3,
+                })
                 focus_nodes = [[cx_p, cy_p]]
 
-                if mbp_sp is not None:
+                if mbp_sp is not None and mbp_sp["track_id"] != cam_sp["track_id"]:
                     discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.05})
                     mbp_lbl = _safe_tag_label(mbp_sp.get("name"), attack_team)
                     if mbp_lbl:
                         tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "playerName": mbp_sp.get("name"), "team": mbp_sp.get("team"), "isReferee": False, "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": mbp_lbl, "variant": "player", "appearAtFrame": f_t3 + 3})
                     focus_nodes.append(mbp_sp["pct"])
-                    # Thin glowing lemon-yellow attacking web linking runner -> far-post threat
                     webs.append({"id": "att_focus_web", "pointsPct": focus_nodes, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
                     overlay_count += 1
 
-                if cub_sp is not None:
-                    # 360° VisionRadar + crimson blind-spot cone on the dilemma defender!
+                # Relevance Filter for +1 / VisionRadar: ONLY attach to a defender within <= 20m of the active carrier/ball!
+                if cub_sp is not None and _metric_dist_m(cub_sp["pct"], [cx_p, cy_p]) <= 20.0:
                     p_origin = gul_sp["pct"] if gul_sp is not None else [max(16.0, cx_p - 26.0), min(78.0, cy_p + 12.0)]
                     face_deg = _bearing_deg(cub_sp["pct"], p_origin)
                     radars.append({
@@ -1599,7 +1871,6 @@ def map_golden_plate_overlays_to_beat(
                     overlay_count += 2
 
                 # Grounded Arrow Origins: EVERY arrow MUST start on an actual tracked player's foot!
-                # Draw through-ball arrow strictly when passer is visibly on screen (never empty grass!).
                 if gul_sp is not None:
                     p_from = gul_sp["pct"]
                     p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
@@ -1610,9 +1881,9 @@ def map_golden_plate_overlays_to_beat(
                         "toXPct": p_to[0],
                         "toYPct": p_to[1],
                         "curveLiftPx": 34,
+                        "dashed": True,
                         "appearAtFrame": f_t3,
                     })
-                # Runner sprint arrow strictly grounded on Camavinga's own feet/disc!
                 arrows.append({
                     "id": "runner_sprint_arrow",
                     "fromXPct": cx_p,
@@ -1620,45 +1891,54 @@ def map_golden_plate_overlays_to_beat(
                     "toXPct": round(min(92.0, cx_p + 15.0), 2),
                     "toYPct": round(max(26.0, cy_p - 3.5), 2),
                     "curveLiftPx": 0,
+                    "dashed": False,
                     "appearAtFrame": f_t3 + 4,
                 })
                 overlay_count += len(arrows) + 1
                 zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
 
         elif phase == "box_1v1_cutback_lane" and snap:
+            # Resolve ALL 3 dilemma actors: (1) carrier, (2) closest defender, (3) free target runner!
+            att_ranked = sorted(att_outfield, key=lambda q: -float(q["pct"][0]))
+            # Carrier: prefer named carrier, else attacking player closest to ball, else most advanced attacker
+            cam_sp = _find_snap_by_name((causal_context or {}).get("carrier"))
+            if cam_sp is None and att_outfield and isinstance(freeze_ball_pct, (list, tuple)) and len(freeze_ball_pct) >= 2:
+                cam_sp = min(att_outfield, key=lambda p: _metric_dist_m(p["pct"], freeze_ball_pct))
+            if cam_sp is None and att_ranked:
+                cam_sp = att_ranked[0]
+
+            # Free target runner (e.g. Mbappé): distinct attacking player != carrier!
             mbp_sp = _find_snap_by_name((causal_context or {}).get("unmarked_runner")) or _find_snap_by_name("Kylian Mbappé")
-            cam_sp = _find_snap_by_name((causal_context or {}).get("carrier")) or next(
-                (
-                    p for p in sorted(snap, key=lambda q: -float(q["pct"][0]))
-                    if p.get("team") == attack_team and not p.get("is_gk") and (mbp_sp is None or p["track_id"] != mbp_sp["track_id"])
-                ),
-                None,
-            )
-            if cam_sp is not None and mbp_sp is not None and cam_sp["track_id"] == mbp_sp["track_id"]:
-                alt_cam = next(
-                    (
-                        p for p in sorted(snap, key=lambda q: -float(q["pct"][0]))
-                        if p.get("team") == attack_team and not p.get("is_gk") and p["track_id"] != mbp_sp["track_id"]
-                    ),
-                    None,
-                )
-                if alt_cam is not None:
-                    cam_sp = alt_cam
-            cub_sp = _find_snap_by_name((causal_context or {}).get("beaten_defender")) or (def_outfield[0] if def_outfield else None)
+            if mbp_sp is not None and cam_sp is not None and mbp_sp["track_id"] == cam_sp["track_id"]:
+                mbp_sp = None
+            if mbp_sp is None and cam_sp is not None:
+                others_att = [p for p in att_ranked if p["track_id"] != cam_sp["track_id"]]
+                if others_att:
+                    # Prefer attacking teammate closest to central box / within 28m of carrier
+                    others_att.sort(key=lambda p: abs(float(p["pct"][1]) - 44.0) + 0.5 * abs(float(p["pct"][0]) - 58.0))
+                    mbp_sp = others_att[0]
+
+            # Closest defender to carrier (within <= 20m — NEVER distant midfielder!)
+            cub_named = _find_snap_by_name((causal_context or {}).get("beaten_defender"))
+            if cub_named is not None and cam_sp is not None and _metric_dist_m(cub_named["pct"], cam_sp["pct"]) <= 20.0:
+                cub_sp = cub_named
+            elif cam_sp is not None:
+                cub_sp = _closest_defender_to(cam_sp["pct"], max_m=20.0)
+            else:
+                cub_sp = def_outfield[0] if def_outfield else None
             gk_sp = next((p for p in snap if p.get("is_gk")), None)
 
             if cam_sp is not None and mbp_sp is not None:
                 cx_c, cy_c = cam_sp["pct"]
                 mx_p, my_p = mbp_sp["pct"]
-                target_x = round(min(78.0, max(mx_p + 12.0, (mx_p + cx_c) * 0.54)), 2)
-                target_y = round(max(36.0, min(58.0, my_p + 2.5)), 2)
+                target_x = round(min(78.0, max(mx_p + 8.0, (mx_p + cx_c) * 0.54)), 2)
+                target_y = round(max(34.0, min(58.0, (my_p + cy_c) * 0.50)), 2)
                 tgt_xm, tgt_ym = _pct_to_metric_m([target_x, target_y])
                 # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
                 if len(att_outfield) >= 2:
-                    # V5 True Metric 3D Pitch-Grid Zone: L-shaped composite 4-cell pocket hugging the cut-back corridor
                     eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
                     z2_obj = build_metric_pitch_grid_zone(
-                        origin_x_m=max(65.0, min(94.0, tgt_xm - 4.5)),
+                        origin_x_m=max(48.0, min(94.0, tgt_xm - 4.5)),
                         origin_y_m=max(10.0, min(50.0, tgt_ym - 6.0)),
                         grid_cells=[(0, 0), (1, 0), (1, 1), (1, 2)],
                         cell_w_m=4.5,
@@ -1676,23 +1956,56 @@ def map_golden_plate_overlays_to_beat(
                     z2_obj["anchoredPlayerCount"] = len(att_outfield)
                     zones.append(z2_obj)
 
-                # Ball-carrier pure-white pool (Camavinga) + luminous yellow focus disc (Mbappé)
+                # Highlight & tag ALL 3 dilemma actors: (1) carrier, (2) closest defender, (3) free target runner!
                 discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
-                cam_lbl2 = _safe_tag_label(cam_sp.get("name"), attack_team)
-                if cam_lbl2:
-                    tags.append({"id": "cam_tag", "trackId": cam_sp["track_id"], "playerName": cam_sp.get("name"), "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_c, "yPct": cy_c, "label": cam_lbl2, "variant": "player", "appearAtFrame": f_t1 + 3})
-                discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
-                mbp_lbl2 = _safe_tag_label(mbp_sp.get("name"), attack_team)
-                if mbp_lbl2:
-                    tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "playerName": mbp_sp.get("name"), "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "label": mbp_lbl2, "variant": "player", "appearAtFrame": f_t3 + 3})
+                cam_lbl2 = (
+                    _safe_tag_label(cam_sp.get("name"), attack_team)
+                    or _safe_tag_label((causal_context or {}).get("carrier"), attack_team)
+                    or "CARRIER"
+                )
+                tags.append({
+                    "id": "cam_tag",
+                    "trackId": cam_sp["track_id"],
+                    "playerName": cam_sp.get("name") or (causal_context or {}).get("carrier") or "",
+                    "team": cam_sp.get("team"),
+                    "isReferee": False,
+                    "xPct": cx_c,
+                    "yPct": cy_c,
+                    "label": cam_lbl2,
+                    "variant": "player" if cam_lbl2 != "CARRIER" else "callout",
+                    "appearAtFrame": f_t1 + 3,
+                })
 
-                # Dashed white sightline connecting carrier -> unmarked back-post finisher
+                discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
+                mbp_lbl2 = (
+                    _safe_tag_label(mbp_sp.get("name"), attack_team)
+                    or _safe_tag_label((causal_context or {}).get("unmarked_runner"), attack_team)
+                    or "RUNNER"
+                )
+                tags.append({
+                    "id": "mbp_tag",
+                    "trackId": mbp_sp["track_id"],
+                    "playerName": mbp_sp.get("name") or (causal_context or {}).get("unmarked_runner") or "",
+                    "team": mbp_sp.get("team"),
+                    "isReferee": False,
+                    "xPct": mx_p,
+                    "yPct": my_p,
+                    "label": mbp_lbl2,
+                    "variant": "player" if mbp_lbl2 != "RUNNER" else "callout",
+                    "appearAtFrame": f_t3 + 3,
+                })
+
+                # Dashed white sightline connecting carrier -> free target runner
                 webs.append({"id": "cutback_sightline", "pointsPct": [[cx_c, cy_c], [mx_p, my_p]], "variant": "sightline", "dashed": True, "appearAtFrame": f_t2 + 4})
 
-                # Dilemma defender 360° VisionRadar + crimson blind-spot behind him toward Mbappé!
+                # Closest dilemma defender: threat disc + 360° VisionRadar + tag!
                 dilemma_sp = cub_sp or gk_sp
                 if dilemma_sp is not None:
-                    d_lbl = _safe_tag_label(dilemma_sp.get("name"), defend_team)
+                    discs.append({"id": "def_dilemma_disc", "trackId": dilemma_sp["track_id"], "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "variant": "threat", "appearAtFrame": f_t2, "radiusScale": 1.04})
+                    d_lbl = (
+                        _safe_tag_label(dilemma_sp.get("name"), defend_team)
+                        or _safe_tag_label((causal_context or {}).get("beaten_defender"), defend_team)
+                    )
                     face_deg = _bearing_deg(dilemma_sp["pct"], [cx_c, cy_c])
                     radars.append({
                         "id": "box_dilemma_radar",
@@ -1708,29 +2021,35 @@ def map_golden_plate_overlays_to_beat(
                         "appearAtFrame": f_t2,
                     })
                     if d_lbl:
-                        tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "playerName": dilemma_sp.get("name"), "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
+                        tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "playerName": dilemma_sp.get("name") or (causal_context or {}).get("beaten_defender") or "", "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
                     tags.append({"id": "box_1v1_callout", "xPct": round(min(90.0, dilemma_sp["pct"][0] + 6.5), 2), "yPct": dilemma_sp["pct"][1], "label": "1V1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
 
-                # Sleek pure-white fading-tail cut-back pass arrow + Mbappé arrival arrow
+                # BOTH Dilemma Option Arrows (strictly grounded on carrier's feet!):
+                # Option A: Dashed pass-option arrow to free target runner / cut-back corridor
                 arrows.append({
-                    "id": "cutback_pass_arrow",
+                    "id": "cutback_pass_option_arrow",
                     "fromXPct": cx_c,
                     "fromYPct": cy_c,
-                    "toXPct": target_x,
-                    "toYPct": target_y,
-                    "curveLiftPx": 14,
+                    "toXPct": round(mx_p + (cx_c - mx_p) * 0.14, 2),
+                    "toYPct": round(my_p + (cy_c - my_p) * 0.14, 2),
+                    "curveLiftPx": 16,
+                    "dashed": True,
                     "appearAtFrame": f_t3,
                 })
+                # Option B: Short solid drive/shot arrow toward goal / near post
+                goal_tx = round(min(92.0, cx_c + 10.5), 2)
+                goal_ty = round(max(22.0, cy_c - 11.5), 2)
                 arrows.append({
-                    "id": "mbappe_arrival_arrow",
-                    "fromXPct": mx_p,
-                    "fromYPct": my_p,
-                    "toXPct": round(target_x - 2.0, 2),
-                    "toYPct": target_y,
+                    "id": "carrier_shot_option_arrow",
+                    "fromXPct": cx_c,
+                    "fromYPct": cy_c,
+                    "toXPct": goal_tx,
+                    "toYPct": goal_ty,
                     "curveLiftPx": 0,
+                    "dashed": False,
                     "appearAtFrame": f_t4,
                 })
-                overlay_count += 6
+                overlay_count += 7
                 zx = round(min(76.0, max(46.0, (mx_p + cx_c) * 0.5)), 1)
                 zy = round(min(64.0, max(38.0, (my_p + cy_c) * 0.5)), 1)
                 zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.32}
@@ -1893,8 +2212,8 @@ def map_golden_plate_overlays_to_beat(
                     "appearAtFrame": f_t2,
                 })
 
-        # Ensure EVERY movement arrow starts on an actual tracked player's foot (never empty grass)
-        arrows = _enforce_grounded_arrow_origins(arrows, discs, snap)
+        # Snap EVERY spotlight ring (`discs`) and arrow origin strictly to a tracked player's foot (<= 2.5% dist!)
+        discs, arrows = _enforce_grounded_discs_and_arrows(discs, arrows, snap, max_dist_pct=2.5)
         # Deduplicate overlapping parallel arrows so pockets stay crisp and uncluttered
         arrows = _deduplicate_and_route_arrows(arrows, zones)
 
@@ -2205,9 +2524,24 @@ def validate_golden_plate_render_gate(
 
     total_overlays = 0
     is_v2_broadcast = str(meta.get("engine") or "") == "broadcast_tactical_v2"
+    prev_freeze_src_s: Optional[float] = None
     for raw_idx, seg in enumerate(payload.get("segments") or []):
         dd = seg.get("director_data") or {}
         bid_cur = str(dd.get("beatId") or seg.get("id") or f"seg_{raw_idx}")
+
+        # Hard Monotonic Video Continuity Gate: zero backward source-time jump between a freeze and the following live beat!
+        btype_cur = str(dd.get("beatType") or "")
+        role_cur = str(dd.get("beatRole") or "")
+        if btype_cur == "freeze" and dd.get("freezeSourceSec") is not None:
+            prev_freeze_src_s = float(dd["freezeSourceSec"])
+        elif btype_cur == "live" and role_cur not in ("paradox_hook", "stats_proof_outro"):
+            if prev_freeze_src_s is not None and dd.get("sourceStartSec") is not None:
+                src_s = float(dd["sourceStartSec"])
+                if src_s < prev_freeze_src_s - 0.05:
+                    errors.append(
+                        f"ContinuityGate failed: {bid_cur} sourceStartSec={src_s:.3f}s < "
+                        f"prev freezeSourceSec={prev_freeze_src_s:.3f}s (backward rewind of {prev_freeze_src_s - src_s:.2f}s!)"
+                    )
 
         # Per-beat TTS check (Gate a)
         beat_tts = str(dd.get("ttsEngine") or "").strip().lower()
@@ -2622,7 +2956,8 @@ def build_golden_plate_proof_payload(
             prev_was_climax = False
         cursor_s += intro_dur_exact
 
-    # 2) Chronological 1.0x Real-Time Beats with Audio-First Freeze Sizing, Event-Anchored Live TTS & Zero Dead Air
+    # 2) Chronological 1.0x Real-Time Beats with Monotonic Video Continuity, Audio-First Freeze Sizing & Zero Dead Air
+    last_freeze_source_s: Optional[float] = None
     for bi, beat in enumerate(raw_beats):
         seg_idx += 1
         bid = str(beat["beat_id"])
@@ -2650,6 +2985,7 @@ def build_golden_plate_proof_payload(
         causal_ctx = beat.get("causal_context") if isinstance(beat.get("causal_context"), dict) else None
         freeze_snap: Optional[List[Dict[str, Any]]] = None
         cap_lift_px: int = 0
+        cap_lift_windows: List[Dict[str, Any]] = []
         audio_start_local_s = 0.0
         verb_align_info: Dict[str, Any] = {}
         effective_tts_dur_s = aud_sec
@@ -2664,6 +3000,9 @@ def build_golden_plate_proof_payload(
         freeze_homog_err_deg: Optional[float] = None
         fz_bgr: Optional[np.ndarray] = None
         team_kit_map_fz: Dict[str, str] = {}
+        beat_freeze_source_s: Optional[float] = None
+        beat_source_start_s: Optional[float] = None
+        beat_source_end_s: Optional[float] = None
         if btype == "freeze":
             fallback_fz = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
             f_dur, audio_start_local_s = compute_audio_first_beat_duration("freeze", aud_sec, fallback_fz, max_dur_s=7.0)
@@ -2682,12 +3021,16 @@ def build_golden_plate_proof_payload(
             cutout_name = f"{asset_prefix}{bid}_fg_cutout.png"
             freeze_url = f"{asset_base_url}/frames/{freeze_name}"
             clean_fz_s = float(beat.get("freeze_at_s", p_start))
+            if last_freeze_source_s is not None and clean_fz_s < last_freeze_source_s:
+                clean_fz_s = last_freeze_source_s
             t_pr_cap = (float(causal_ctx["t_pass_release_s"]) + 0.50) if (causal_ctx and causal_ctx.get("t_pass_release_s") is not None) else None
             if extract_media and vid_p.is_file():
                 clean_fz_s = _find_clean_freeze_sec(vid_p, clean_fz_s, max_target_s=t_pr_cap)
+                if last_freeze_source_s is not None and clean_fz_s < last_freeze_source_s:
+                    clean_fz_s = last_freeze_source_s
                 _extract_sharp_freeze_jpg(vid_p, int(round(clean_fz_s * src_fps)), assets_frames / freeze_name, window=3)
-                cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=124)
-                # V5 Glitch Fix: never emit flickering bottom black mask rectangle during freeze exit
+                cap_lift_px = detect_bottom_banner_lift_px(assets_frames / freeze_name, lift_px=148)
+                cap_lift_windows = detect_bottom_banner_lift_windows(assets_frames / freeze_name, lift_px=148)
                 freeze_bottom_mask = False
                 fz_bgr = cv2.imread(str(assets_frames / freeze_name))
                 if fz_bgr is not None:
@@ -2708,6 +3051,8 @@ def build_golden_plate_proof_payload(
                         "horiz_angle_err_deg": geom_fz.get("horiz_angle_err_deg"),
                         "line_counts": geom_fz.get("line_counts"),
                     }
+            beat_freeze_source_s = round(clean_fz_s, 3)
+            last_freeze_source_s = clean_fz_s
             raw_snap_for_kit = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
             if fz_bgr is not None and raw_snap_for_kit:
                 team_kit_map_fz = infer_team_kit_lightness_map(fz_bgr, raw_snap_for_kit)
@@ -2722,6 +3067,16 @@ def build_golden_plate_proof_payload(
                 team_kit_map=team_kit_map_fz,
                 audit_events=kit_audit_events,
             )
+            if fz_bgr is not None and extract_media:
+                freeze_snap = _snap_freeze_snapshot_to_frame_detections(
+                    frame_bgr=fz_bgr,
+                    freeze_snap=freeze_snap,
+                    team_kit_map=team_kit_map_fz,
+                    attack_team=att_team,
+                    defend_team=def_team,
+                    src_w=src_w,
+                    src_h=src_h,
+                )
             # Resolve visible ball screen-% at freeze time (for grounded arrow origin)
             if isinstance(timeline_data, dict):
                 kfs_tl = timeline_data.get("keyframes_1hz") or []
@@ -2753,6 +3108,15 @@ def build_golden_plate_proof_payload(
             video_url = None
             audio_name = f"{asset_prefix}{bid}.wav"
         else:
+            # Strict Monotonic Video Continuity: live beat MUST resume at or after the previous freeze's exact source frame!
+            if last_freeze_source_s is not None and p_start < last_freeze_source_s:
+                logger.info(
+                    "[Continuity] Clamping %s source start %.3fs -> %.3fs to match previous freeze (zero backward rewind!)",
+                    bid,
+                    p_start,
+                    last_freeze_source_s,
+                )
+                p_start = last_freeze_source_s
             raw_span = max(1.0, p_end - p_start)
             eff_rate = max(0.90, min(1.05, p_rate))
             dur_s = raw_span / eff_rate
@@ -2837,7 +3201,10 @@ def build_golden_plate_proof_payload(
             if extract_media and vid_p.is_file():
                 _extract_speed_ramped_subclip(vid_p, p_start, raw_span, (seg_f / float(fps)) + 0.15, p_rate, assets_clips / clip_name, fps=int(fps))
                 _clean_topleft_black_box_clip(assets_clips / clip_name)
-                cap_lift_px = detect_bottom_banner_lift_px(assets_clips / clip_name, lift_px=124)
+                cap_lift_px = detect_bottom_banner_lift_px(assets_clips / clip_name, lift_px=148)
+                cap_lift_windows = detect_bottom_banner_lift_windows(assets_clips / clip_name, lift_px=148)
+            beat_source_start_s = round(p_start, 3)
+            beat_source_end_s = round(p_start + raw_span, 3)
             audio_name = f"{asset_prefix}{bid}.wav"
             if p_start <= t_climax_s <= p_end:
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
@@ -3006,7 +3373,10 @@ def build_golden_plate_proof_payload(
                 if g_off_ms >= 920:
                     beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
                 beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
-                beat_sfx.append({"sfx_key": "crowd_swell", "time_ms": max(0, g_off_ms + 40), "beat_id": bid})
+                # Delay climax crowd-roar swell by >= 120ms after the final spoken syllable so it NEVER crowds the final word!
+                spoken_end_ms = int(round(effective_tts_dur_s * 1000.0))
+                crowd_ms = max(0, g_off_ms + 40, spoken_end_ms + 120)
+                beat_sfx.append({"sfx_key": "crowd_swell", "time_ms": crowd_ms, "beat_id": bid})
             try:
                 from vision_pipeline.audio_mastering import master_audio_wav
                 master_audio_wav(
@@ -3120,6 +3490,10 @@ def build_golden_plate_proof_payload(
             "chapterBannerPosition": "top-center",
             "chapterBannerDurationSec": 2.2,
             "captionBottomOffsetPx": int(cap_lift_px),
+            "captionLiftWindows": cap_lift_windows,
+            "freezeSourceSec": beat_freeze_source_s,
+            "sourceStartSec": beat_source_start_s,
+            "sourceEndSec": beat_source_end_s,
             "backdropDimOpacity": ov["backdropDimOpacity"],
         }
         segments.append({

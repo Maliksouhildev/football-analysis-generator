@@ -200,9 +200,9 @@ class TestAuditGatesG1toG7(unittest.TestCase):
         tts = apply_pronunciation_overrides("Tied 1-1: Kylian Mbappé, Arda Güler, Eduardo Camavinga, Pau Cubarsí for Real Madrid.", lexicon=lex)
         self.assertIn("one-one", tts)
         self.assertIn("Kill-ee-an", tts)
-        self.assertIn("Em-bah-pay", tts)
+        self.assertIn("Mbah-pay", tts)
         self.assertIn("Ar-dah", tts)
-        self.assertIn("Kah-mah-vin-gah", tts)
+        self.assertIn("Kah-mah-ving-gah", tts)
         self.assertIn("Koo-bar-see", tts)
         self.assertIn("Reh-al Mah-drid", tts)
 

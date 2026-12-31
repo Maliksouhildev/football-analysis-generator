@@ -78,6 +78,7 @@ export interface DkTacticalArrowSpec {
   toXPct: number;
   toYPct: number;
   curveLiftPx?: number;
+  dashed?: boolean;
   appearAtFrame?: number;
   label?: string;
 }
@@ -644,27 +645,31 @@ export const TacticalArrow: React.FC<{
           opacity={n.alpha * 0.92}
         />
       ))}
-      {/* Subtle white glow underlay along solid shaft */}
+      {/* Subtle white glow underlay along shaft */}
       {shaftD && (
         <path
           d={shaftD}
           fill="none"
           stroke={DK_COLORS.white}
-          strokeWidth={7.5}
+          strokeWidth={spec.dashed ? 6.2 : 7.5}
           strokeOpacity={0.28}
           strokeLinecap="round"
+          strokeDasharray={spec.dashed ? '12 9' : undefined}
+          strokeDashoffset={spec.dashed ? -(localF * 1.1) : undefined}
           filter={`url(#dk-glow-white-${uid})`}
         />
       )}
-      {/* Pure crisp white solid shaft */}
+      {/* Pure crisp white shaft (dashed for pass options, solid for drive/shot lanes) */}
       {shaftD && (
         <path
           d={shaftD}
           fill="none"
           stroke={DK_COLORS.white}
-          strokeWidth={3.1}
+          strokeWidth={spec.dashed ? 2.7 : 3.1}
           strokeOpacity={0.96}
           strokeLinecap="round"
+          strokeDasharray={spec.dashed ? '12 9' : undefined}
+          strokeDashoffset={spec.dashed ? -(localF * 1.1) : undefined}
         />
       )}
       {/* Sharp compact pure-white arrowhead */}

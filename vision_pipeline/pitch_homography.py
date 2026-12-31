@@ -134,7 +134,7 @@ def _fit_vertical_vanishing_slope_model(
     valid = [
         (float(xb), float(al), max(1.0, float(wt)))
         for xb, al, wt in obs
-        if abs(float(al)) <= 1.45
+        if abs(float(al)) <= 2.45
     ]
     if len(valid) < 2:
         return None
@@ -142,11 +142,11 @@ def _fit_vertical_vanishing_slope_model(
     h_p = max(10.0, float(h_pitch))
     a_prior = 0.24 / h_p
     a_min = 0.04 / h_p
-    a_max = 0.55 / h_p
+    a_max = 0.65 / h_p
 
     # Trim extreme angular outliers via weighted median before RANSAC
     med_al = _weighted_median([v[1] for v in valid], [v[2] for v in valid])
-    filtered = [v for v in valid if abs(v[1] - med_al) <= 0.65]
+    filtered = [v for v in valid if abs(v[1] - med_al) <= 0.75]
     if len(filtered) < 2:
         filtered = valid
 
@@ -197,10 +197,10 @@ def _fit_vertical_vanishing_slope_model(
             else:
                 a_fit, b_fit = best_ab
 
-    # Clamp center-frame slant safely within ±50 deg (|alpha(w/2)| <= 1.20)
+    # Clamp center-frame slant safely within ±65 deg (|alpha(w/2)| <= 2.15) to support steep penalty-box camera angles
     center_alpha = a_fit * (0.5 * float(w)) + b_fit
-    if abs(center_alpha) > 1.20:
-        clamped_c = max(-1.20, min(1.20, center_alpha))
+    if abs(center_alpha) > 2.15:
+        clamped_c = max(-2.15, min(2.15, center_alpha))
         b_fit = clamped_c - a_fit * (0.5 * float(w))
 
     v_x = -b_fit / max(1e-9, a_fit)
@@ -548,22 +548,22 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray, max_angle_err_deg: f
                 continue
 
             ang = abs(math.degrees(math.atan2(dy, dx)))
-            if ang <= 15.0 or ang >= 165.0:
+            if ang <= 18.0 or ang >= 162.0:
                 if x2 < x1:
                     x1, y1, x2, y2 = x2, y2, x1, y1
                     dx, dy = x2 - x1, y2 - y1
                 if abs(dx) > 12.0:
                     slope = dy / dx
-                    if abs(slope) <= 0.22:
+                    if abs(slope) <= 0.32:
                         horiz_obs.append((xmid, ymid, slope, length))
                         horiz_ys.append(ymid)
-            elif 32.0 <= ang <= 148.0:
+            elif 20.0 <= ang <= 160.0:
                 if y2 < y1:
                     x1, y1, x2, y2 = x2, y2, x1, y1
                     dx, dy = x2 - x1, y2 - y1
-                if dy > 14.0:
+                if dy > 12.0:
                     alpha = dx / dy
-                    if abs(alpha) <= 1.40:
+                    if abs(alpha) <= 2.45:
                         x_bot_i = x1 + alpha * (y_bot - y1)
                         vert_obs.append((xmid, ymid, x_bot_i, alpha, length))
                         vert_xs.append(xmid)
@@ -613,13 +613,13 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray, max_angle_err_deg: f
             if den_h > 1e-3:
                 c_h = float(np.sum(wa * (ya - ym_h) * (sa - sm_h)) / den_h)
                 d_h = sm_h - c_h * ym_h
-                m_top = max(-0.15, min(0.15, c_h * y_top + d_h))
-                m_bot = max(-0.15, min(0.15, c_h * y_bot + d_h))
+                m_top = max(-0.28, min(0.28, c_h * y_top + d_h))
+                m_bot = max(-0.28, min(0.28, c_h * y_bot + d_h))
             else:
-                m_top = max(-0.15, min(0.15, sm_h))
+                m_top = max(-0.28, min(0.28, sm_h))
                 m_bot = m_top
         elif sum(o[3] for o in horiz_inliers) >= 0.06 * w:
-            m_obs = max(-0.15, min(0.15, _weighted_median([o[2] for o in horiz_inliers], [o[3] for o in horiz_inliers])))
+            m_obs = max(-0.28, min(0.28, _weighted_median([o[2] for o in horiz_inliers], [o[3] for o in horiz_inliers])))
             y_avg = float(np.mean(h_ys))
             if y_avg <= y_top + 0.45 * h_pitch:
                 m_top = m_obs
@@ -694,16 +694,18 @@ def detect_pitch_geometry_from_frame(frame_bgr: np.ndarray, max_angle_err_deg: f
 
     if vp_fit is not None:
         a_vp, b_vp, (vp_x, dy_vp) = vp_fit
-        y_bl = max(y_top + 0.25 * h_pitch, min(float(h) * 0.99, y_bot - m_bot * (0.5 * float(w))))
-        y_br = max(y_top + 0.25 * h_pitch, min(float(h) * 0.99, y_bot + m_bot * (0.5 * float(w))))
-        alpha_l = a_vp * 0.0 + b_vp
-        alpha_r = a_vp * float(w) + b_vp
+        vp_y = y_bot - dy_vp
+        y_bl = max(y_top + 0.25 * h_pitch, min(float(h) * 1.18, y_bot - m_bot * (0.5 * float(w))))
+        y_br = max(y_top + 0.25 * h_pitch, min(float(h) * 1.18, y_bot + m_bot * (0.5 * float(w))))
+        # Exact projective rays through V_y = (vp_x, vp_y) from tilted bottom corners BL=(0, y_bl) and BR=(w, y_br)
+        alpha_l = (0.0 - vp_x) / max(30.0, y_bl - vp_y)
+        alpha_r = (float(w) - vp_x) / max(30.0, y_br - vp_y)
 
-        # Intersect left & right vanishing rays (to V_y) with top touchline ray (to V_x)
-        t_l = ((y_bl - y_top) - m_top * (0.0 - 0.5 * float(w))) / max(0.35, 1.0 - m_top * alpha_l)
-        t_r = ((y_br - y_top) - m_top * (float(w) - 0.5 * float(w))) / max(0.35, 1.0 - m_top * alpha_r)
-        t_l = max(0.25 * h_pitch, min(1.8 * h_pitch, t_l))
-        t_r = max(0.25 * h_pitch, min(1.8 * h_pitch, t_r))
+        # Intersect exact left & right vanishing rays (to V_y) with top touchline ray y = y_top + m_top * (x - w/2) (to V_x)
+        t_l = ((y_bl - y_top) - m_top * (0.0 - 0.5 * float(w))) / max(0.25, 1.0 - m_top * alpha_l)
+        t_r = ((y_br - y_top) - m_top * (float(w) - 0.5 * float(w))) / max(0.25, 1.0 - m_top * alpha_r)
+        t_l = max(0.20 * h_pitch, min(2.4 * h_pitch, t_l))
+        t_r = max(0.20 * h_pitch, min(2.4 * h_pitch, t_r))
 
         x_tl = 0.0 - alpha_l * t_l
         y_tl = y_bl - t_l
