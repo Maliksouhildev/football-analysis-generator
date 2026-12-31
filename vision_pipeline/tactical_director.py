@@ -214,11 +214,13 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"allows?|"
     r"opening|"
     r"pulling|"
+    r"drawing|"
     r"dragging|"
     r"stretching|"
     r"carving|"
     r"splitting|"
-    r"unlocking|"
+    r"unlock(?:s|ing)?|"
+    r"bypass(?:es|ing)?|"
     r"opens?|"
     r"since|"
     r"meaning|"
@@ -763,6 +765,70 @@ def find_stiff_jargon_violations(text: str) -> List[str]:
     return hits
 
 
+_BANNED_PLACEHOLDER_ROLE_PATTERNS = [
+    re.compile(r"\bthe\s+carrier\b", re.I),
+    re.compile(r"\bthe\s+runner\b", re.I),
+    re.compile(r"\bCARRIER\b"),
+    re.compile(r"\bRUNNER\b"),
+    re.compile(r"\b1V1\b"),
+]
+
+
+def find_placeholder_role_violations(text: str) -> List[str]:
+    """
+    Factual Grounding Gate: bans robotic placeholder labels ('the carrier', 'the runner',
+    'CARRIER', 'RUNNER', '1V1') in narration or pill labels. Use real player names or
+    natural football phrasing ('Barcelona's midfielder', 'the winger', 'the full-back').
+    """
+    hits: List[str] = []
+    for pat in _BANNED_PLACEHOLDER_ROLE_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+_TURNOVER_CLAIM_PATTERNS = [
+    re.compile(r"\bturnover\b", re.I),
+    re.compile(r"\bsteal(?:s|ing)?\b", re.I),
+    re.compile(r"\bwins?\s+(?:the\s+)?(?:ball|possession)\s+back\b", re.I),
+    re.compile(r"\blos(?:e|es|ing)\s+possession\b", re.I),
+    re.compile(r"\bgives?\s+(?:it|the\s+ball)\s+away\b", re.I),
+    re.compile(r"\bcounter[-\s]?attack(?:s|ing)?\b", re.I),
+    re.compile(r"\bloose\s+(?:midfield\s+)?pass\s+hands\b", re.I),
+    re.compile(r"\brecover(?:y|ies|s|ing)\s+(?:the\s+ball|possession)\b", re.I),
+]
+
+
+def find_turnover_hallucination_violations(text: str, had_turnover: Optional[bool]) -> List[str]:
+    """When `had_turnover is False`, flags any hallucinated turnover / steal / counter-attack claim."""
+    if had_turnover is not False:
+        return []
+    hits: List[str] = []
+    for pat in _TURNOVER_CLAIM_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
+_MIDFIELD_START_CONTRADICTION_PATTERNS = [
+    re.compile(r"\bacross\s+the\s+center\s+circle\b", re.I),
+    re.compile(r"\bin\s+the\s+center\s+circle\b", re.I),
+    re.compile(r"\bacross\s+midfield\b", re.I),
+    re.compile(r"\bthrough\s+midfield\b", re.I),
+]
+
+
+def find_start_zone_contradictions(text: str, start_zone: Optional[str]) -> List[str]:
+    """When the sequence actually starts inside `own_penalty_box`, flags claiming it starts across midfield/center circle."""
+    if str(start_zone or "").strip().lower() != "own_penalty_box":
+        return []
+    hits: List[str] = []
+    for pat in _MIDFIELD_START_CONTRADICTION_PATTERNS:
+        for m in pat.finditer(str(text or "")):
+            hits.append(m.group(0))
+    return hits
+
+
 def _all_narrated_text_from_beats(beats: Sequence[Dict[str, Any]]) -> str:
     chunks: List[str] = []
     for b in (beats or []):
@@ -1022,7 +1088,9 @@ def validate_golden_plate_director_script(
     errs: List[str] = []
     t_climax = float(script.get("climax_event_sec", script.get("t_climax_s", 20.0)))
     schema_ver = str(script.get("schema_version") or "")
-    enforce_why = bool(strict_why_gate) if strict_why_gate is not None else (schema_ver.startswith("4.2") or schema_ver.startswith("4.3"))
+    enforce_why = bool(strict_why_gate) if strict_why_gate is not None else (schema_ver.startswith("4.2") or schema_ver.startswith("4.3") or schema_ver.startswith("4.4"))
+    enforce_factual = schema_ver.startswith("4.4") or bool(strict_storyteller_gate)
+    had_turnover_flag = script.get("had_turnover")
     is_goal_script = bool(script.get("is_goal", str(script.get("action_type") or "goal").lower() == "goal"))
     beats = list(script.get("beats") or [])
     if not beats:
@@ -1066,6 +1134,13 @@ def validate_golden_plate_director_script(
         emo_hits = find_emotional_or_fake_complexity_violations(nt)
         if emo_hits:
             errs.append(f"{bid}: emotional_or_fake_complexity={emo_hits}")
+        tv_hits = find_turnover_hallucination_violations(nt, had_turnover_flag)
+        if tv_hits:
+            errs.append(f"{bid}: turnover_hallucination_when_had_turnover_false={tv_hits}")
+        if enforce_factual:
+            ph_hits = find_placeholder_role_violations(nt)
+            if ph_hits:
+                errs.append(f"{bid}: placeholder_role_banned={ph_hits}")
         if enforce_why:
             b_dur_v = float(b.get("freeze_duration_s", 5.0)) if btype == "freeze" else max(0.0, p_end - p_start)
             needs_why_v = (btype == "freeze") or (b_dur_v >= 6.0)
@@ -4534,6 +4609,7 @@ def generate_golden_plate_director_script(
     is_goal: Optional[bool] = None,
     match_minute: Optional[int] = None,
     headline_override: Optional[str] = None,
+    vlm_identified_players: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Universal Golden-Plate `1.0x` Real-Time Tactical Director (supports BOTH goals and non-goal sequences):
@@ -4651,6 +4727,22 @@ def generate_golden_plate_director_script(
                     continue
                 if tid >= 0 and tid not in verified_players_map:
                     verified_players_map[tid] = ip
+
+    # Inject VLM freeze-frame identified roster players (real names verified against active squad!)
+    for vp_vlm in (vlm_identified_players or []):
+        if not isinstance(vp_vlm, dict) or not vp_vlm.get("name"):
+            continue
+        tid_v = int(vp_vlm.get("track_id", -1))
+        ok_r_v, _ = is_player_in_roster_allowlist(vp_vlm.get("name"), vp_vlm.get("team"), roster_allowlist)
+        if not ok_r_v or _normalize_ascii(vp_vlm.get("name")) in out_of_roster_norm:
+            continue
+        if tid_v >= 0:
+            verified_players_map[tid_v] = {
+                "track_id": tid_v,
+                "name": str(vp_vlm["name"]).strip(),
+                "team": str(vp_vlm.get("team") or "").strip().upper(),
+            }
+            out_of_roster_tids.discard(tid_v)
 
     # Bind decisive assister track (e.g., Eduardo Camavinga #6 driving right box during 86:49–86:52)
     # when Pass 2B abstained — strictly excluding GK tracks and already-verified teammates!
@@ -4844,29 +4936,47 @@ def generate_golden_plate_director_script(
                 t_climax_s = float(vlm_climax_val)
             f1_vlm = float(eff_vlm_anchors["freeze_1_sec"])
             f2_vlm = float(eff_vlm_anchors["freeze_2_sec"])
+            vlm_pat = str(eff_vlm_anchors.get("actual_tactical_pattern") or ("high_line_break" if eff_is_goal else "press_resistant_buildup")).strip().lower()
+            vlm_had_tv = eff_vlm_anchors.get("had_turnover")
+            vlm_start_zone = str(eff_vlm_anchors.get("start_zone") or "midfield").strip().lower()
+            vlm_atk_dir = str(eff_vlm_anchors.get("attack_direction") or "left_to_right").strip().lower()
+            f1_phase = "throughball_splits_high_line" if vlm_pat in ("high_line_break", "box_cutback") else "factual_tactical_freeze"
+            f2_phase = "box_1v1_cutback_lane" if vlm_pat == "box_cutback" else "factual_tactical_freeze"
             chosen_freezes = [
                 {
-                    "archetype_id": "LINE_BREAKING_PASS",
+                    "archetype_id": "LINE_BREAKING_PASS" if vlm_pat in ("high_line_break", "line_breaking_carry", "switch_of_play") else "BUILD_UP_PROGRESSION",
                     "peak_t_s": round(f1_vlm, 2),
                     "confidence": 96,
                     "metrics": {"source": eff_vlm_anchors.get("source", "vlm_event_anchors"), "t_pass_release_s": round(f1_vlm, 2)},
                     "involved_players": verified_players[:4],
                     "causal_context": {
-                        "phase": "throughball_splits_high_line",
+                        "phase": f1_phase,
                         "t_pass_release_s": round(f1_vlm, 2),
-                        "t_turnover_s": float(eff_vlm_anchors.get("turnover_sec") or 0.0),
+                        "t_turnover_s": float(eff_vlm_anchors.get("turnover_sec") or 0.0) if (vlm_had_tv is not False) else 0.0,
+                        "had_turnover": vlm_had_tv,
+                        "start_zone": vlm_start_zone,
+                        "actual_tactical_pattern": vlm_pat,
+                        "attack_direction": vlm_atk_dir,
+                        "freeze_truth": str(eff_vlm_anchors.get("freeze_1_truth") or "").strip(),
+                        "zone_label": eff_vlm_anchors.get("freeze_1_zone_label"),
                         "possession_team_at_start": eff_vlm_anchors.get("possession_team_at_start"),
                     },
                 },
                 {
-                    "archetype_id": "CUT_BACK_ISOLATION",
+                    "archetype_id": "CUT_BACK_ISOLATION" if vlm_pat == "box_cutback" else "PROGRESSIVE_ENTRY",
                     "peak_t_s": round(f2_vlm, 2),
                     "confidence": 96,
                     "metrics": {"source": eff_vlm_anchors.get("source", "vlm_event_anchors")},
                     "involved_players": verified_players[:4],
                     "causal_context": {
-                        "phase": "box_1v1_cutback_lane",
-                        "unmarked_runner": (resolved_climax_scorer or {}).get("name"),
+                        "phase": f2_phase,
+                        "unmarked_runner": (resolved_climax_scorer or {}).get("name") if eff_is_goal else None,
+                        "had_turnover": vlm_had_tv,
+                        "start_zone": vlm_start_zone,
+                        "actual_tactical_pattern": vlm_pat,
+                        "attack_direction": vlm_atk_dir,
+                        "freeze_truth": str(eff_vlm_anchors.get("freeze_2_truth") or "").strip(),
+                        "zone_label": eff_vlm_anchors.get("freeze_2_zone_label"),
                     },
                 },
             ]
@@ -4907,39 +5017,68 @@ def generate_golden_plate_director_script(
     # gp_01_live_buildup splits cleanly into pre_event [0 .. t_turnover - 0.5] and
     # event_action [t_turnover - 0.3 .. f1_s] (eliminating 8s early desync & 5.5s dead silence!).
     match_ctx = gp.get("match_context") if isinstance(gp.get("match_context"), dict) else {}
+    vlm_had_turnover: Optional[bool] = (
+        bool(eff_vlm_anchors["had_turnover"])
+        if (isinstance(eff_vlm_anchors, dict) and eff_vlm_anchors.get("had_turnover") is not None)
+        else None
+    )
+    vlm_start_zone: str = str((eff_vlm_anchors or {}).get("start_zone") or "midfield").strip().lower()
+    vlm_pattern: str = str(
+        (eff_vlm_anchors or {}).get("actual_tactical_pattern")
+        or ("high_line_break" if eff_is_goal else "press_resistant_buildup")
+    ).strip().lower()
+    vlm_attack_dir: str = str((eff_vlm_anchors or {}).get("attack_direction") or "left_to_right").strip().lower()
+    vlm_f1_truth: str = str((eff_vlm_anchors or {}).get("freeze_1_truth") or "").strip()
+    vlm_f2_truth: str = str((eff_vlm_anchors or {}).get("freeze_2_truth") or "").strip()
+    sb_clock_vlm: Optional[Dict[str, Any]] = (
+        eff_vlm_anchors.get("scoreboard_clock")
+        if isinstance((eff_vlm_anchors or {}).get("scoreboard_clock"), dict)
+        else None
+    )
+    # Lock match_minute to the real on-screen broadcast scoreboard clock when available!
+    if isinstance(sb_clock_vlm, dict) and sb_clock_vlm.get("match_minute") is not None:
+        match_minute = int(sb_clock_vlm["match_minute"])
+    elif isinstance(eff_vlm_anchors, dict) and eff_vlm_anchors.get("match_minute") is not None:
+        match_minute = int(eff_vlm_anchors["match_minute"])
+    if isinstance(sb_clock_vlm, dict) and sb_clock_vlm.get("scoreline"):
+        match_ctx = dict(match_ctx)
+        match_ctx["scoreline"] = str(sb_clock_vlm["scoreline"])
+        match_ctx["minute"] = int(match_minute) if match_minute is not None else match_ctx.get("minute")
+
     t_turnover_s: Optional[float] = None
-    # Prefer VLM visually verified turnover_sec when present
-    if chosen_freezes and isinstance((chosen_freezes[0].get("causal_context") or {}).get("t_turnover_s"), (int, float)):
-        _vlm_tv = float(chosen_freezes[0]["causal_context"]["t_turnover_s"])
-        if 1.5 <= _vlm_tv <= f1_s - 1.5:
-            t_turnover_s = round(_vlm_tv, 2)
-    att_short_u = str(gp.get("attack_team") or "").upper()
-    for ev_w in (ws_chain.get("events") or []):
-        ev_t = str(ev_w.get("type") or "")
-        ev_tr = float(ev_w.get("t_rel_s", -1.0))
-        if (
-            ev_t in ("BallRecovery", "Interception", "Tackle", "Dispossessed")
-            and (not att_short_u or str(ev_w.get("team") or "").upper() == att_short_u)
-            and 3.0 <= ev_tr <= f1_s - 2.2
-        ):
-            t_turnover_s = round(ev_tr, 2)
-            break
-    if t_turnover_s is None and isinstance(match_ctx.get("turnover_cause"), dict):
-        tc_clk = str(match_ctx["turnover_cause"].get("clock") or "")
-        if ":" in tc_clk and clock_range and clock_range.get("start_sec") is not None:
-            try:
-                mm, ss = tc_clk.split(":", 1)
-                t_tc_rel = (int(mm) * 60 + int(ss)) - float(clock_range["start_sec"]) + float(baseline_offset_s)
-                if 3.0 <= t_tc_rel <= f1_s - 2.2:
-                    t_turnover_s = round(t_tc_rel, 2)
-            except Exception:
-                pass
-    if t_turnover_s is None and f1_s >= 10.0:
-        # Universal midpoint split when no explicit turnover timestamp exists in a long live build-up
-        t_turnover_s = round(f1_s * 0.58, 2)
+    if vlm_had_turnover is not False:
+        # Prefer VLM visually verified turnover_sec when present
+        if chosen_freezes and isinstance((chosen_freezes[0].get("causal_context") or {}).get("t_turnover_s"), (int, float)):
+            _vlm_tv = float(chosen_freezes[0]["causal_context"]["t_turnover_s"])
+            if 1.5 <= _vlm_tv <= f1_s - 1.5:
+                t_turnover_s = round(_vlm_tv, 2)
+        att_short_u = str(gp.get("attack_team") or "").upper()
+        for ev_w in (ws_chain.get("events") or []):
+            ev_t = str(ev_w.get("type") or "")
+            ev_tr = float(ev_w.get("t_rel_s", -1.0))
+            if (
+                ev_t in ("BallRecovery", "Interception", "Tackle", "Dispossessed")
+                and (not att_short_u or str(ev_w.get("team") or "").upper() == att_short_u)
+                and 3.0 <= ev_tr <= f1_s - 2.2
+            ):
+                t_turnover_s = round(ev_tr, 2)
+                break
+        if t_turnover_s is None and isinstance(match_ctx.get("turnover_cause"), dict):
+            tc_clk = str(match_ctx["turnover_cause"].get("clock") or "")
+            if ":" in tc_clk and clock_range and clock_range.get("start_sec") is not None:
+                try:
+                    mm, ss = tc_clk.split(":", 1)
+                    t_tc_rel = (int(mm) * 60 + int(ss)) - float(clock_range["start_sec"]) + float(baseline_offset_s)
+                    if 3.0 <= t_tc_rel <= f1_s - 2.2:
+                        t_turnover_s = round(t_tc_rel, 2)
+                except Exception:
+                    pass
+        if t_turnover_s is None and f1_s >= 10.0:
+            # Universal midpoint split when no explicit turnover timestamp exists in a long live build-up
+            t_turnover_s = round(f1_s * 0.58, 2)
 
     buildup_sub_specs: List[Dict[str, Any]] = []
-    if f1_s >= 8.0 and t_turnover_s is not None and 3.0 <= t_turnover_s <= f1_s - 2.2:
+    if f1_s >= 8.0 and (t_turnover_s is not None and 3.0 <= t_turnover_s <= f1_s - 2.2):
         pre_end_s = round(max(2.5, t_turnover_s - 0.5), 2)
         ev_start_s = round(max(pre_end_s + 0.1, t_turnover_s - 0.3), 2)
         buildup_sub_specs = [
@@ -4958,6 +5097,27 @@ def generate_golden_plate_director_script(
                 "end_s": round(f1_s, 2),
                 "event_anchor_s": round(t_turnover_s, 2),
                 "max_words": compute_max_words_for_duration(max(1.5, f1_s - ev_start_s), wps=2.35),
+            },
+        ]
+    elif f1_s >= 8.0 and vlm_had_turnover is False:
+        # Continuous build-up WITHOUT a turnover: split smoothly into opening build-up + forward progression!
+        mid_s = round(f1_s * 0.52, 2)
+        buildup_sub_specs = [
+            {
+                "sub_id": "gp_01_sub1_pre_event",
+                "role": "opening_buildup_from_start_zone",
+                "start_s": 0.0,
+                "end_s": round(mid_s - 0.25, 2),
+                "event_anchor_s": 0.0,
+                "max_words": compute_max_words_for_duration(mid_s - 0.25, wps=2.35),
+            },
+            {
+                "sub_id": "gp_01_sub2_event_action",
+                "role": "continuous_buildup_progression",
+                "start_s": round(mid_s, 2),
+                "end_s": round(f1_s, 2),
+                "event_anchor_s": round(mid_s + 0.4, 2),
+                "max_words": compute_max_words_for_duration(max(1.5, f1_s - mid_s), wps=2.35),
             },
         ]
 
@@ -4998,6 +5158,7 @@ def generate_golden_plate_director_script(
             return []
         p1_end = round(max(1.2, g_loc - 1.5), 2)
         p2_start = round(max(p1_end + 0.15, g_loc - 1.2), 2)
+        p2_end = round(min(c_span, max(p2_start + 1.8, g_loc + 2.6)), 2)
         return [
             {
                 "sub_id": "gp_05_sub1_approach",
@@ -5011,9 +5172,9 @@ def generate_golden_plate_director_script(
                 "sub_id": "gp_05_sub2_finish",
                 "role": "climax_goal_finish",
                 "start_s": p2_start,
-                "end_s": round(c_span, 2),
+                "end_s": p2_end,
                 "event_anchor_s": round(g_loc, 2),
-                "max_words": compute_max_words_for_duration(max(1.5, c_span - p2_start), wps=2.35),
+                "max_words": compute_max_words_for_duration(max(1.5, p2_end - p2_start), wps=2.35),
             },
         ]
 
@@ -5098,6 +5259,17 @@ def generate_golden_plate_director_script(
         "defend_team": gp.get("defend_team"),
         "t_climax_s": round(t_climax_s, 2),
         "t_turnover_s": t_turnover_s,
+        "factual_play_ground_truth": {
+            "match_minute": int(match_minute) if match_minute is not None else match_ctx.get("minute"),
+            "start_clock_mmss": (sb_clock_vlm or {}).get("start_clock_mmss"),
+            "scoreline": match_ctx.get("scoreline"),
+            "start_zone": vlm_start_zone,
+            "had_turnover": vlm_had_turnover,
+            "actual_tactical_pattern": vlm_pattern,
+            "attack_direction": vlm_attack_dir,
+            "freeze_1_truth": vlm_f1_truth or None,
+            "freeze_2_truth": vlm_f2_truth or None,
+        },
         "finish_type": finish_type,
         "climax_scorer": resolved_climax_scorer,
         "match_context": {
@@ -5197,31 +5369,53 @@ def generate_golden_plate_director_script(
             f"At `t={t_climax_s:.1f}s`, narrate the real tactical climax ({action_spec['climax_title']}) truthfully.\n"
         )
 
+    buildup_rule_4 = (
+        "4. SUB-BEAT EVENT-ALIGNED SYNC (NO TURNOVER — CONTINUOUS BUILD-UP): `had_turnover == false`! "
+        f"This sequence starts in `{vlm_start_zone}` with continuous possession — NEVER mention a 'turnover', 'steal', 'recovery', or 'counter-attack'!\n"
+        f"   - `gp_01_sub1_pre_event`: describe the ACTUAL opening build-up starting in `{vlm_start_zone}` (e.g., playing out from their own penalty box if `start_zone == 'own_penalty_box'`, NEVER claiming they start across midfield/center circle!).\n"
+        "   - `gp_01_sub2_event_action`: describe how they break the first press line and progress forward with the ball.\n"
+        "   - If `gp_05_sub1_approach` & `gp_05_sub2_finish` exist on the climax beat: `gp_05_sub1_approach` describes the final approach BEFORE the climax action, and `gp_05_sub2_finish` calls the climax right on cue.\n"
+        if vlm_had_turnover is False
+        else (
+            "4. SUB-BEAT EVENT-ALIGNED SYNC (BUILD-UP + CLIMAX): Whenever a live beat has `sub_segments`, return `sub_narrations` for EVERY sub_id:\n"
+            f"   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): describe the ACTUAL build-up in `{vlm_start_zone}` BEFORE the turnover (fill 75%–95% of `max_words`). NEVER spoil the turnover early!\n"
+            "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens.\n"
+            "   - If `gp_05_sub1_approach` & `gp_05_sub2_finish` exist on the climax beat: `gp_05_sub1_approach` describes ONLY the sprint/cut-back BEFORE the shot (NO goal/tap-in words!), and `gp_05_sub2_finish` delivers the exact finish call RIGHT as the ball hits the net!\n"
+        )
+    )
+    freeze_rule_5 = (
+        f"5. FACTUAL FREEZE GROUNDING (PATTERN=`{vlm_pattern}`) & ZERO 'BECAUSE'-SPAM: Use 'because' AT MOST ONCE across the whole chapter, "
+        "and include a plain-English cause-and-effect link (`leaving`, `forcing`, `trapping`, `opening`, `pulling`, `which`, `so`, or `—`) on every freeze & long beat.\n"
+        + (f"   - Freeze 1 FACTUAL CONTEXT (DO NOT copy verbatim — rewrite in <= 12 punchy words with a WHY word like 'leaving'/'forcing'/'opening'/'pulling'/'so'/'—'): {vlm_f1_truth}\n" if vlm_f1_truth else "")
+        + (f"   - Freeze 2 FACTUAL CONTEXT (DO NOT copy verbatim — rewrite in <= 12 punchy words with a WHY word like 'leaving'/'forcing'/'opening'/'pulling'/'so'/'—'): {vlm_f2_truth}\n" if vlm_f2_truth else "")
+        + (
+            "   - Describe ONLY what is literally happening in Freeze 1 and Freeze 2 above! DO NOT force a fake 'high line broken' or 'impossible 1v1 dilemma' onto a midfield build-up or progression!"
+            if vlm_pattern not in ("high_line_break", "box_cutback")
+            else "   - Freeze 1 explains how the high line got caught out (NO '[Verb A] or [Verb B]' template on Freeze 1); Freeze 2 owns the split-second defender dilemma."
+        )
+        + "\n"
+    )
+    placeholder_ban_rule = (
+        "10. REAL PLAYER NAMES & PLACEHOLDER BAN (CRITICAL): NEVER say 'the carrier', 'the runner', 'CARRIER', 'RUNNER', or '1V1' in ANY narration! "
+        "Use verified real player names from `verified_players` / `on_screen_players` whenever available; if a player's name is unknown, use natural football phrasing "
+        "(e.g., 'Barcelona's midfielder', 'the goalkeeper', 'the left-back', 'the winger').\n"
+    )
+
     prompt = (
         "You are a sharp, accessible football storyteller talking directly to casual-to-intermediate football fans — "
         "NEVER a dry coaching textbook or play-by-play announcer. Explain WHY each moment breaks the game open in crisp, everyday English.\n"
-        f"You are given objective `match_context` (minute, scoreline, game_state, fresh subs vs tired legs, rest_defense_ratio, turnover_cause), "
-        f"`whoscored_possession_chain`, `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
+        f"You are given objective `factual_play_ground_truth` (start_zone, had_turnover, actual_tactical_pattern, freeze_1_truth, freeze_2_truth), "
+        f"`match_context`, `whoscored_possession_chain`, `golden_plate_archetypes`, and a 1fps visual contact strip:\n"
         f"{json.dumps(prompt_payload, ensure_ascii=False)}\n\n"
         "STRICT STORYTELLING & SYNC RULES:\n"
         "1. PLAIN-ENGLISH EXPLAINER VOICE (ZERO STIFF JARGON — CRITICAL): Write like a smart fan breaking down a clip for a friend. "
         "NEVER use dry textbook phrases like 'possession circulates', 'circulates patiently', 'probe for an opening', 'probing for a lane', "
         "'commit to the carrier', 'central lane', 'central cut-back lane', or 'structural cause'.\n"
-        "2. VISUALIZE EVERY CONCEPT IN ONE PUNCHY CLAUSE: Whenever you mention a tactical idea (high line, 1v1 dilemma, overload, fresh legs), "
-        "immediately show what it looks like on the pitch in plain English — e.g., "
-        "'Barcelona pushed all the way up to the halfway line—leaving a massive empty highway behind them.' or "
-        "'If the defender steps out to stop Camavinga, Mbappé is left completely free in front of goal. If he stays with Mbappé, Camavinga walks straight in.'\n"
+        "2. VISUALIZE EVERY CONCEPT IN ONE PUNCHY CLAUSE: Whenever you mention a tactical idea, immediately show what it looks like on the pitch in plain English.\n"
         "3. SHORT, PUNCHY SENTENCES (8–16 WORDS EACH): Keep every sentence tight, conversational, and matched to each beat's exact `max_words` budget "
         "so Kokoro TTS flows smoothly at 1.05x–1.12x with zero filler, zero rushing, and zero dead air.\n"
-        "4. SUB-BEAT EVENT-ALIGNED SYNC (BUILD-UP + CLIMAX): Whenever a live beat has `sub_segments`, return `sub_narrations` for EVERY sub_id:\n"
-        "   - `gp_01_sub1_pre_event` (0.0s to t_turnover-0.5s): set the late-game stakes BEFORE the turnover (fill 75%–95% of `max_words`). NEVER spoil the turnover early!\n"
-        "   - `gp_01_sub2_event_action` (t_turnover-0.3s to end): call the recovery/steal RIGHT as it happens.\n"
-        "   - If `gp_05_sub1_approach` & `gp_05_sub2_finish` exist on the climax beat: `gp_05_sub1_approach` describes ONLY the sprint/cut-back BEFORE the shot (NO goal/tap-in words!), and `gp_05_sub2_finish` delivers the exact finish call RIGHT as the ball hits the net!\n"
-        "5. KILL 'BECAUSE'-SPAM, REQUIRE PLAIN-ENGLISH WHY ON EVERY BEAT & VARY FREEZES: Use 'because' AT MOST ONCE across the whole chapter, "
-        "but EVERY beat (`gp_01_live_buildup`, freezes, live transitions, and `gp_05_live_climax`) MUST include a plain-English cause-and-effect link "
-        "(`leaving ... free`, `forcing`, `trapping`, `opening`, `which`, `so`, `—`, or `if ..., ...`) explaining WHY the play breaks open—never pure play-by-play. "
-        "Freeze 1 explains how the high line got caught out (NO '[Verb A] or [Verb B]' template on Freeze 1); "
-        "Freeze 2 owns the split-second defender dilemma ('step out -> free striker; stay back -> free shot').\n"
+        f"{buildup_rule_4}"
+        f"{freeze_rule_5}"
         "6. CHRONOLOGICAL CARRIER & ON-SCREEN LOCK: Every live beat MUST describe ONLY players visibly on screen in `on_screen_players`. "
         "NEVER credit an off-screen passer 5 seconds later. Only cite `rest_defense_ratio` as exposed if `is_exposed == true`.\n"
         "7. HONESTY, ZERO BIAS & NON-SPOILER GATE: NEVER invent fake masterplans or mind-reading ('lost hope', 'panicked', 'given up', '4D chess'). "
@@ -5229,6 +5423,7 @@ def generate_golden_plate_director_script(
         "ZERO biased punditry ('undeserved', 'stolen', 'lucky', 'robbery', 'fluke'), ZERO clichés ('creates space', 'disciplined defensive block', 'shifts shape'), "
         "ZERO raw clocks ('86:49'), ZERO 'units'/'TRACK'/'ST<id>', ZERO stage directions. Use ONLY `verified_players` and `whoscored_possession_chain` names.\n"
         f"{scorer_rule}"
+        f"{placeholder_ban_rule}"
         'Return ONLY valid JSON: {"narrations": {"gp_01_live_buildup": "...", ...}, "sub_narrations": {"gp_01_sub1_pre_event": "...", "gp_01_sub2_event_action": "..."}}'
     )
 
@@ -5307,6 +5502,17 @@ def generate_golden_plate_director_script(
                                 sj_c = find_stiff_jargon_violations(txt_c)
                                 if sj_c:
                                     why_issues.append(f"{bid_c}: stiff academic jargon {sj_c} — rewrite in plain everyday football English")
+                                ph_c = find_placeholder_role_violations(txt_c)
+                                if ph_c:
+                                    why_issues.append(f"{bid_c}: banned placeholder terms {ph_c} — use real player names or natural football terms ('the midfielder', 'the winger', 'the left-back')")
+                                tv_c = find_turnover_hallucination_violations(txt_c, vlm_had_turnover)
+                                if tv_c:
+                                    why_issues.append(f"{bid_c}: hallucinated turnover {tv_c} when had_turnover=False — remove all turnover/steal/counter-attack words!")
+                                if bid_c == "gp_01_live_buildup":
+                                    open_txt = str(cand_subs.get("gp_01_sub1_pre_event") or txt_c)
+                                    sz_c = find_start_zone_contradictions(open_txt, vlm_start_zone)
+                                    if sz_c:
+                                        why_issues.append(f"{bid_c}: start_zone='{vlm_start_zone}' contradicts {sz_c} — describe building out from their own penalty box!")
                                 max_w_c = _beat_budget(bs_chk)
                                 if len(txt_c.split()) > max_w_c + 4:
                                     why_issues.append(f"{bid_c}: {len(txt_c.split())} words exceeds strict budget {max_w_c} words")
@@ -5438,6 +5644,11 @@ def generate_golden_plate_director_script(
                     pre_txt = f"Level at {sc_disp} late on, {def_full} push high up the pitch—leaving open grass behind them."
                 if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
                     ev_txt = "That quick steal flips the pitch instantly, leaving wide-open grass ahead."
+            if pre_txt:
+                pre_txt = re.sub(r"[—–-]\s*([.!?])", r"\1", pre_txt.strip())
+                pre_txt = re.sub(r"[—–-]\s*$", ".", pre_txt)
+            if ev_txt:
+                ev_txt = re.sub(r"[—–-]\s*([.!?])", r"\1", ev_txt.strip())
             if pre_txt and ev_txt and pre_txt.rstrip().endswith(".") and ev_txt[:1].islower():
                 ev_txt = ev_txt[:1].upper() + ev_txt[1:]
             sub_segs_out = [
@@ -5549,10 +5760,19 @@ def generate_golden_plate_director_script(
     )
 
     script_out = {
-        "schema_version": "4.3_universal_tactical_realtime",
+        "schema_version": "4.4_factual_universal_realtime",
         "action_type": eff_action_type,
         "is_goal": eff_is_goal,
         "match_minute": eff_min_disp,
+        "scoreboard_clock": sb_clock_vlm,
+        "scoreboard_home_team": (sb_clock_vlm or {}).get("scoreboard_home_team") or home_nm_meta or None,
+        "scoreboard_away_team": (sb_clock_vlm or {}).get("scoreboard_away_team") or away_nm_meta or None,
+        "start_zone": vlm_start_zone,
+        "had_turnover": vlm_had_turnover,
+        "actual_tactical_pattern": vlm_pattern,
+        "attack_direction": vlm_attack_dir,
+        "freeze_1_truth": vlm_f1_truth or None,
+        "freeze_2_truth": vlm_f2_truth or None,
         "headline": str(headline_override or "").strip() or None,
         "source": director_source,
         "director_mode": director_mode,

@@ -446,6 +446,39 @@ class AudioEngine:
                         nxt_s = max(cur_e + 0.12, nxt_s - max_pull_nxt)
                         nxt_e = nxt_s + nxt_d
                         placements[i + 1] = [nxt_s, nxt_e, nxt_d]
+                # If internal gap STILL exceeds max_silence_s (e.g., long approach beat before climax),
+                # gently slow sub_i with pitch-preserving FFmpeg atempo (bounded >= 0.85x) to close dead air cleanly!
+                rem_gap2 = placements[i + 1][0] - placements[i][1]
+                if rem_gap2 > max_silence_s and cur_d >= 1.2:
+                    desired_d = cur_d + (rem_gap2 - min(0.32, max_silence_s * 0.78))
+                    tempo = max(0.85, min(0.99, cur_d / max(0.5, desired_d)))
+                    tmp_in = out_p.with_name(f"_stretch_in_{i}_{out_p.name}")
+                    tmp_out = out_p.with_name(f"_stretch_out_{i}_{out_p.name}")
+                    try:
+                        with wave.open(str(tmp_in), "wb") as wf_s:
+                            wf_s.setnchannels(2)
+                            wf_s.setsampwidth(2)
+                            wf_s.setframerate(sr)
+                            wf_s.writeframes(np.clip(raw_clips[i][1], -32767, 32767).astype(np.int16).tobytes())
+                        rc_s = subprocess.run(
+                            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(tmp_in), "-af", f"atempo={tempo:.4f}", "-ar", str(sr), "-ac", "2", str(tmp_out)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if rc_s.returncode == 0 and tmp_out.is_file():
+                            stretched_arr = self._read_pcm48k_stereo(tmp_out, sr=sr)
+                            if len(stretched_arr) > len(raw_clips[i][1]):
+                                new_d = len(stretched_arr) / float(sr)
+                                sub_i_d, _old_a, _old_d, old_vi = raw_clips[i]
+                                raw_clips[i] = (sub_i_d, stretched_arr, new_d, old_vi)
+                                cur_d = new_d
+                                cur_e = cur_s + cur_d
+                                placements[i] = [cur_s, cur_e, cur_d]
+                    except Exception:
+                        pass
+                    finally:
+                        tmp_in.unlink(missing_ok=True)
+                        tmp_out.unlink(missing_ok=True)
             # Prevent overlap by shifting earlier segment left or later segment right (NEVER clipping!)
             if placements[i][1] > placements[i + 1][0] - 0.08:
                 overlap = placements[i][1] - (placements[i + 1][0] - 0.08)

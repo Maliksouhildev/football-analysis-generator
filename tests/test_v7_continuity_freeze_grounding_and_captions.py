@@ -188,8 +188,9 @@ class TestV7ContinuityFreezeGroundingAndCaptions(unittest.TestCase):
         # +1 badge MUST be suppressed on defender >20m behind the play!
         self.assertNotIn("+1", labels)
         self.assertEqual(len(dkf["radars"]), 0)
-        # Primary ball carrier MUST ALWAYS be tagged on Freeze 1!
-        self.assertIn("CARRIER", labels)
+        # Primary ball carrier MUST ALWAYS be spotlighted with a ground disc, WITHOUT printing generic 'CARRIER'!
+        self.assertNotIn("CARRIER", labels)
+        self.assertTrue(any(d.get("trackId") == 101 for d in dkf["discs"]))
 
     def test_5_lower_third_banner_windows_pronunciation_and_tsx_wiring(self) -> None:
         with tempfile.TemporaryDirectory() as td:

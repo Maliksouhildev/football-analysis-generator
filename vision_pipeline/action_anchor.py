@@ -24,6 +24,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -489,6 +490,462 @@ def anchor_climax_action(
     return report
 
 
+_VALID_START_ZONES = ("own_penalty_box", "defensive_third", "midfield", "attacking_third")
+_VALID_TACTICAL_PATTERNS = (
+    "press_resistant_buildup",
+    "switch_of_play",
+    "line_breaking_carry",
+    "edge_of_box_shot",
+    "high_line_break",
+    "box_cutback",
+)
+
+
+def parse_match_minute_from_clock(clock_mmss: Optional[str]) -> Optional[int]:
+    """Converts a broadcast scoreboard clock string like '23:18' or '86:49' to football match minute `int(MM) + 1` (24, 87)."""
+    if not clock_mmss:
+        return None
+    m = re.search(r"(\d{1,3})\s*:\s*(\d{2})", str(clock_mmss))
+    if not m:
+        return None
+    mm = int(m.group(1))
+    return mm + 1
+
+
+def read_scoreboard_clock_and_teams_vlm(
+    video_path: Path | str,
+    out_dir: Path | str,
+    home_team: str = "",
+    away_team: str = "",
+    api_key: Optional[str] = None,
+    dotenv_path: Optional[Path] = None,
+    llm_fn: Optional[Any] = None,
+    force_refresh: bool = False,
+    max_retries: int = 3,
+) -> Dict[str, Any]:
+    """
+    Reads the actual match clock (`MM:SS`), scoreline, and exact left=home / right=away team order
+    directly from upscaled top-left broadcast scoreboard crops on frame 0 and the final frame via
+    live `gemini-2.5-flash` Vision (never dividing raw MP4 seconds by 60!).
+    """
+    vid_p = Path(video_path)
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    cache_p = out_p / "scoreboard_clock_vlm.json"
+    if cache_p.is_file() and not force_refresh and llm_fn is None:
+        try:
+            cached = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("match_minute") is not None and cached.get("start_clock_mmss"):
+                return cached
+        except Exception:
+            pass
+
+    cap = cv2.VideoCapture(str(vid_p))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open clip for scoreboard OCR: {vid_p}")
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    clip_dur = max(1.0, total_f / max(1.0, src_fps))
+
+    def _grab_scoreboard_crop(t_s: float, label: str) -> Optional[np.ndarray]:
+        f_idx = max(0, min(max(0, total_f - 1), int(round(t_s * src_fps))))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            return None
+        fh, fw = fr.shape[:2]
+        # Top-left broadcast scorebug region (wide enough for LaLiga/UCL/PL scorebugs)
+        crop = fr[0:max(80, int(fh * 0.16)), 0:max(320, int(fw * 0.44))]
+        up = cv2.resize(crop, (crop.shape[1] * 2, crop.shape[0] * 2), interpolation=cv2.INTER_CUBIC)
+        hdr = np.full((34, up.shape[1], 3), 24, dtype=np.uint8)
+        cv2.putText(hdr, label, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 255), 2, cv2.LINE_AA)
+        return np.vstack([hdr, up])
+
+    c_start = _grab_scoreboard_crop(min(0.4, clip_dur * 0.05), "FRAME 0 (CLIP START SCOREBOARD)")
+    c_end = _grab_scoreboard_crop(max(0.5, clip_dur - 0.5), "FINAL FRAME (CLIP END SCOREBOARD)")
+    cap.release()
+
+    if c_start is None and c_end is None:
+        return {"parsed": False, "match_minute": None, "source": "no_frames"}
+    if c_start is None:
+        c_start = c_end
+    if c_end is None:
+        c_end = c_start
+    w_comb = max(c_start.shape[1], c_end.shape[1])
+    if c_start.shape[1] != w_comb:
+        c_start = cv2.resize(c_start, (w_comb, c_start.shape[0]))
+    if c_end.shape[1] != w_comb:
+        c_end = cv2.resize(c_end, (w_comb, c_end.shape[0]))
+    crop_img = np.vstack([c_start, c_end])
+    crop_jpg = out_p / "scoreboard_clock_crops.jpg"
+    cv2.imwrite(str(crop_jpg), crop_img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+
+    prompt = (
+        "Read the exact football broadcast scoreboard bug in the top-left of these two upscaled frames "
+        "(top = start of clip, bottom = end of clip).\n"
+        f"Known match context if helpful: {home_team or 'Home'} vs {away_team or 'Away'}.\n"
+        "Extract LITERALLY what is printed on screen:\n"
+        "1. `start_clock_mmss`: exact MM:SS match clock in the top image (e.g. '23:18').\n"
+        "2. `end_clock_mmss`: exact MM:SS match clock in the bottom image (e.g. '23:37').\n"
+        "3. `scoreboard_home_abbr`: 3-letter abbreviation of the LEFT team on the scoreboard (e.g. 'HOM').\n"
+        "4. `scoreboard_away_abbr`: 3-letter abbreviation of the RIGHT team on the scoreboard (e.g. 'AWY').\n"
+        "5. `scoreboard_home_team`: full club name of the LEFT team on the scoreboard (e.g. 'Home FC').\n"
+        "6. `scoreboard_away_team`: full club name of the RIGHT team on the scoreboard (e.g. 'Away FC').\n"
+        "7. `home_score` and `away_score`: integer goals shown on the scoreboard (left=home, right=away).\n\n"
+        'Return ONLY valid JSON: {"start_clock_mmss": "23:18", "end_clock_mmss": "23:37", '
+        '"scoreboard_home_abbr": "HOM", "scoreboard_away_abbr": "AWY", '
+        '"scoreboard_home_team": "Home FC", "scoreboard_away_team": "Away FC", '
+        '"home_score": 0, "away_score": 0}'
+    )
+
+    def _norm_sb(parsed: Dict[str, Any], source: str) -> Dict[str, Any]:
+        st_clk = str(parsed.get("start_clock_mmss") or "").strip()
+        en_clk = str(parsed.get("end_clock_mmss") or "").strip()
+        mm = parse_match_minute_from_clock(st_clk) or parse_match_minute_from_clock(en_clk)
+        if mm is None and parsed.get("match_minute") is not None:
+            mm = int(parsed["match_minute"])
+        h_sc = int(parsed.get("home_score") or 0)
+        a_sc = int(parsed.get("away_score") or 0)
+        out = {
+            "parsed": bool(mm is not None),
+            "start_clock_mmss": st_clk or None,
+            "end_clock_mmss": en_clk or None,
+            "match_minute": mm,
+            "scoreboard_home_abbr": str(parsed.get("scoreboard_home_abbr") or "").strip().upper()[:3] or None,
+            "scoreboard_away_abbr": str(parsed.get("scoreboard_away_abbr") or "").strip().upper()[:3] or None,
+            "scoreboard_home_team": str(parsed.get("scoreboard_home_team") or home_team or "").strip() or None,
+            "scoreboard_away_team": str(parsed.get("scoreboard_away_team") or away_team or "").strip() or None,
+            "home_score": h_sc,
+            "away_score": a_sc,
+            "scoreline": f"{h_sc}-{a_sc}",
+            "crop_path": str(crop_jpg),
+            "source": source,
+        }
+        return out
+
+    if llm_fn is not None:
+        raw_p = llm_fn(prompt, [crop_jpg])
+        if isinstance(raw_p, str):
+            raw_p = json.loads(raw_p)
+        res = _norm_sb(raw_p, "injected_vlm")
+        cache_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        return res
+
+    key = (api_key or "").strip() or load_pass3_api_key(dotenv_path=dotenv_path)
+    if not key:
+        return {"parsed": False, "match_minute": None, "source": "no_api_key"}
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    body = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(crop_jpg.read_bytes()).decode("ascii")}},
+            ]
+        }],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05},
+    }
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            r = requests.post(url, json=body, timeout=60)
+            if r.status_code == 200:
+                rj = r.json()
+                parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
+                res = _norm_sb(parsed, "gemini_2.5_flash")
+                cache_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+                logger.info(
+                    "[ScoreboardOCR] clock=%s..%s -> min %s' | %s (%s) vs %s (%s) [%s]",
+                    res["start_clock_mmss"], res["end_clock_mmss"], res["match_minute"],
+                    res["scoreboard_home_team"], res["scoreboard_home_abbr"],
+                    res["scoreboard_away_team"], res["scoreboard_away_abbr"], res["scoreline"],
+                )
+                return res
+            if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(1.5 * (2.0 ** attempt))
+                continue
+            break
+        except Exception:
+            if attempt + 1 < max_retries:
+                time.sleep(1.5 * (2.0 ** attempt))
+                continue
+            break
+    return {"parsed": False, "match_minute": None, "source": "vlm_error"}
+
+
+def ground_freeze_ball_carrier_and_players_vlm(
+    frame_bgr: np.ndarray,
+    freeze_snap: List[Dict[str, Any]],
+    roster_allowlist: Optional[Dict[str, Any]],
+    attack_team: str,
+    defend_team: str,
+    attack_direction: str = "left_to_right",
+    freeze_truth: str = "",
+    out_dir: Optional[Path | str] = None,
+    cache_tag: str = "freeze",
+    api_key: Optional[str] = None,
+    dotenv_path: Optional[Path] = None,
+    llm_fn: Optional[Any] = None,
+    force_refresh: bool = False,
+    max_retries: int = 3,
+) -> Dict[str, Any]:
+    """
+    Freeze-Frame Ground-Truth Ball, Carrier, Forward Target & Player Identification via Gemini 2.5 Flash:
+      - Renders numbered markers (`#1..#N`) above every tracked non-referee player on the freeze frame
+        plus a zoomed 2.5x jersey-crop strip for the top active players so Gemini Vision can:
+          1. Locate the EXACT ball position (`ball_xy_pct`) on the freeze frame.
+          2. Pin the EXACT ball carrier marker (closest tracked attacking player within <= 6% of ball).
+          3. Pick a genuine forward target teammate ahead of the ball in `attack_direction` (NEVER backwards!).
+          4. Pick a genuine open-grass tactical space (`open_space_xy_pct`) NOT occupied by a defender.
+          5. Identify key players' real roster names from jersey numbers / hairstyles / positions.
+    """
+    from vision_pipeline.pass3_identity_solver import is_player_in_roster_allowlist
+
+    out_p = Path(out_dir) if out_dir else None
+    cache_p = (out_p / f"{cache_tag}_vlm_grounding.json") if out_p else None
+    if cache_p and cache_p.is_file() and not force_refresh and llm_fn is None:
+        try:
+            cached = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("source"):
+                return cached
+        except Exception:
+            pass
+
+    if frame_bgr is None or frame_bgr.size == 0 or not freeze_snap:
+        return {"source": "empty", "ball_xy_pct": None, "carrier_track_id": None, "identified_players": []}
+
+    fh, fw = frame_bgr.shape[:2]
+    candidates = [
+        p for p in freeze_snap
+        if not p.get("is_referee") and str(p.get("team") or "").upper() not in ("REF", "REFEREE", "OFFICIAL")
+    ][:16]
+    if not candidates:
+        return {"source": "no_players", "ball_xy_pct": None, "carrier_track_id": None, "identified_players": []}
+
+    # Annotate numbered markers (#1..#N) on a copy of the freeze frame
+    vis = frame_bgr.copy()
+    marker_map: Dict[int, Dict[str, Any]] = {}
+    crops_list: List[np.ndarray] = []
+    for idx_m, pl in enumerate(candidates, start=1):
+        marker_map[idx_m] = pl
+        px_pct, py_pct = float(pl["pct"][0]), float(pl["pct"][1])
+        cx = int(round(px_pct * fw / 100.0))
+        cy = int(round(py_pct * fh / 100.0))
+        is_att = str(pl.get("team") or "").upper() == str(attack_team).upper()
+        col = (65, 255, 238) if is_att else (80, 120, 255)
+        cv2.circle(vis, (cx, cy), 8, col, 2, cv2.LINE_AA)
+        tag_y = max(24, cy - 58)
+        cv2.rectangle(vis, (cx - 18, tag_y - 18), (cx + 22, tag_y + 6), (15, 15, 15), -1)
+        cv2.putText(vis, f"#{idx_m}", (cx - 14, tag_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+
+        # Build zoomed torso/head crop for up to 10 active players
+        if len(crops_list) < 10:
+            x1 = max(0, cx - 34)
+            x2 = min(fw, cx + 34)
+            y1 = max(0, cy - 92)
+            y2 = min(fh, cy + 8)
+            cr = frame_bgr[y1:y2, x1:x2]
+            if cr.size > 0:
+                cr_up = cv2.resize(cr, (128, 180), interpolation=cv2.INTER_CUBIC)
+                cv2.rectangle(cr_up, (0, 0), (128, 26), (15, 15, 15), -1)
+                tm_tag = str(pl.get("team") or "")
+                cv2.putText(cr_up, f"#{idx_m} {tm_tag}", (6, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52, col, 2, cv2.LINE_AA)
+                crops_list.append(cr_up)
+
+    # Combine annotated pitch frame + bottom strip of zoomed player crops
+    vis_r = cv2.resize(vis, (1280, 720), interpolation=cv2.INTER_AREA)
+    if crops_list:
+        strip = np.zeros((180, 1280, 3), dtype=np.uint8)
+        for ci, cr_img in enumerate(crops_list[:10]):
+            strip[:, ci * 128:(ci + 1) * 128] = cr_img
+        board = np.vstack([vis_r, strip])
+    else:
+        board = vis_r
+
+    board_jpg: Optional[Path] = None
+    if out_p is not None:
+        out_p.mkdir(parents=True, exist_ok=True)
+        board_jpg = out_p / f"{cache_tag}_vlm_markers.jpg"
+        cv2.imwrite(str(board_jpg), board, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+
+    team_rosters = (roster_allowlist or {}).get("team_rosters") if isinstance(roster_allowlist, dict) else {}
+    marker_summary = [
+        {"marker": m_i, "team": pl.get("team"), "x_pct": round(float(pl["pct"][0]), 1), "y_pct": round(float(pl["pct"][1]), 1)}
+        for m_i, pl in marker_map.items()
+    ]
+    dir_desc = "LEFT-TO-RIGHT (+X)" if attack_direction != "right_to_left" else "RIGHT-TO-LEFT (-X)"
+    prompt = (
+        f"You are grounding a single football tactical freeze frame.\n"
+        f"Attacking team: {attack_team} (attacking {dir_desc}). Defending team: {defend_team}.\n"
+        f"Context of this freeze frame: {freeze_truth or 'Tactical freeze frame.'}\n"
+        f"Tracked numbered players (#1..#{len(marker_map)}): {json.dumps(marker_summary)}\n"
+        f"Active match rosters (ONLY pick names from these exact lists!): {json.dumps(team_rosters or {}, ensure_ascii=False)}\n\n"
+        "Look closely at the annotated frame (top) and zoomed torso/jersey crops (bottom) to return STRICT visual ground truth:\n"
+        "1. `ball_xy_pct`: `[x_pct, y_pct]` (0..100) of the EXACT white football on the pitch right now.\n"
+        "2. `carrier_marker`: integer `#` of the attacking-team player closest to / possessing or about to play the ball "
+        "(MUST be an attacking-team marker near `ball_xy_pct` — NEVER a player 15 yards away or a defender!).\n"
+        "3. `target_marker`: integer `#` of the BEST forward attacking-team teammate AHEAD of the ball in the attacking direction "
+        f"({dir_desc}) who is an open passing option — or `null` if no forward teammate is clearly visible ahead.\n"
+        "4. `closest_defender_marker`: integer `#` of the defending-team player closest to the ball/carrier (or `null`).\n"
+        "5. `open_space_xy_pct`: `[x_pct, y_pct]` (0..100) of the TRUE empty grass pocket AHEAD of the ball in the attacking direction "
+        "(MUST be open grass with NO defender standing on top of it!).\n"
+        "6. `zone_label`: short 2-3 word factual label describing that exact open space (e.g. 'MIDFIELD POCKET', 'RIGHT HALF-SPACE', 'BACK-POST SPACE', 'WIDE CORRIDOR').\n"
+        "7. `identified_players`: list of players you can identify from jersey number, kit, hairstyle, and field role using ONLY names from the roster lists above "
+        "(each item: `{\"marker\": 3, \"name\": \"Player Name\", \"team\": \"HOM\", \"confidence\": 0.85}`). Be honest—only include players with confidence >= 0.72.\n\n"
+        'Return ONLY valid JSON: {"ball_xy_pct": [50.0, 50.0], "carrier_marker": 1, "target_marker": 2, '
+        '"closest_defender_marker": 3, "open_space_xy_pct": [62.0, 48.0], "zone_label": "OPEN MIDFIELD POCKET", '
+        '"identified_players": [{"marker": 1, "name": "...", "team": "...", "confidence": 0.85}]}'
+    )
+
+    def _norm_ground(parsed: Dict[str, Any], source: str) -> Dict[str, Any]:
+        raw_ball = parsed.get("ball_xy_pct")
+        ball_pct = (
+            [round(max(2.0, min(98.0, float(raw_ball[0]))), 2), round(max(10.0, min(92.0, float(raw_ball[1]))), 2)]
+            if isinstance(raw_ball, (list, tuple)) and len(raw_ball) >= 2
+            else None
+        )
+        raw_open = parsed.get("open_space_xy_pct")
+        open_pct = (
+            [round(max(6.0, min(94.0, float(raw_open[0]))), 2), round(max(18.0, min(78.0, float(raw_open[1]))), 2)]
+            if isinstance(raw_open, (list, tuple)) and len(raw_open) >= 2
+            else None
+        )
+
+        def _resolve_m(m_val: Any, req_team: Optional[str] = None) -> Optional[Dict[str, Any]]:
+            if m_val is None:
+                return None
+            try:
+                mi = int(str(m_val).lstrip("#"))
+            except Exception:
+                return None
+            pl = marker_map.get(mi)
+            if pl is None:
+                return None
+            if req_team and str(pl.get("team") or "").upper() != str(req_team).upper():
+                return None
+            return pl
+
+        car_pl = _resolve_m(parsed.get("carrier_marker"), req_team=attack_team)
+        # Hard ball-proximity check: if ball_pct is known and car_pl is > 10% away while another attacker is <= 6% away, snap!
+        if ball_pct is not None:
+            att_cands = [p for p in marker_map.values() if str(p.get("team") or "").upper() == str(attack_team).upper()]
+            if att_cands:
+                nearest_att = min(att_cands, key=lambda p: ((p["pct"][0] - ball_pct[0]) ** 2 + (p["pct"][1] - ball_pct[1]) ** 2) ** 0.5)
+                d_near = ((nearest_att["pct"][0] - ball_pct[0]) ** 2 + (nearest_att["pct"][1] - ball_pct[1]) ** 2) ** 0.5
+                if car_pl is None:
+                    if d_near <= 8.0:
+                        car_pl = nearest_att
+                else:
+                    d_car = ((car_pl["pct"][0] - ball_pct[0]) ** 2 + (car_pl["pct"][1] - ball_pct[1]) ** 2) ** 0.5
+                    if d_car > 8.0 and d_near <= 6.0:
+                        car_pl = nearest_att
+
+        tgt_pl = _resolve_m(parsed.get("target_marker"), req_team=attack_team)
+        # Enforce forward direction for target_marker relative to carrier/ball!
+        atk_sign = -1.0 if attack_direction == "right_to_left" else 1.0
+        ref_x = float(car_pl["pct"][0]) if car_pl is not None else (float(ball_pct[0]) if ball_pct else None)
+        if tgt_pl is not None and ref_x is not None:
+            if (car_pl is not None and tgt_pl["track_id"] == car_pl["track_id"]) or ((float(tgt_pl["pct"][0]) - ref_x) * atk_sign < -1.0):
+                tgt_pl = None
+
+        def_pl = _resolve_m(parsed.get("closest_defender_marker"), req_team=defend_team)
+
+        ident_out: List[Dict[str, Any]] = []
+        used_names: set[str] = set()
+        for item in (parsed.get("identified_players") or []):
+            if not isinstance(item, dict):
+                continue
+            conf = float(item.get("confidence") or 0.0)
+            if conf < 0.72:
+                continue
+            pl = _resolve_m(item.get("marker"))
+            if pl is None:
+                continue
+            nm = str(item.get("name") or "").strip()
+            pl_tm = str(pl.get("team") or "").upper()
+            if not nm or nm.lower() in used_names:
+                continue
+            if roster_allowlist and roster_allowlist.get("enforced"):
+                ok_r, _ = is_player_in_roster_allowlist(nm, pl_tm, roster_allowlist)
+                if not ok_r:
+                    continue
+            used_names.add(nm.lower())
+            ident_out.append({
+                "track_id": int(pl["track_id"]),
+                "name": nm,
+                "team": pl_tm,
+                "confidence": round(conf, 2),
+                "x_pct": round(float(pl["pct"][0]), 2),
+                "y_pct": round(float(pl["pct"][1]), 2),
+            })
+
+        return {
+            "source": source,
+            "ball_xy_pct": ball_pct,
+            "carrier_track_id": int(car_pl["track_id"]) if car_pl is not None else None,
+            "carrier_xy_pct": list(car_pl["pct"]) if car_pl is not None else None,
+            "target_track_id": int(tgt_pl["track_id"]) if tgt_pl is not None else None,
+            "target_xy_pct": list(tgt_pl["pct"]) if tgt_pl is not None else None,
+            "closest_defender_track_id": int(def_pl["track_id"]) if def_pl is not None else None,
+            "open_space_xy_pct": open_pct,
+            "zone_label": str(parsed.get("zone_label") or "").strip().upper()[:32] or None,
+            "identified_players": ident_out,
+        }
+
+    if llm_fn is not None:
+        raw_p = llm_fn(prompt, [board_jpg] if board_jpg else [])
+        if isinstance(raw_p, str):
+            raw_p = json.loads(raw_p)
+        res = _norm_ground(raw_p, "injected_vlm")
+        if cache_p:
+            cache_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        return res
+
+    key = (api_key or "").strip() or load_pass3_api_key(dotenv_path=dotenv_path)
+    if not key:
+        return {"source": "no_api_key", "ball_xy_pct": None, "carrier_track_id": None, "identified_players": []}
+
+    ok_enc, enc_buf = cv2.imencode(".jpg", board, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok_enc:
+        return {"source": "encode_error", "ball_xy_pct": None, "carrier_track_id": None, "identified_players": []}
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    body = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(enc_buf.tobytes()).decode("ascii")}},
+            ]
+        }],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            r = requests.post(url, json=body, timeout=75)
+            if r.status_code == 200:
+                rj = r.json()
+                parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
+                res = _norm_ground(parsed, "gemini_2.5_flash")
+                if cache_p:
+                    cache_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+                logger.info(
+                    "[FreezeVLM %s] ball=%s carrier_tid=%s target_tid=%s open=%s label=%s ids=%s",
+                    cache_tag, res["ball_xy_pct"], res["carrier_track_id"], res["target_track_id"],
+                    res["open_space_xy_pct"], res["zone_label"],
+                    [(x["name"], x["team"]) for x in res["identified_players"]],
+                )
+                return res
+            if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(1.5 * (2.0 ** attempt))
+                continue
+            break
+        except Exception:
+            if attempt + 1 < max_retries:
+                time.sleep(1.5 * (2.0 ** attempt))
+                continue
+            break
+    return {"source": "vlm_error", "ball_xy_pct": None, "carrier_track_id": None, "identified_players": []}
+
+
 def anchor_clip_tactical_events_vlm(
     video_path: Path | str,
     out_dir: Path | str,
@@ -498,6 +955,8 @@ def anchor_clip_tactical_events_vlm(
     api_key: Optional[str] = None,
     dotenv_path: Optional[Path] = None,
     llm_fn: Optional[Any] = None,
+    scoreboard_fn: Optional[Any] = None,
+    read_scoreboard: bool = True,
     force_refresh: bool = False,
     max_retries: int = 3,
     action_type: str = "goal",
@@ -506,14 +965,17 @@ def anchor_clip_tactical_events_vlm(
     """
     Universal Visual VLM Event & Freeze-Timestamp Anchoring (supports BOTH goals and non-goal sequences):
       Feeds a numbered 1fps contact sheet of the clipped play (e.g. 20–25s) into live
-      `gemini-2.5-flash` (or injected `llm_fn`) to return visually verified JSON timestamps:
+      `gemini-2.5-flash` (or injected `llm_fn`) to return visually verified JSON timestamps + factual play truth:
+        - `scoreboard_clock`: actual broadcast clock (`MM:SS` -> `match_minute = int(MM)+1`) + left=home / right=away teams
         - `possession_team_at_start`: team holding the ball at t=0s
-        - `turnover_sec`: exact second the attacking/acting team wins possession (or 0.0 if already holding)
-        - `freeze_1_sec`: exact setup/trigger freeze moment
-        - `freeze_2_sec`: exact decisive dilemma/progression/recovery freeze moment
-        - `climax_event_sec` (aliased as `goal_impact_sec` for compatibility): exact second of the
-          decisive action climax (goal impact when `is_goal=True`, OR decisive pass / recovery /
-          turnover / save / chance when `is_goal=False`).
+        - `start_zone`: `"own_penalty_box"` | `"defensive_third"` | `"midfield"` | `"attacking_third"`
+        - `had_turnover`: `true` / `false` (strict factual guard against hallucinated turnovers!)
+        - `actual_tactical_pattern`: `"press_resistant_buildup"` | `"switch_of_play"` | `"line_breaking_carry"` | `"edge_of_box_shot"` | `"high_line_break"` | `"box_cutback"`
+        - `attack_direction`: `"left_to_right"` | `"right_to_left"`
+        - `turnover_sec`: exact second the attacking/acting team wins possession (0.0 if `had_turnover == False`)
+        - `freeze_1_sec`, `freeze_1_truth`, `freeze_1_zone_label`
+        - `freeze_2_sec`, `freeze_2_truth`, `freeze_2_zone_label`
+        - `climax_event_sec` (aliased as `goal_impact_sec` for compatibility)
     Caches result to `<out_dir>/vlm_event_anchors.json`.
     """
     eff_action_type = str(action_type or "goal").strip().lower()
@@ -530,6 +992,9 @@ def anchor_clip_tactical_events_vlm(
                 and (cached.get("climax_event_sec") is not None or cached.get("goal_impact_sec") is not None)
                 and cached.get("freeze_1_sec") is not None
                 and str(cached.get("action_type") or "goal") == eff_action_type
+                and cached.get("start_zone") is not None
+                and cached.get("had_turnover") is not None
+                and cached.get("freeze_1_truth")
             ):
                 if cached.get("climax_event_sec") is None:
                     cached["climax_event_sec"] = cached["goal_impact_sec"]
@@ -545,6 +1010,24 @@ def anchor_clip_tactical_events_vlm(
     clip_dur = max(1.0, total_f / max(1.0, src_fps))
     cap.release()
 
+    # Step A: Read true broadcast scoreboard clock & left/right home/away team order from frame 0 + final frame
+    sb_clock: Dict[str, Any] = {"parsed": False, "match_minute": None}
+    if read_scoreboard and (llm_fn is None or scoreboard_fn is not None):
+        try:
+            sb_clock = read_scoreboard_clock_and_teams_vlm(
+                video_path=vid_p,
+                out_dir=out_p,
+                home_team=home_team,
+                away_team=away_team,
+                api_key=api_key,
+                dotenv_path=dotenv_path,
+                llm_fn=scoreboard_fn,
+                force_refresh=force_refresh,
+                max_retries=max_retries,
+            )
+        except Exception as exc:
+            logger.warning("[ScoreboardOCR] Non-fatal skip: %s", exc)
+
     sheets = build_1fps_contact_strips(
         video_path=vid_p,
         buf_start_sec=0.0,
@@ -558,6 +1041,21 @@ def anchor_clip_tactical_events_vlm(
     if not sheets:
         raise RuntimeError(f"No 1fps frames extracted for VLM event anchoring from {vid_p}")
 
+    factual_fields_spec = (
+        "ALSO extract these STRICT visual ground-truth fields (NEVER invent a turnover or midfield start if the frames show otherwise!):\n"
+        "- `start_zone`: where on the pitch the ball ACTUALLY starts at t=0s..2s — MUST be one of: "
+        "'own_penalty_box', 'defensive_third', 'midfield', 'attacking_third'.\n"
+        "- `had_turnover`: boolean (`true` ONLY if the featured/attacking team visibly wins possession from the opponent inside this clip; "
+        "`false` if they keep possession continuously from t=0s!).\n"
+        "- `actual_tactical_pattern`: MUST be one of: 'press_resistant_buildup', 'switch_of_play', "
+        "'line_breaking_carry', 'edge_of_box_shot', 'high_line_break', 'box_cutback'.\n"
+        "- `attack_direction`: direction the featured/attacking team moves on screen — 'left_to_right' or 'right_to_left'.\n"
+        "- `freeze_1_truth`: 1 factual sentence describing literally what is happening on the pitch at `freeze_1_sec`.\n"
+        "- `freeze_1_zone_label`: short 2-3 word factual space label for Freeze 1 (e.g. 'OPEN MIDFIELD POCKET', 'RIGHT HALF-SPACE', 'EXPOSED CHANNEL').\n"
+        "- `freeze_2_truth`: 1 factual sentence describing literally what is happening on the pitch at `freeze_2_sec`.\n"
+        "- `freeze_2_zone_label`: short 2-3 word factual space label for Freeze 2 (e.g. 'EDGE-OF-BOX POCKET', 'RIGHT CHANNEL', 'PENALTY SPOT POCKET').\n"
+    )
+
     if eff_is_goal:
         prompt = (
             f"You are analyzing a {clip_dur:.1f}-second football broadcast clip "
@@ -565,17 +1063,18 @@ def anchor_clip_tactical_events_vlm(
             "Every tile in the attached 1fps contact sheet is stamped with its exact timestamp `t=Xs` in the top-left corner.\n"
             "Look CAREFULLY at the TWO teams' jersey colors and the ball position in every tile (and ignore the cyan/bright-colored referee!):\n"
             "1. `possession_team_at_start`: which team (by kit color) actually controls the ball in tiles t=0s..3s.\n"
-            "2. `turnover_sec`: exact second the attacking/scoring team wins or recovers possession from the opponent "
-            "(look for when the ball switches from the defending team's kit color to the attacking team's kit color!).\n"
-            "3. `freeze_1_sec`: exact moment AFTER `turnover_sec` when the attacking team plays the decisive forward "
-            "through-ball behind the defending high line into open space (typically 3-6 seconds BEFORE `climax_event_sec`). "
-            "NEVER pick an early sideways midfield tile while the defending team still has the ball, and NEVER pick a tile "
-            "that has a broadcast score banner graphic across the bottom center of the screen!\n"
-            "4. `freeze_2_sec`: exact moment of the decisive penalty-box entry / 1v1 isolation / cut-back 1.0-2.5 seconds "
-            "BEFORE the shot (strictly `freeze_1_sec + 1.5 <= freeze_2_sec <= climax_event_sec - 1.0`).\n"
-            "5. `climax_event_sec` (also set `goal_impact_sec` to the same value): exact second the ball crosses the goal line / hits the net (NOT the celebration tiles afterwards!).\n\n"
-            'Return ONLY valid JSON: {"possession_team_at_start": "...", "turnover_sec": 0.0, '
-            '"freeze_1_sec": 0.0, "freeze_2_sec": 0.0, "climax_event_sec": 0.0, "goal_impact_sec": 0.0, "reasoning": "..."}'
+            "2. `turnover_sec`: exact second the attacking/scoring team wins or recovers possession from the opponent (0.0 if `had_turnover=false`).\n"
+            "3. `freeze_1_sec`: exact moment AFTER `turnover_sec` when the decisive forward pass/trigger breaks the defending block "
+            "(typically 3-6 seconds BEFORE `climax_event_sec`, NO bottom broadcast score banner!).\n"
+            "4. `freeze_2_sec`: exact moment of the decisive box entry / 1v1 / final pass 1.0-2.5 seconds BEFORE the shot "
+            "(strictly `freeze_1_sec + 1.5 <= freeze_2_sec <= climax_event_sec - 1.0`).\n"
+            "5. `climax_event_sec` (also set `goal_impact_sec` to the same value): exact second the ball crosses the goal line / hits the net.\n"
+            f"{factual_fields_spec}\n"
+            'Return ONLY valid JSON: {"possession_team_at_start": "...", "start_zone": "...", "had_turnover": true, '
+            '"actual_tactical_pattern": "...", "attack_direction": "left_to_right", "turnover_sec": 0.0, '
+            '"freeze_1_sec": 0.0, "freeze_1_truth": "...", "freeze_1_zone_label": "...", '
+            '"freeze_2_sec": 0.0, "freeze_2_truth": "...", "freeze_2_zone_label": "...", '
+            '"climax_event_sec": 0.0, "goal_impact_sec": 0.0, "reasoning": "..."}'
         )
     else:
         prompt = (
@@ -584,15 +1083,19 @@ def anchor_clip_tactical_events_vlm(
             "Every tile in the attached 1fps contact sheet is stamped with its exact timestamp `t=Xs` in the top-left corner.\n"
             "Look CAREFULLY at the TWO teams' jersey colors, wide broadcast camera framing (avoid any zoom/replay cuts!), and ball movement:\n"
             "1. `possession_team_at_start`: which team (by kit color) controls the ball at t=0s..2s.\n"
-            "2. `turnover_sec`: exact second possession changes (or 0.0 if the featured team already controls the ball).\n"
+            "2. `turnover_sec`: exact second possession changes (STRICTLY 0.0 if `had_turnover=false`!).\n"
             "3. `freeze_1_sec`: exact wide-camera tactical setup moment where the structural cause is clearest "
-            "(e.g., pressing shape triggered, midfield line stretched, or build-up bait drawn — strictly wide camera, NO bottom score banner!).\n"
-            "4. `freeze_2_sec`: exact second tactical turning point 2.0-5.0 seconds after `freeze_1_sec` and >= 1.5s before `climax_event_sec` "
-            "(the decisive pass lane, 1v1 dilemma, trap closure, or recovery sprint).\n"
-            "5. `climax_event_sec`: exact second of the decisive NON-GOAL climax (the line-breaking pass received, pressing turnover won, "
-            "defensive interception/stop, or big chance/save — strictly inside wide live play, NOT a goal!).\n\n"
-            'Return ONLY valid JSON: {"possession_team_at_start": "...", "turnover_sec": 0.0, '
-            '"freeze_1_sec": 0.0, "freeze_2_sec": 0.0, "climax_event_sec": 0.0, "reasoning": "..."}'
+            "(MUST be >= 5.0s into the clip and 4.0–8.0s BEFORE `climax_event_sec` — strictly wide camera, NO bottom score banner!).\n"
+            "4. `freeze_2_sec`: exact second tactical turning point 2.0–4.5 seconds after `freeze_1_sec` and 1.5–3.5s BEFORE `climax_event_sec` "
+            "(the decisive pass lane, progressive carry into the final third, box entry, trap closure, or recovery sprint).\n"
+            "5. `climax_event_sec`: exact second of the FINAL decisive NON-GOAL climax near the end of the clip (e.g., the shot/save/block, "
+            "decisive interception, or final line-breaking entry — typically in the final 2–5 seconds of the clip, NOT an early midfield pass!).\n"
+            f"{factual_fields_spec}\n"
+            'Return ONLY valid JSON: {"possession_team_at_start": "...", "start_zone": "...", "had_turnover": false, '
+            '"actual_tactical_pattern": "...", "attack_direction": "left_to_right", "turnover_sec": 0.0, '
+            '"freeze_1_sec": 0.0, "freeze_1_truth": "...", "freeze_1_zone_label": "...", '
+            '"freeze_2_sec": 0.0, "freeze_2_truth": "...", "freeze_2_zone_label": "...", '
+            '"climax_event_sec": 0.0, "reasoning": "..."}'
         )
 
     def _validate_and_normalize(parsed: Dict[str, Any], source: str, tokens: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
@@ -603,28 +1106,64 @@ def anchor_clip_tactical_events_vlm(
             raw_climax = parsed.get("goal_impact_sec", min(clip_dur - 1.5, 20.0))
         g_s = float(raw_climax)
         g_s = max(5.0, min(clip_dur - 0.5, g_s))
-        tv_s = float(parsed.get("turnover_sec", 0.0))
+        raw_tv = parsed.get("turnover_sec", 0.0)
+        had_tv = parsed.get("had_turnover")
+        if had_tv is None:
+            had_tv = bool(float(raw_tv or 0.0) >= 1.5)
+        else:
+            had_tv = bool(had_tv)
+        tv_s = float(raw_tv or 0.0) if had_tv else 0.0
         tv_s = max(0.0, min(g_s - 3.0, tv_s))
+        f1_min = max(4.0, tv_s) if clip_dur >= 14.0 else max(2.0, tv_s)
         f1_s = float(parsed.get("freeze_1_sec", max(tv_s + 1.5, g_s - 6.0)))
-        f1_s = max(max(2.0, tv_s), min(g_s - 2.5, f1_s))
+        f1_s = max(f1_min, min(g_s - 2.5, f1_s))
         f2_s = float(parsed.get("freeze_2_sec", max(f1_s + 2.0, g_s - 1.8)))
         f2_s = max(f1_s + 1.5, min(g_s - 0.6, f2_s))
+
+        sz = str(parsed.get("start_zone") or "midfield").strip().lower()
+        if sz not in _VALID_START_ZONES:
+            sz = "midfield"
+        pat = str(parsed.get("actual_tactical_pattern") or ("high_line_break" if eff_is_goal else "press_resistant_buildup")).strip().lower()
+        if pat not in _VALID_TACTICAL_PATTERNS:
+            pat = "high_line_break" if eff_is_goal else "press_resistant_buildup"
+        atk_dir = str(parsed.get("attack_direction") or "left_to_right").strip().lower()
+        if atk_dir not in ("left_to_right", "right_to_left"):
+            atk_dir = "left_to_right"
+
         out = {
-            "schema_version": "1.1_vlm_event_anchors",
+            "schema_version": "1.2_vlm_event_anchors",
             "action_type": eff_action_type,
             "is_goal": eff_is_goal,
             "video_path": str(vid_p),
             "clip_duration_sec": round(clip_dur, 2),
             "possession_team_at_start": str(parsed.get("possession_team_at_start") or "").strip(),
+            "start_zone": sz,
+            "had_turnover": had_tv,
+            "actual_tactical_pattern": pat,
+            "attack_direction": atk_dir,
             "turnover_sec": round(tv_s, 2),
             "freeze_1_sec": round(f1_s, 2),
+            "freeze_1_truth": str(parsed.get("freeze_1_truth") or "").strip(),
+            "freeze_1_zone_label": str(parsed.get("freeze_1_zone_label") or "").strip().upper()[:32] or None,
             "freeze_2_sec": round(f2_s, 2),
+            "freeze_2_truth": str(parsed.get("freeze_2_truth") or "").strip(),
+            "freeze_2_zone_label": str(parsed.get("freeze_2_zone_label") or "").strip().upper()[:32] or None,
             "climax_event_sec": round(g_s, 2),
             "goal_impact_sec": round(g_s, 2),
             "reasoning": str(parsed.get("reasoning") or "").strip(),
             "source": source,
             "contact_sheet": sheets[0]["path"],
         }
+        if isinstance(sb_clock, dict) and sb_clock.get("parsed"):
+            out["scoreboard_clock"] = sb_clock
+            out["match_minute"] = sb_clock.get("match_minute")
+            out["start_clock_mmss"] = sb_clock.get("start_clock_mmss")
+            out["end_clock_mmss"] = sb_clock.get("end_clock_mmss")
+            out["scoreline"] = sb_clock.get("scoreline")
+            out["scoreboard_home_team"] = sb_clock.get("scoreboard_home_team")
+            out["scoreboard_away_team"] = sb_clock.get("scoreboard_away_team")
+            out["scoreboard_home_abbr"] = sb_clock.get("scoreboard_home_abbr")
+            out["scoreboard_away_abbr"] = sb_clock.get("scoreboard_away_abbr")
         if tokens is not None:
             out["token_usage"] = tokens
         return out

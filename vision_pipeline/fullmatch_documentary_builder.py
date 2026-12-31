@@ -1423,6 +1423,8 @@ def map_golden_plate_overlays_to_beat(
     team_kit_map: Optional[Dict[str, str]] = None,
     freeze_homography_valid: bool = True,
     freeze_homography_err_deg: Optional[float] = None,
+    freeze_vlm_grounding: Optional[Dict[str, Any]] = None,
+    attack_dir_x: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
@@ -1775,13 +1777,301 @@ def map_golden_plate_overlays_to_beat(
                 })
             overlay_count += 1
 
+        # Helper: verify an open-space screen-% coordinate has NO defending player sitting on top of it
+        eff_atk_sign = -1.0 if float(attack_dir_x) < 0.0 else 1.0
+
+        def _is_clear_of_defenders(xy_pct: Sequence[float], min_clear_pct: float = 5.5) -> bool:
+            for dp in def_outfield:
+                if math.hypot(float(dp["pct"][0]) - float(xy_pct[0]), float(dp["pct"][1]) - float(xy_pct[1])) < min_clear_pct:
+                    return False
+            return True
+
+        def _find_open_space_ahead(
+            ref_pct: Sequence[float],
+            preferred_pct: Optional[Sequence[float]] = None,
+            min_clear_pct: float = 5.5,
+        ) -> List[float]:
+            rx, ry = float(ref_pct[0]), float(ref_pct[1])
+            cands: List[List[float]] = []
+            if isinstance(preferred_pct, (list, tuple)) and len(preferred_pct) >= 2:
+                px_v, py_v = float(preferred_pct[0]), float(preferred_pct[1])
+                if (px_v - rx) * eff_atk_sign >= 1.5 and _is_clear_of_defenders([px_v, py_v], min_clear_pct=min_clear_pct):
+                    return [round(max(10.0, min(90.0, px_v)), 2), round(max(20.0, min(72.0, py_v)), 2)]
+                cands.append([px_v, py_v])
+            for dx_step in (9.0, 14.0, 6.0, 18.0):
+                for dy_step in (0.0, -7.0, 7.0, -13.0, 13.0):
+                    cx_c = max(10.0, min(90.0, rx + eff_atk_sign * dx_step))
+                    cy_c = max(20.0, min(72.0, ry + dy_step))
+                    if (cx_c - rx) * eff_atk_sign >= 2.5:
+                        cands.append([round(cx_c, 2), round(cy_c, 2)])
+            # Prefer candidates completely clear of defenders; otherwise pick max clearance from nearest defender
+            clear_cands = [c for c in cands if _is_clear_of_defenders(c, min_clear_pct=min_clear_pct)]
+            if clear_cands:
+                return clear_cands[0]
+            if def_outfield and cands:
+                return max(
+                    cands,
+                    key=lambda c: min(math.hypot(float(dp["pct"][0]) - c[0], float(dp["pct"][1]) - c[1]) for dp in def_outfield),
+                )
+            return [round(max(10.0, min(90.0, rx + eff_atk_sign * 10.0)), 2), round(max(22.0, min(70.0, ry)), 2)]
+
+        def _resolve_ball_locked_carrier(preferred_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+            # Priority 1: VLM freeze-grounded carrier_track_id (verified on exact freeze frame)
+            vlm_car_tid = (freeze_vlm_grounding or {}).get("carrier_track_id")
+            if vlm_car_tid is not None:
+                vlm_car = next((p for p in att_outfield if int(p["track_id"]) == int(vlm_car_tid)), None)
+                if vlm_car is not None:
+                    return vlm_car
+            # Priority 2: Closest attacking player within <= 6.0% screen distance of detected ball!
+            eff_ball = (freeze_vlm_grounding or {}).get("ball_xy_pct") or freeze_ball_pct
+            if att_outfield and isinstance(eff_ball, (list, tuple)) and len(eff_ball) >= 2:
+                nearest_c = min(
+                    att_outfield,
+                    key=lambda p: math.hypot(float(p["pct"][0]) - float(eff_ball[0]), float(p["pct"][1]) - float(eff_ball[1])),
+                )
+                d_pct = math.hypot(float(nearest_c["pct"][0]) - float(eff_ball[0]), float(nearest_c["pct"][1]) - float(eff_ball[1]))
+                if d_pct <= 6.0:
+                    return nearest_c
+            # Priority 3: Named carrier/runner if present on freeze frame
+            named_sp = _find_snap_by_name(preferred_name)
+            if named_sp is not None and str(named_sp.get("team") or "") == attack_team:
+                return named_sp
+            # Priority 4: Closest attacking player to ball (even if >6%), else most central-forward attacker
+            if att_outfield and isinstance(eff_ball, (list, tuple)) and len(eff_ball) >= 2:
+                return min(att_outfield, key=lambda p: _metric_dist_m(p["pct"], eff_ball))
+            if att_outfield:
+                return sorted(att_outfield, key=lambda q: -eff_atk_sign * float(q["pct"][0]))[0]
+            return None
+
+        def _find_forward_teammate(carrier_sp: Dict[str, Any], preferred_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+            # Priority 1: VLM-verified forward target_track_id
+            vlm_tgt_tid = (freeze_vlm_grounding or {}).get("target_track_id")
+            if vlm_tgt_tid is not None and int(vlm_tgt_tid) != int(carrier_sp["track_id"]):
+                t_sp = next((p for p in att_outfield if int(p["track_id"]) == int(vlm_tgt_tid)), None)
+                if t_sp is not None and (float(t_sp["pct"][0]) - float(carrier_sp["pct"][0])) * eff_atk_sign >= -1.0:
+                    return t_sp
+            # Priority 2: Named unmarked runner strictly ahead of (or level with) carrier in attack_dir_x
+            nm_sp = _find_snap_by_name(preferred_name)
+            if (
+                nm_sp is not None
+                and int(nm_sp["track_id"]) != int(carrier_sp["track_id"])
+                and str(nm_sp.get("team") or "") == attack_team
+                and (float(nm_sp["pct"][0]) - float(carrier_sp["pct"][0])) * eff_atk_sign >= -1.0
+            ):
+                return nm_sp
+            # Priority 3: Nearest open attacking teammate strictly AHEAD of carrier in attack_dir_x!
+            cx_ref, cy_ref = float(carrier_sp["pct"][0]), float(carrier_sp["pct"][1])
+            fwd_mates = [
+                p for p in att_outfield
+                if int(p["track_id"]) != int(carrier_sp["track_id"])
+                and (float(p["pct"][0]) - cx_ref) * eff_atk_sign >= 2.0
+                and 3.0 <= _metric_dist_m(p["pct"], [cx_ref, cy_ref]) <= 30.0
+            ]
+            if fwd_mates:
+                # Prefer teammate furthest into open space (clear of defenders, forward in attack_dir_x)
+                fwd_mates.sort(
+                    key=lambda p: (
+                        0 if _is_clear_of_defenders(p["pct"], min_clear_pct=4.5) else 1,
+                        _metric_dist_m(p["pct"], [cx_ref, cy_ref]),
+                    )
+                )
+                return fwd_mates[0]
+            return None
+
         # 2) Rich DK FALCON Causal Freeze Compositions (True Metric 3D Pitch-Grid Projected Zones!)
-        if phase == "throughball_splits_high_line" and snap:
-            cam_sp = _find_snap_by_name((causal_context or {}).get("runner")) or (
-                min(att_outfield, key=lambda p: _metric_dist_m(p["pct"], freeze_ball_pct))
-                if (att_outfield and isinstance(freeze_ball_pct, (list, tuple)) and len(freeze_ball_pct) >= 2)
-                else next((p for p in sorted(att_outfield, key=lambda q: -float(q["pct"][0]))), None)
-            )
+        if phase == "factual_tactical_freeze" and snap:
+            car_sp = _resolve_ball_locked_carrier()
+            tgt_sp = _find_forward_teammate(car_sp) if car_sp is not None else None
+            close_def = None
+            vlm_def_tid = (freeze_vlm_grounding or {}).get("closest_defender_track_id")
+            if vlm_def_tid is not None:
+                close_def = next((p for p in def_outfield if int(p["track_id"]) == int(vlm_def_tid)), None)
+            if close_def is None and car_sp is not None:
+                close_def = _closest_defender_to(car_sp["pct"], max_m=18.0)
+
+            if car_sp is not None:
+                cx_p, cy_p = float(car_sp["pct"][0]), float(car_sp["pct"][1])
+                open_pct = _find_open_space_ahead(
+                    [cx_p, cy_p],
+                    preferred_pct=(freeze_vlm_grounding or {}).get("open_space_xy_pct"),
+                    min_clear_pct=5.5,
+                )
+                ox_m, oy_m = _pct_to_metric_m(open_pct)
+                z_lbl_fact = (
+                    str((freeze_vlm_grounding or {}).get("zone_label") or "").strip().upper()
+                    or str((causal_context or {}).get("zone_label") or "").strip().upper()
+                    or derive_pitch_zone_label(ox_m)
+                )
+                if len(att_outfield) >= 2 or len(def_outfield) >= 2:
+                    z_fact = build_metric_pitch_grid_zone(
+                        origin_x_m=max(10.0, min(88.0, ox_m - 6.0)),
+                        origin_y_m=max(8.0, min(52.0, oy_m - 5.0)),
+                        grid_cells=[(0, 0), (1, 0), (2, 0)],
+                        cell_w_m=5.0,
+                        cell_h_m=10.5,
+                        H_img_to_world=H_freeze,
+                        src_w=src_w,
+                        src_h=src_h,
+                        label=z_lbl_fact,
+                        zone_id="factual_open_space_zone",
+                        appear_at_frame=f_t2,
+                        corner_radius_px=10,
+                        grid_shape="1x3_strip",
+                        label_placement="above",
+                    )
+                    z_fact["anchoredPlayerCount"] = max(len(att_outfield), len(def_outfield))
+                    zones.append(z_fact)
+                    overlay_count += 1
+
+                # Carrier disc (real roster name pill ONLY if verified — NEVER generic 'CARRIER'!)
+                discs.append({
+                    "id": "carrier_focus_disc",
+                    "trackId": car_sp["track_id"],
+                    "team": car_sp.get("team"),
+                    "isReferee": False,
+                    "xPct": cx_p,
+                    "yPct": cy_p,
+                    "variant": "carrier",
+                    "appearAtFrame": f_t1,
+                    "radiusScale": 1.12,
+                })
+                car_lbl = _safe_tag_label(car_sp.get("name"), attack_team)
+                if car_lbl:
+                    tags.append({
+                        "id": "carrier_player_tag",
+                        "trackId": car_sp["track_id"],
+                        "playerName": car_sp.get("name"),
+                        "team": car_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": cx_p,
+                        "yPct": cy_p,
+                        "label": car_lbl,
+                        "variant": "player",
+                        "appearAtFrame": f_t1 + 3,
+                    })
+
+                # Forward attacking target teammate (strictly ahead in attack_dir_x!)
+                if tgt_sp is not None:
+                    tx_p, ty_p = float(tgt_sp["pct"][0]), float(tgt_sp["pct"][1])
+                    discs.append({
+                        "id": "forward_target_disc",
+                        "trackId": tgt_sp["track_id"],
+                        "team": tgt_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": tx_p,
+                        "yPct": ty_p,
+                        "variant": "focus",
+                        "appearAtFrame": f_t3,
+                        "radiusScale": 1.06,
+                    })
+                    tgt_lbl = _safe_tag_label(tgt_sp.get("name"), attack_team)
+                    if tgt_lbl:
+                        tags.append({
+                            "id": "forward_target_tag",
+                            "trackId": tgt_sp["track_id"],
+                            "playerName": tgt_sp.get("name"),
+                            "team": tgt_sp.get("team"),
+                            "isReferee": False,
+                            "xPct": tx_p,
+                            "yPct": ty_p,
+                            "label": tgt_lbl,
+                            "variant": "player",
+                            "appearAtFrame": f_t3 + 3,
+                        })
+                    # +1 overload badge ONLY on an unmarked attacking-team teammate within <= 20m!
+                    if _is_clear_of_defenders([tx_p, ty_p], min_clear_pct=5.5) and _metric_dist_m([tx_p, ty_p], [cx_p, cy_p]) <= 20.0:
+                        tags.append({
+                            "id": "att_overload_callout",
+                            "trackId": tgt_sp["track_id"],
+                            "team": attack_team,
+                            "isReferee": False,
+                            "xPct": round(max(8.0, min(92.0, tx_p + eff_atk_sign * 4.5)), 2),
+                            "yPct": ty_p,
+                            "label": "+1",
+                            "variant": "callout",
+                            "appearAtFrame": f_t3 + 8,
+                            "headOffsetPx": 86,
+                        })
+                    arrows.append({
+                        "id": "forward_pass_option_arrow",
+                        "fromXPct": cx_p,
+                        "fromYPct": cy_p,
+                        "toXPct": round(tx_p + (cx_p - tx_p) * 0.14, 2),
+                        "toYPct": round(ty_p + (cy_p - ty_p) * 0.14, 2),
+                        "curveLiftPx": 18,
+                        "dashed": True,
+                        "attackDirX": eff_atk_sign,
+                        "appearAtFrame": f_t3,
+                    })
+                    webs.append({
+                        "id": "att_progression_web",
+                        "pointsPct": [[cx_p, cy_p], [tx_p, ty_p]],
+                        "variant": "focus_web",
+                        "dashed": False,
+                        "appearAtFrame": f_t3,
+                    })
+                else:
+                    # Clean forward progression arrow into verified open space ahead of carrier
+                    arrows.append({
+                        "id": "open_space_progression_arrow",
+                        "fromXPct": cx_p,
+                        "fromYPct": cy_p,
+                        "toXPct": open_pct[0],
+                        "toYPct": open_pct[1],
+                        "curveLiftPx": 12,
+                        "dashed": False,
+                        "attackDirX": eff_atk_sign,
+                        "appearAtFrame": f_t3,
+                    })
+
+                # Closest defender (threat disc + VisionRadar + real name if known — ZERO +1 or 1V1 on defender!)
+                if close_def is not None:
+                    discs.append({
+                        "id": "close_def_disc",
+                        "trackId": close_def["track_id"],
+                        "team": close_def.get("team"),
+                        "isReferee": False,
+                        "xPct": close_def["pct"][0],
+                        "yPct": close_def["pct"][1],
+                        "variant": "threat",
+                        "appearAtFrame": f_t2,
+                        "radiusScale": 0.98,
+                    })
+                    radars.append({
+                        "id": "close_def_radar",
+                        "trackId": close_def["track_id"],
+                        "team": close_def.get("team"),
+                        "isReferee": False,
+                        "xPct": close_def["pct"][0],
+                        "yPct": close_def["pct"][1],
+                        "facingDeg": _bearing_deg(close_def["pct"], [cx_p, cy_p]),
+                        "fovDeg": 80,
+                        "blindDeg": 120,
+                        "radiusPx": 128,
+                        "appearAtFrame": f_t2,
+                    })
+                    cd_lbl = _safe_tag_label(close_def.get("name"), defend_team)
+                    if cd_lbl:
+                        tags.append({
+                            "id": "close_def_tag",
+                            "trackId": close_def["track_id"],
+                            "playerName": close_def.get("name"),
+                            "team": close_def.get("team"),
+                            "isReferee": False,
+                            "xPct": close_def["pct"][0],
+                            "yPct": close_def["pct"][1],
+                            "label": cd_lbl,
+                            "variant": "player",
+                            "appearAtFrame": f_t2 + 2,
+                        })
+
+                overlay_count += len(discs) + len(arrows) + len(radars) + len(webs)
+                zx_f = round(min(76.0, max(26.0, (cx_p + open_pct[0]) * 0.5)), 1)
+                zy_f = round(min(68.0, max(30.0, (cy_p + open_pct[1]) * 0.5)), 1)
+                zoom_target = {"xPct": zx_f, "yPct": zy_f, "maxScale": 1.30}
+
+        elif phase == "throughball_splits_high_line" and snap:
+            cam_sp = _resolve_ball_locked_carrier(preferred_name=(causal_context or {}).get("runner"))
             # Pick the defender CLOSEST to the ball / carrier (never an arbitrary trailing player 35yds behind!)
             cub_ref_pct = (cam_sp["pct"] if cam_sp is not None else focal_ref_pct)
             cub_named = _find_snap_by_name((causal_context or {}).get("beaten_defender"))
@@ -1789,24 +2079,36 @@ def map_golden_plate_overlays_to_beat(
                 cub_sp = cub_named
             else:
                 cub_sp = _closest_defender_to(cub_ref_pct, max_m=20.0) if cub_ref_pct is not None else None
-            mbp_sp = _find_snap_by_name("Kylian Mbappé")
+            mbp_sp = _find_snap_by_name("Kylian Mbappé") or (
+                _find_forward_teammate(cam_sp) if cam_sp is not None else None
+            )
             gul_sp = _find_snap_by_name((causal_context or {}).get("passer"))
 
             if cam_sp is not None:
-                cx_p, cy_p = cam_sp["pct"]
-                cam_xm, cam_ym = _pct_to_metric_m([cx_p, cy_p])
+                cx_p, cy_p = float(cam_sp["pct"][0]), float(cam_sp["pct"][1])
+                open_f1_pct = _find_open_space_ahead(
+                    [cx_p, cy_p],
+                    preferred_pct=(freeze_vlm_grounding or {}).get("open_space_xy_pct"),
+                    min_clear_pct=5.5,
+                )
+                ox1_m, oy1_m = _pct_to_metric_m(open_f1_pct)
+                z1_lbl = (
+                    str((freeze_vlm_grounding or {}).get("zone_label") or "").strip().upper()
+                    or str((causal_context or {}).get("zone_label") or "").strip().upper()
+                    or "EXPOSED CHANNEL"
+                )
                 # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
                 if len(def_outfield) >= 2 or len(att_outfield) >= 2:
                     z1_obj = build_metric_pitch_grid_zone(
-                        origin_x_m=min(86.0, max(20.0, cam_xm + 2.5)),
-                        origin_y_m=max(6.0, min(52.0, cam_ym - 6.0)),
+                        origin_x_m=min(86.0, max(12.0, ox1_m - 4.0)),
+                        origin_y_m=max(6.0, min(52.0, oy1_m - 6.0)),
                         grid_cells=[(0, 0), (1, 0), (2, 0)],
                         cell_w_m=5.5,
                         cell_h_m=12.0,
                         H_img_to_world=H_freeze,
                         src_w=src_w,
                         src_h=src_h,
-                        label="EXPOSED CHANNEL",
+                        label=z1_lbl,
                         zone_id="exposed_channel_zone",
                         appear_at_frame=f_t2,
                         corner_radius_px=10,
@@ -1817,25 +2119,25 @@ def map_golden_plate_overlays_to_beat(
                     zones.append(z1_obj)
                     overlay_count += 1
 
-                # Always tag the primary ball carrier on Freeze 1!
+                # Always spotlight primary ball carrier on Freeze 1 — real name pill ONLY (ZERO 'CARRIER' placeholder!)
                 discs.append({"id": "cam_focus_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_p, "yPct": cy_p, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.12})
                 cam_lbl = (
                     _safe_tag_label(cam_sp.get("name"), attack_team)
                     or _safe_tag_label((causal_context or {}).get("runner"), attack_team)
-                    or "CARRIER"
                 )
-                tags.append({
-                    "id": "cam_tag",
-                    "trackId": cam_sp["track_id"],
-                    "playerName": cam_sp.get("name") or (causal_context or {}).get("runner") or "",
-                    "team": cam_sp.get("team"),
-                    "isReferee": False,
-                    "xPct": cx_p,
-                    "yPct": cy_p,
-                    "label": cam_lbl,
-                    "variant": "player" if cam_lbl != "CARRIER" else "callout",
-                    "appearAtFrame": f_t1 + 3,
-                })
+                if cam_lbl:
+                    tags.append({
+                        "id": "cam_tag",
+                        "trackId": cam_sp["track_id"],
+                        "playerName": cam_sp.get("name") or (causal_context or {}).get("runner") or "",
+                        "team": cam_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": cx_p,
+                        "yPct": cy_p,
+                        "label": cam_lbl,
+                        "variant": "player",
+                        "appearAtFrame": f_t1 + 3,
+                    })
                 focus_nodes = [[cx_p, cy_p]]
 
                 if mbp_sp is not None and mbp_sp["track_id"] != cam_sp["track_id"]:
@@ -1843,13 +2145,27 @@ def map_golden_plate_overlays_to_beat(
                     mbp_lbl = _safe_tag_label(mbp_sp.get("name"), attack_team)
                     if mbp_lbl:
                         tags.append({"id": "mbp_tag", "trackId": mbp_sp["track_id"], "playerName": mbp_sp.get("name"), "team": mbp_sp.get("team"), "isReferee": False, "xPct": mbp_sp["pct"][0], "yPct": mbp_sp["pct"][1], "label": mbp_lbl, "variant": "player", "appearAtFrame": f_t3 + 3})
+                    # +1 overload badge STRICTLY on an attacking-team teammate (NEVER on a defender!)
+                    if _metric_dist_m(mbp_sp["pct"], [cx_p, cy_p]) <= 20.0 and _is_clear_of_defenders(mbp_sp["pct"], min_clear_pct=5.0):
+                        tags.append({
+                            "id": "att_overload_callout",
+                            "trackId": mbp_sp["track_id"],
+                            "team": attack_team,
+                            "isReferee": False,
+                            "xPct": round(max(8.0, min(92.0, float(mbp_sp["pct"][0]) + eff_atk_sign * 4.5)), 2),
+                            "yPct": mbp_sp["pct"][1],
+                            "label": "+1",
+                            "variant": "callout",
+                            "appearAtFrame": f_t3 + 8,
+                            "headOffsetPx": 86,
+                        })
                     focus_nodes.append(mbp_sp["pct"])
                     webs.append({"id": "att_focus_web", "pointsPct": focus_nodes, "variant": "focus_web", "dashed": False, "appearAtFrame": f_t3})
                     overlay_count += 1
 
-                # Relevance Filter for +1 / VisionRadar: ONLY attach to a defender within <= 20m of the active carrier/ball!
+                # Relevance Filter for VisionRadar: ONLY attach to a defender within <= 20m of the active carrier/ball (NEVER +1 on defender!)
                 if cub_sp is not None and _metric_dist_m(cub_sp["pct"], [cx_p, cy_p]) <= 20.0:
-                    p_origin = gul_sp["pct"] if gul_sp is not None else [max(16.0, cx_p - 26.0), min(78.0, cy_p + 12.0)]
+                    p_origin = gul_sp["pct"] if gul_sp is not None else [max(16.0, cx_p - eff_atk_sign * 22.0), min(78.0, cy_p + 10.0)]
                     face_deg = _bearing_deg(cub_sp["pct"], p_origin)
                     radars.append({
                         "id": "cubarsi_dilemma_radar",
@@ -1867,56 +2183,56 @@ def map_golden_plate_overlays_to_beat(
                     cub_lbl = _safe_tag_label(cub_sp.get("name"), defend_team)
                     if cub_lbl:
                         tags.append({"id": "cub_tag", "trackId": cub_sp["track_id"], "playerName": cub_sp.get("name"), "team": cub_sp.get("team"), "isReferee": False, "xPct": cub_sp["pct"][0], "yPct": cub_sp["pct"][1], "label": cub_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
-                    tags.append({"id": "dilemma_callout", "xPct": round(min(90.0, cub_sp["pct"][0] + 6.5), 2), "yPct": cub_sp["pct"][1], "label": "+1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
                     overlay_count += 2
 
-                # Grounded Arrow Origins: EVERY arrow MUST start on an actual tracked player's foot!
-                if gul_sp is not None:
+                # Grounded Arrow Origins: EVERY arrow starts on an actual tracked player's foot and aims into VERIFIED OPEN SPACE in attack_dir_x!
+                if gul_sp is not None and (cx_p - float(gul_sp["pct"][0])) * eff_atk_sign >= 1.0:
                     p_from = gul_sp["pct"]
-                    p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
                     arrows.append({
                         "id": "throughball_arrow",
                         "fromXPct": p_from[0],
                         "fromYPct": p_from[1],
-                        "toXPct": p_to[0],
-                        "toYPct": p_to[1],
+                        "toXPct": open_f1_pct[0],
+                        "toYPct": open_f1_pct[1],
                         "curveLiftPx": 34,
                         "dashed": True,
+                        "attackDirX": eff_atk_sign,
                         "appearAtFrame": f_t3,
                     })
                 arrows.append({
                     "id": "runner_sprint_arrow",
                     "fromXPct": cx_p,
                     "fromYPct": cy_p,
-                    "toXPct": round(min(92.0, cx_p + 15.0), 2),
-                    "toYPct": round(max(26.0, cy_p - 3.5), 2),
+                    "toXPct": open_f1_pct[0],
+                    "toYPct": open_f1_pct[1],
                     "curveLiftPx": 0,
                     "dashed": False,
+                    "attackDirX": eff_atk_sign,
                     "appearAtFrame": f_t3 + 4,
                 })
                 overlay_count += len(arrows) + 1
-                zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
+                zoom_target = {"xPct": round(min(78.0, max(28.0, (cx_p + open_f1_pct[0]) * 0.5)), 1), "yPct": round(min(68.0, max(32.0, (cy_p + open_f1_pct[1]) * 0.5)), 1), "maxScale": 1.32}
 
         elif phase == "box_1v1_cutback_lane" and snap:
-            # Resolve ALL 3 dilemma actors: (1) carrier, (2) closest defender, (3) free target runner!
-            att_ranked = sorted(att_outfield, key=lambda q: -float(q["pct"][0]))
-            # Carrier: prefer named carrier, else attacking player closest to ball, else most advanced attacker
-            cam_sp = _find_snap_by_name((causal_context or {}).get("carrier"))
-            if cam_sp is None and att_outfield and isinstance(freeze_ball_pct, (list, tuple)) and len(freeze_ball_pct) >= 2:
-                cam_sp = min(att_outfield, key=lambda p: _metric_dist_m(p["pct"], freeze_ball_pct))
-            if cam_sp is None and att_ranked:
-                cam_sp = att_ranked[0]
-
-            # Free target runner (e.g. Mbappé): distinct attacking player != carrier!
+            # Resolve ALL 3 dilemma actors: (1) ball-locked carrier, (2) closest defender, (3) free target runner!
+            cam_sp = _resolve_ball_locked_carrier(preferred_name=(causal_context or {}).get("carrier"))
+            # In a box cut-back (`box_1v1_cutback_lane`), the central penalty-spot striker may sit square/slightly pulled back from the byline winger!
             mbp_sp = _find_snap_by_name((causal_context or {}).get("unmarked_runner")) or _find_snap_by_name("Kylian Mbappé")
             if mbp_sp is not None and cam_sp is not None and mbp_sp["track_id"] == cam_sp["track_id"]:
                 mbp_sp = None
             if mbp_sp is None and cam_sp is not None:
-                others_att = [p for p in att_ranked if p["track_id"] != cam_sp["track_id"]]
-                if others_att:
-                    # Prefer attacking teammate closest to central box / within 28m of carrier
-                    others_att.sort(key=lambda p: abs(float(p["pct"][1]) - 44.0) + 0.5 * abs(float(p["pct"][0]) - 58.0))
-                    mbp_sp = others_att[0]
+                mbp_sp = _find_forward_teammate(cam_sp)
+            if mbp_sp is None and cam_sp is not None:
+                # Allow central penalty-box cutback teammate within <= 22m (NEVER a trailing midfield player 30m behind!)
+                box_mates = [
+                    p for p in att_outfield
+                    if int(p["track_id"]) != int(cam_sp["track_id"])
+                    and float(p["pct"][0]) >= 50.0
+                    and _metric_dist_m(p["pct"], cam_sp["pct"]) <= 22.0
+                ]
+                if box_mates:
+                    box_mates.sort(key=lambda p: abs(float(p["pct"][1]) - 44.0) + 0.5 * abs(float(p["pct"][0]) - 62.0))
+                    mbp_sp = box_mates[0]
 
             # Closest defender to carrier (within <= 20m — NEVER distant midfielder!)
             cub_named = _find_snap_by_name((causal_context or {}).get("beaten_defender"))
@@ -1929,14 +2245,21 @@ def map_golden_plate_overlays_to_beat(
             gk_sp = next((p for p in snap if p.get("is_gk")), None)
 
             if cam_sp is not None and mbp_sp is not None:
-                cx_c, cy_c = cam_sp["pct"]
-                mx_p, my_p = mbp_sp["pct"]
-                target_x = round(min(78.0, max(mx_p + 8.0, (mx_p + cx_c) * 0.54)), 2)
-                target_y = round(max(34.0, min(58.0, (my_p + cy_c) * 0.50)), 2)
-                tgt_xm, tgt_ym = _pct_to_metric_m([target_x, target_y])
+                cx_c, cy_c = float(cam_sp["pct"][0]), float(cam_sp["pct"][1])
+                mx_p, my_p = float(mbp_sp["pct"][0]), float(mbp_sp["pct"][1])
+                open_f2_pct = _find_open_space_ahead(
+                    [cx_c, cy_c],
+                    preferred_pct=(freeze_vlm_grounding or {}).get("open_space_xy_pct") or [round((mx_p + cx_c) * 0.54, 2), round((my_p + cy_c) * 0.50, 2)],
+                    min_clear_pct=5.0,
+                )
+                tgt_xm, tgt_ym = _pct_to_metric_m(open_f2_pct)
                 # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
                 if len(att_outfield) >= 2:
-                    eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else tgt_xm)
+                    eff_zone_lbl = (
+                        str((freeze_vlm_grounding or {}).get("zone_label") or "").strip().upper()
+                        or str((causal_context or {}).get("zone_label") or "").strip().upper()
+                        or derive_pitch_zone_label(zone_x_m if zone_x_m is not None else tgt_xm)
+                    )
                     z2_obj = build_metric_pitch_grid_zone(
                         origin_x_m=max(48.0, min(94.0, tgt_xm - 4.5)),
                         origin_y_m=max(10.0, min(50.0, tgt_ym - 6.0)),
@@ -1956,49 +2279,49 @@ def map_golden_plate_overlays_to_beat(
                     z2_obj["anchoredPlayerCount"] = len(att_outfield)
                     zones.append(z2_obj)
 
-                # Highlight & tag ALL 3 dilemma actors: (1) carrier, (2) closest defender, (3) free target runner!
+                # Highlight ALL 3 dilemma actors (real roster names ONLY — ZERO 'CARRIER'/'RUNNER'/'1V1' placeholders!)
                 discs.append({"id": "cam_carrier_disc", "trackId": cam_sp["track_id"], "team": cam_sp.get("team"), "isReferee": False, "xPct": cx_c, "yPct": cy_c, "variant": "carrier", "appearAtFrame": f_t1, "radiusScale": 1.15})
                 cam_lbl2 = (
                     _safe_tag_label(cam_sp.get("name"), attack_team)
                     or _safe_tag_label((causal_context or {}).get("carrier"), attack_team)
-                    or "CARRIER"
                 )
-                tags.append({
-                    "id": "cam_tag",
-                    "trackId": cam_sp["track_id"],
-                    "playerName": cam_sp.get("name") or (causal_context or {}).get("carrier") or "",
-                    "team": cam_sp.get("team"),
-                    "isReferee": False,
-                    "xPct": cx_c,
-                    "yPct": cy_c,
-                    "label": cam_lbl2,
-                    "variant": "player" if cam_lbl2 != "CARRIER" else "callout",
-                    "appearAtFrame": f_t1 + 3,
-                })
+                if cam_lbl2:
+                    tags.append({
+                        "id": "cam_tag",
+                        "trackId": cam_sp["track_id"],
+                        "playerName": cam_sp.get("name") or (causal_context or {}).get("carrier") or "",
+                        "team": cam_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": cx_c,
+                        "yPct": cy_c,
+                        "label": cam_lbl2,
+                        "variant": "player",
+                        "appearAtFrame": f_t1 + 3,
+                    })
 
                 discs.append({"id": "mbp_focus_disc", "trackId": mbp_sp["track_id"], "team": mbp_sp.get("team"), "isReferee": False, "xPct": mx_p, "yPct": my_p, "variant": "focus", "appearAtFrame": f_t3, "radiusScale": 1.12})
                 mbp_lbl2 = (
                     _safe_tag_label(mbp_sp.get("name"), attack_team)
                     or _safe_tag_label((causal_context or {}).get("unmarked_runner"), attack_team)
-                    or "RUNNER"
                 )
-                tags.append({
-                    "id": "mbp_tag",
-                    "trackId": mbp_sp["track_id"],
-                    "playerName": mbp_sp.get("name") or (causal_context or {}).get("unmarked_runner") or "",
-                    "team": mbp_sp.get("team"),
-                    "isReferee": False,
-                    "xPct": mx_p,
-                    "yPct": my_p,
-                    "label": mbp_lbl2,
-                    "variant": "player" if mbp_lbl2 != "RUNNER" else "callout",
-                    "appearAtFrame": f_t3 + 3,
-                })
+                if mbp_lbl2:
+                    tags.append({
+                        "id": "mbp_tag",
+                        "trackId": mbp_sp["track_id"],
+                        "playerName": mbp_sp.get("name") or (causal_context or {}).get("unmarked_runner") or "",
+                        "team": mbp_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": mx_p,
+                        "yPct": my_p,
+                        "label": mbp_lbl2,
+                        "variant": "player",
+                        "appearAtFrame": f_t3 + 3,
+                    })
 
                 # Dashed white sightline connecting carrier -> free target runner
                 webs.append({"id": "cutback_sightline", "pointsPct": [[cx_c, cy_c], [mx_p, my_p]], "variant": "sightline", "dashed": True, "appearAtFrame": f_t2 + 4})
 
-                # Closest dilemma defender: threat disc + 360° VisionRadar + tag!
+                # Closest dilemma defender: threat disc + 360° VisionRadar + real name tag if verified!
                 dilemma_sp = cub_sp or gk_sp
                 if dilemma_sp is not None:
                     discs.append({"id": "def_dilemma_disc", "trackId": dilemma_sp["track_id"], "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "variant": "threat", "appearAtFrame": f_t2, "radiusScale": 1.04})
@@ -2022,23 +2345,25 @@ def map_golden_plate_overlays_to_beat(
                     })
                     if d_lbl:
                         tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "playerName": dilemma_sp.get("name") or (causal_context or {}).get("beaten_defender") or "", "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
-                    tags.append({"id": "box_1v1_callout", "xPct": round(min(90.0, dilemma_sp["pct"][0] + 6.5), 2), "yPct": dilemma_sp["pct"][1], "label": "1V1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
 
                 # BOTH Dilemma Option Arrows (strictly grounded on carrier's feet!):
-                # Option A: Dashed pass-option arrow to free target runner / cut-back corridor
-                arrows.append({
-                    "id": "cutback_pass_option_arrow",
-                    "fromXPct": cx_c,
-                    "fromYPct": cy_c,
-                    "toXPct": round(mx_p + (cx_c - mx_p) * 0.14, 2),
-                    "toYPct": round(my_p + (cy_c - my_p) * 0.14, 2),
-                    "curveLiftPx": 16,
-                    "dashed": True,
-                    "appearAtFrame": f_t3,
-                })
-                # Option B: Short solid drive/shot arrow toward goal / near post
-                goal_tx = round(min(92.0, cx_c + 10.5), 2)
-                goal_ty = round(max(22.0, cy_c - 11.5), 2)
+                # Option A: Dashed cut-back pass arrow to free target runner (inside box cutback may pull square/back to penalty spot!)
+                is_box_cutback_arrow = bool(float(cx_c) >= 58.0 and (mx_p - cx_c) * eff_atk_sign < 0.0)
+                if (mx_p - cx_c) * eff_atk_sign >= -1.5 or is_box_cutback_arrow:
+                    arrows.append({
+                        "id": "cutback_pass_option_arrow",
+                        "fromXPct": cx_c,
+                        "fromYPct": cy_c,
+                        "toXPct": round(mx_p + (cx_c - mx_p) * 0.14, 2),
+                        "toYPct": round(my_p + (cy_c - my_p) * 0.14, 2),
+                        "curveLiftPx": 16,
+                        "dashed": True,
+                        "attackDirX": eff_atk_sign,
+                        "isBackwardReset": is_box_cutback_arrow,
+                        "appearAtFrame": f_t3,
+                    })
+                goal_tx = round(max(8.0, min(92.0, cx_c + eff_atk_sign * 10.5)), 2)
+                goal_ty = round(max(22.0, cy_c - 10.0), 2)
                 arrows.append({
                     "id": "carrier_shot_option_arrow",
                     "fromXPct": cx_c,
@@ -2047,11 +2372,12 @@ def map_golden_plate_overlays_to_beat(
                     "toYPct": goal_ty,
                     "curveLiftPx": 0,
                     "dashed": False,
+                    "attackDirX": eff_atk_sign,
                     "appearAtFrame": f_t4,
                 })
                 overlay_count += 7
-                zx = round(min(76.0, max(46.0, (mx_p + cx_c) * 0.5)), 1)
-                zy = round(min(64.0, max(38.0, (my_p + cy_c) * 0.5)), 1)
+                zx = round(min(76.0, max(36.0, (mx_p + cx_c) * 0.5)), 1)
+                zy = round(min(64.0, max(36.0, (my_p + cy_c) * 0.5)), 1)
                 zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.32}
 
             elif mbp_sp is not None or cam_sp is not None:
@@ -2214,6 +2540,22 @@ def map_golden_plate_overlays_to_beat(
 
         # Snap EVERY spotlight ring (`discs`) and arrow origin strictly to a tracked player's foot (<= 2.5% dist!)
         discs, arrows = _enforce_grounded_discs_and_arrows(discs, arrows, snap, max_dist_pct=2.5)
+        # Hard Attack-Direction Filter on arrows: NEVER render a forward arrow pointing backwards opposite attack_dir_x!
+        dir_checked_arrows: List[Dict[str, Any]] = []
+        for arr_a in arrows:
+            if bool(arr_a.get("isBackwardReset")):
+                dir_checked_arrows.append(arr_a)
+                continue
+            dx_a = float(arr_a.get("toXPct", 0.0)) - float(arr_a.get("fromXPct", 0.0))
+            if dx_a * eff_atk_sign < -2.5:
+                logger.info(
+                    "[ArrowDirGuard] Dropping backward arrow '%s' (dx=%.1f%% opposite attack_dir_x=%.0f)",
+                    arr_a.get("id"), dx_a, eff_atk_sign,
+                )
+                continue
+            arr_a.setdefault("attackDirX", eff_atk_sign)
+            dir_checked_arrows.append(arr_a)
+        arrows = dir_checked_arrows
         # Deduplicate overlapping parallel arrows so pockets stay crisp and uncluttered
         arrows = _deduplicate_and_route_arrows(arrows, zones)
 
@@ -2481,6 +2823,30 @@ def validate_golden_plate_render_gate(
         errors.append(f"climax_event_sec/t_climax_s={t_climax} is outside sliced clip window [0, {slice_dur}]")
 
     is_goal_payload = bool(meta.get("is_goal", str(meta.get("action_type") or "goal").lower() == "goal"))
+    from vision_pipeline.tactical_director import (
+        find_placeholder_role_violations,
+        find_turnover_hallucination_violations,
+    )
+
+    # Hard Gate (a) ClockMinuteGate: match_minute and Intro/Outro badges MUST match broadcast scoreboard clock!
+    sb_clock_meta = meta.get("scoreboard_clock") if isinstance(meta.get("scoreboard_clock"), dict) else None
+    if sb_clock_meta and sb_clock_meta.get("match_minute") is not None:
+        sb_min_expected = int(sb_clock_meta["match_minute"])
+        meta_min_actual = meta.get("match_minute")
+        if meta_min_actual is not None and int(meta_min_actual) != sb_min_expected:
+            errors.append(
+                f"ClockMinuteGate failed: payload.metadata.match_minute={meta_min_actual} != "
+                f"broadcast scoreboard clock minute {sb_min_expected} ({sb_clock_meta.get('start_clock_mmss')})"
+            )
+
+    had_turnover_meta = meta.get("had_turnover")
+    att_team_meta = str(meta.get("attack_team") or "").strip().upper()
+    atk_dir_meta = str(meta.get("attack_direction") or "").strip().lower()
+    atk_dir_sign_gate: Optional[float] = (
+        -1.0 if atk_dir_meta == "right_to_left" else (1.0 if atk_dir_meta == "left_to_right" else None)
+    )
+    sb_home_expected = str(meta.get("scoreboard_home_team") or "").strip().upper()
+    sb_away_expected = str(meta.get("scoreboard_away_team") or "").strip().upper()
 
     # V5 Gate (a): Ban silent SAPI fallback
     meta_tts = str(meta.get("tts_engine") or "").strip().lower()
@@ -2615,6 +2981,65 @@ def validate_golden_plate_render_gate(
             ):
                 if ui_v and re.search(r"\bWINNER\b|\bCLINICAL FINISH\b", str(ui_v), re.I):
                     errors.append(f"NonGoalCardGate failed: {bid_cur} {ui_k} leaked goal label '{ui_v}'")
+
+        # Hard Gate (a2) ClockMinuteGate on Intro/Outro badges + ScoreboardOrderGate on StatsProofCard
+        phi_chk2 = dd.get("paradoxHookIntro") if isinstance(dd.get("paradoxHookIntro"), dict) else {}
+        spc_chk2 = dd.get("statsProofCard") if isinstance(dd.get("statsProofCard"), dict) else {}
+        if sb_clock_meta and sb_clock_meta.get("match_minute") is not None:
+            exp_min_s = f"{int(sb_clock_meta['match_minute'])}'"
+            for card_k, card_val in (("paradoxHookIntro.scoreline", phi_chk2.get("scoreline")), ("statsProofCard.scoreline", spc_chk2.get("scoreline"))):
+                if card_val and re.search(r"\b\d{1,3}'", str(card_val)) and exp_min_s not in str(card_val):
+                    errors.append(f"ClockMinuteGate failed: {bid_cur} {card_k}='{card_val}' does not match scoreboard minute {exp_min_s}")
+        if sb_home_expected and sb_away_expected and spc_chk2:
+            spc_h = str(spc_chk2.get("homeTeam") or "").strip().upper()
+            spc_a = str(spc_chk2.get("awayTeam") or "").strip().upper()
+            if spc_h and spc_a and (spc_h != sb_home_expected or spc_a != sb_away_expected):
+                errors.append(
+                    f"ScoreboardOrderGate failed: StatsProofCard has ({spc_h} vs {spc_a}) != scoreboard ({sb_home_expected} vs {sb_away_expected})"
+                )
+
+        # Hard Gate (b) TurnoverFactGate: when had_turnover == False, ban turnover/steal/counter-attack claims in narration!
+        narr_cur = str(dd.get("narrationText") or "")
+        if had_turnover_meta is False and narr_cur:
+            tv_v = find_turnover_hallucination_violations(narr_cur, False)
+            if tv_v:
+                errors.append(f"TurnoverFactGate failed: {bid_cur} hallucinated turnover {tv_v} when had_turnover=False")
+
+        # Hard Gate (c) PlaceholderBanGate: zero 'CARRIER', 'RUNNER', '1V1', 'the carrier', 'the runner' in VO or pills!
+        if narr_cur and role_cur not in ("paradox_hook", "stats_proof_outro"):
+            ph_v = find_placeholder_role_violations(narr_cur)
+            if ph_v:
+                errors.append(f"PlaceholderBanGate failed: {bid_cur} VO contains placeholder(s) {ph_v}")
+        for st_ph in (dd.get("spokenTags") or []):
+            if isinstance(st_ph, dict):
+                lbl_ph = str(st_ph.get("label") or "").strip()
+                if lbl_ph.upper() in ("CARRIER", "RUNNER", "1V1"):
+                    errors.append(f"PlaceholderBanGate failed: {bid_cur} spokenTag has placeholder label '{lbl_ph}'")
+        for tg_ph in (dkf_check.get("tags") or []):
+            if not isinstance(tg_ph, dict):
+                continue
+            lbl_ph = str(tg_ph.get("label") or "").strip()
+            if lbl_ph.upper() in ("CARRIER", "RUNNER", "1V1"):
+                errors.append(f"PlaceholderBanGate failed: {bid_cur} dkFalcon.tag has placeholder label '{lbl_ph}'")
+            # Hard Gate (d) OverloadTeamGate: NEVER allow '+1' overload badge on a defending-team player!
+            if lbl_ph == "+1" and att_team_meta:
+                tg_tm = str(tg_ph.get("team") or "").strip().upper()
+                if not tg_tm or tg_tm != att_team_meta:
+                    errors.append(f"OverloadTeamGate failed: {bid_cur} '+1' badge attached to team='{tg_tm}' != attack_team '{att_team_meta}'")
+
+        # Hard Gate (e) ArrowDirectionGate: every non-reset arrow must align with attack_direction!
+        for arr_g in (dkf_check.get("arrows") or []):
+            if not isinstance(arr_g, dict) or bool(arr_g.get("isBackwardReset")):
+                continue
+            arr_dir_s = arr_g.get("attackDirX")
+            eff_dir_s = float(arr_dir_s) if arr_dir_s is not None else atk_dir_sign_gate
+            if eff_dir_s is not None and arr_g.get("fromXPct") is not None and arr_g.get("toXPct") is not None:
+                dx_g = float(arr_g["toXPct"]) - float(arr_g["fromXPct"])
+                if dx_g * eff_dir_s < -3.0:
+                    errors.append(
+                        f"ArrowDirectionGate failed: {bid_cur} arrow '{arr_g.get('id')}' points backwards "
+                        f"(dx={dx_g:.1f}% opposite attack_dir={eff_dir_s:+.0f})"
+                    )
 
         role = str(dd.get("beatRole") or "")
         if role in ("paradox_hook", "stats_proof_outro"):
@@ -2826,6 +3251,7 @@ def build_golden_plate_proof_payload(
 
     freeze_homography_sources: Dict[str, str] = {}
     freeze_homography_audit: Dict[str, Dict[str, Any]] = {}
+    freeze_vlm_audit: Dict[str, Dict[str, Any]] = {}
     kit_audit_events: List[Dict[str, Any]] = []
 
     ws_sum = sc.get("whoscored_chain_summary") or {}
@@ -2836,7 +3262,39 @@ def build_golden_plate_proof_payload(
     action_spec = get_action_type_spec(action_type=action_type_val, is_goal=is_goal_val)
     action_type_val = str(action_spec["action_type"])
     is_goal_val = bool(action_spec["is_goal"])
-    match_min_val = sc.get("match_minute") or (sc.get("match_context") or {}).get("minute")
+    sb_clock_sc = sc.get("scoreboard_clock") if isinstance(sc.get("scoreboard_clock"), dict) else (
+        (sc.get("vlm_event_anchors") or {}).get("scoreboard_clock")
+        if isinstance((sc.get("vlm_event_anchors") or {}).get("scoreboard_clock"), dict)
+        else None
+    )
+    # Exact scoreboard left=home, right=away ordering (NEVER flipped when home team attacks!)
+    sb_home_name = str(
+        sc.get("scoreboard_home_team")
+        or (sb_clock_sc or {}).get("scoreboard_home_team")
+        or home_nm_roster
+    ).strip()
+    sb_away_name = str(
+        sc.get("scoreboard_away_team")
+        or (sb_clock_sc or {}).get("scoreboard_away_team")
+        or away_nm_roster
+    ).strip()
+    attack_dir_str = str(
+        sc.get("attack_direction")
+        or (sc.get("vlm_event_anchors") or {}).get("attack_direction")
+        or "left_to_right"
+    ).strip().lower()
+    attack_dir_x_val = -1.0 if attack_dir_str == "right_to_left" else 1.0
+    had_turnover_val = sc.get("had_turnover")
+    if had_turnover_val is None and isinstance(sc.get("vlm_event_anchors"), dict):
+        had_turnover_val = sc["vlm_event_anchors"].get("had_turnover")
+    start_zone_val = sc.get("start_zone") or (sc.get("vlm_event_anchors") or {}).get("start_zone")
+    actual_pattern_val = sc.get("actual_tactical_pattern") or (sc.get("vlm_event_anchors") or {}).get("actual_tactical_pattern")
+
+    match_min_val = (
+        (sb_clock_sc or {}).get("match_minute")
+        or sc.get("match_minute")
+        or (sc.get("match_context") or {}).get("minute")
+    )
     match_min_int = int(match_min_val) if match_min_val is not None else (87 if (is_goal_val and {att_team.upper(), def_team.upper()} == {"BAR", "REA"}) else 30)
 
     t_climax_s = float(sc.get("climax_event_sec", sc.get("t_climax_s", 20.0)))
@@ -2982,8 +3440,8 @@ def build_golden_plate_proof_payload(
                 "chapterBannerPosition": "top-center",
                 "chapterBannerDurationSec": 2.0,
                 "paradoxHookIntro": {
-                    "homeTeam": def_name.upper(),
-                    "awayTeam": att_name.upper(),
+                    "homeTeam": sb_home_name.upper(),
+                    "awayTeam": sb_away_name.upper(),
                     "scoreline": action_badge,
                     "actionType": action_type_val,
                     "isGoal": is_goal_val,
@@ -3058,6 +3516,7 @@ def build_golden_plate_proof_payload(
         freeze_homog_H: Optional[np.ndarray] = None
         freeze_homog_valid: bool = True
         freeze_homog_err_deg: Optional[float] = None
+        freeze_vlm_g: Optional[Dict[str, Any]] = None
         fz_bgr: Optional[np.ndarray] = None
         team_kit_map_fz: Dict[str, str] = {}
         beat_freeze_source_s: Optional[float] = None
@@ -3145,6 +3604,33 @@ def build_golden_plate_proof_payload(
                     bxy = nkf.get("ball_xy")
                     if isinstance(bxy, (list, tuple)) and len(bxy) >= 2 and bxy[0] is not None:
                         freeze_ball_pct_val = _px_to_pct(bxy, src_w, src_h)
+            # Freeze-Frame VLM Ball, Carrier, Open-Space & Real Player Identification
+            if extract_media and fz_bgr is not None and freeze_snap:
+                try:
+                    from vision_pipeline.action_anchor import ground_freeze_ball_carrier_and_players_vlm
+                    freeze_vlm_g = ground_freeze_ball_carrier_and_players_vlm(
+                        frame_bgr=fz_bgr,
+                        freeze_snap=freeze_snap,
+                        roster_allowlist=roster_allowlist,
+                        attack_team=att_team,
+                        defend_team=def_team,
+                        attack_direction=attack_dir_str,
+                        freeze_truth=str((causal_ctx or {}).get("freeze_truth") or ""),
+                        out_dir=run_p,
+                        cache_tag=bid,
+                    )
+                    if freeze_vlm_g.get("ball_xy_pct"):
+                        freeze_ball_pct_val = list(freeze_vlm_g["ball_xy_pct"])
+                    id_by_tid = {int(x["track_id"]): x for x in (freeze_vlm_g.get("identified_players") or []) if x.get("name")}
+                    if id_by_tid:
+                        for sp_i in freeze_snap:
+                            tid_i = int(sp_i.get("track_id", -1))
+                            if tid_i in id_by_tid and not sp_i.get("name"):
+                                sp_i["name"] = id_by_tid[tid_i]["name"]
+                                verified_by_tid[tid_i] = {"name": id_by_tid[tid_i]["name"], "team": sp_i.get("team")}
+                    freeze_vlm_audit[bid] = freeze_vlm_g
+                except Exception as exc:
+                    logger.warning("[FreezeVLM] Non-fatal skip for %s: %s", bid, exc)
             # Resolve real pitch X-coordinate (meters, 0..105) for football-accurate zone naming!
             ass_end_x = (ws_sum.get("assist") or {}).get("endX")
             goal_x_ws = (ws_sum.get("goal") or {}).get("x")
@@ -3335,6 +3821,8 @@ def build_golden_plate_proof_payload(
             team_kit_map=team_kit_map_fz,
             freeze_homography_valid=freeze_homog_valid,
             freeze_homography_err_deg=freeze_homog_err_deg,
+            freeze_vlm_grounding=freeze_vlm_g,
+            attack_dir_x=attack_dir_x_val,
         )
         # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
         # track the primary visible attacking carrier/runner in this window so no live beat is naked!
@@ -3681,8 +4169,8 @@ def build_golden_plate_proof_payload(
                 "backdropDimOpacity": 0.88,
                 "statsProofCard": {
                     "title": "TACTICAL VERDICT",
-                    "homeTeam": def_name.upper(),
-                    "awayTeam": att_name.upper(),
+                    "homeTeam": sb_home_name.upper(),
+                    "awayTeam": sb_away_name.upper(),
                     "scoreline": action_badge,
                     "actionType": action_type_val,
                     "isGoal": is_goal_val,
@@ -3711,9 +4199,9 @@ def build_golden_plate_proof_payload(
         cursor_s += outro_dur_exact
 
     payload: Dict[str, Any] = {
-        "title": f"{'EL CLÁSICO' if is_el_clasico else f'{def_name} vs {att_name}'} · TACTICAL BREAKDOWN",
-        "homeTeam": def_name,
-        "awayTeam": att_name,
+        "title": f"{'EL CLÁSICO' if is_el_clasico else f'{sb_home_name} vs {sb_away_name}'} · TACTICAL BREAKDOWN",
+        "homeTeam": sb_home_name,
+        "awayTeam": sb_away_name,
         "score": f"{match_min_int}'" if is_el_clasico else "LIVE",
         "segments": segments,
         "subtitles": subtitles,
@@ -3724,6 +4212,15 @@ def build_golden_plate_proof_payload(
             "action_type": action_type_val,
             "is_goal": is_goal_val,
             "match_minute": match_min_int,
+            "scoreboard_clock": sb_clock_sc,
+            "scoreboard_home_team": sb_home_name,
+            "scoreboard_away_team": sb_away_name,
+            "attack_team": att_team,
+            "defend_team": def_team,
+            "attack_direction": attack_dir_str,
+            "start_zone": start_zone_val,
+            "had_turnover": had_turnover_val,
+            "actual_tactical_pattern": actual_pattern_val,
             "public_mode": bool(public_mode),
             "director_mode": str(sc.get("director_mode") or "unknown"),
             "tts_engine": sc.get("tts_engine"),
@@ -3734,6 +4231,7 @@ def build_golden_plate_proof_payload(
             },
             "freeze_homography_sources": freeze_homography_sources,
             "freeze_homography_audit": freeze_homography_audit,
+            "freeze_vlm_grounding": freeze_vlm_audit,
             "kit_and_referee_audit_drops": kit_audit_events,
             "climax_event_sec": round(t_climax_s, 2),
             "t_climax_s": round(t_climax_s, 2),

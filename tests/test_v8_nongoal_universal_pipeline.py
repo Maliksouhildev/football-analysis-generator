@@ -191,7 +191,7 @@ class TestUniversalNonGoalPipeline(unittest.TestCase):
                 llm_fn=lambda _p, _s: {
                     "narrations": {
                         "gp_01_live_buildup": "Real Madrid play wide, forcing their midfielder toward the touchline.",
-                        "gp_02_freeze_cause1": "Pedri closes the inside angle—trapping the carrier with zero backward escape.",
+                        "gp_02_freeze_cause1": "Pedri closes the inside angle—trapping the full-back with zero backward escape.",
                         "gp_03_live_transition": "Raphinha sprints across to lock the sideline, cutting off the safety pass.",
                         "gp_04_freeze_cause2": "Step inside and Pedri intercepts; play wide and Raphinha wins it.",
                         "gp_05_live_climax": "Pedri steps in cleanly, forcing the high turnover.",
