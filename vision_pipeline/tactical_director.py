@@ -2245,7 +2245,14 @@ def synthesize_storyboard_audio(
     and locks snappy segment durations (`speed=1.15`, `tail_pad_sec=0.20`).
     """
     from src.rendering.audio_engine import AudioEngine
-    from vision_pipeline.audio_mastering import apply_pronunciation_overrides, load_pronunciation_lexicon
+    from vision_pipeline.audio_mastering import (
+        AUDIO_FIRST_PAD_SEC,
+        MAX_INTER_BEAT_SILENCE_SEC,
+        MIN_BEAT_AUDIO_MARGIN_SEC,
+        apply_pronunciation_overrides,
+        load_pronunciation_lexicon,
+        trim_wav_silence,
+    )
 
     sb_path = Path(storyboard_path)
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
@@ -2270,7 +2277,7 @@ def synthesize_storyboard_audio(
 
         sub_segs = beat.get("sub_segments")
         if isinstance(sub_segs, list) and len(sub_segs) >= 2 and btype == "live":
-            # Sub-beat event-aligned synthesis: pre-event at 0.0s, event action anchored at t_turnover ±0.8s
+            # Sub-beat event-aligned synthesis: trim >80ms silence, anchor action verb within ±0.25s, <=0.45s gap
             sub_inputs: List[Dict[str, Any]] = []
             for s_item in sub_segs:
                 s_copy = dict(s_item)
@@ -2283,7 +2290,8 @@ def synthesize_storyboard_audio(
                 beat_duration_s=beat_span_s,
                 voice=voice,
                 speed=beat_speed,
-                max_silence_s=1.2,
+                max_silence_s=MAX_INTER_BEAT_SILENCE_SEC,
+                anchor_on_verb=True,
             )
             dur_sec = float(sb_res["duration_sec"])
             beat["sub_segments"] = [
@@ -2291,29 +2299,46 @@ def synthesize_storyboard_audio(
                 for s_out in sb_res["sub_segments"]
             ]
             beat["max_internal_silence_s"] = sb_res["max_internal_silence_s"]
-            seg_dur = max(beat_span_s, math.ceil((dur_sec + eff_pad) * 30.0) / 30.0)
+            beat["speech_start_s"] = sb_res.get("speech_start_s", 0.0)
+            beat["speech_end_s"] = sb_res.get("speech_end_s", dur_sec)
+            seg_dur = max(beat_span_s, math.ceil((dur_sec + MIN_BEAT_AUDIO_MARGIN_SEC) * 30.0) / 30.0)
         else:
             # Apply phonetic overrides ONLY to TTS input; keep exact spelling in beat["narration_text"]!
             tts_text = apply_pronunciation_overrides(beat["narration_text"], lexicon=lexicon)
             dur_sec = float(engine.synthesize_commentary_clip(tts_text, wav_p, voice=voice, speed=beat_speed, response_format="wav"))
-            seg_dur = math.ceil((dur_sec + eff_pad) * 30.0) / 30.0
+            try:
+                tr = trim_wav_silence(wav_p)
+                if float(tr.get("duration_sec") or 0.0) > 0.0:
+                    dur_sec = float(tr["duration_sec"])
+            except Exception:
+                pass
+            pad_for_beat = AUDIO_FIRST_PAD_SEC if btype == "freeze" else eff_pad
+            seg_dur = math.ceil((dur_sec + pad_for_beat) * 30.0) / 30.0
             assert seg_dur >= dur_sec + 0.15, f"Beat {idx} audio lock failed: {seg_dur:.2f}s < {dur_sec:.2f}s + 0.15s"
         beat["audio_wav_path"] = str(wav_p)
         beat["audio_duration_sec"] = round(dur_sec, 3)
+        beat["tts_dur_s"] = round(dur_sec, 3)
         beat["segment_duration_sec"] = round(seg_dur, 3)
         beat["tts_speed"] = beat_speed
-        beat["tail_pad_sec"] = eff_pad
+        beat["tail_pad_sec"] = AUDIO_FIRST_PAD_SEC if btype == "freeze" else eff_pad
         total_sec += seg_dur
 
-    # Also synthesize intro & outro narration through the exact same pronunciation lexicon when present
+    # Also synthesize intro & outro narration through the exact same pronunciation lexicon + silence trim
     for key_prefix, default_spd in (("intro", 1.12), ("outro", 1.08)):
         txt = str(sb.get(f"{key_prefix}_narration_text") or "").strip()
         if txt:
             wav_p = out_dir / f"gp_{'00_intro' if key_prefix == 'intro' else '99_outro'}.wav"
             tts_txt = apply_pronunciation_overrides(txt, lexicon=lexicon)
             d_s = float(engine.synthesize_commentary_clip(tts_txt, wav_p, voice=voice, speed=default_spd, response_format="wav"))
+            try:
+                tr = trim_wav_silence(wav_p)
+                if float(tr.get("duration_sec") or 0.0) > 0.0:
+                    d_s = float(tr["duration_sec"])
+            except Exception:
+                pass
             sb[f"{key_prefix}_audio_wav_path"] = str(wav_p)
             sb[f"{key_prefix}_audio_duration_sec"] = round(d_s, 3)
+            sb[f"{key_prefix}_tts_dur_s"] = round(d_s, 3)
 
     sb["total_duration_sec"] = round(total_sec, 2)
     sb["kokoro_voice"] = voice

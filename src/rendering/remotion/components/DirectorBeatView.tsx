@@ -105,6 +105,7 @@ export interface DirectorBeatSegmentData {
   resumeFrames?: number;
   durationInFrames: number;
   audioUrl?: string;
+  audioStartOffsetFrames?: number;
   audioTracks?: { audioUrl: string; startFrame: number }[];
   visualLayers: string[];
   revealSchedule?: { element: string; appear_at_frame: number; role?: string }[];
@@ -367,10 +368,11 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
 
   const isFullScreenProofCard = Boolean(data.statsProofCard);
   const safeUid = (data.beatId || 'beat').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const audioOffsetF = Math.max(0, Math.round(data.audioStartOffsetFrames ?? 0));
 
   return (
     <AbsoluteFill style={{ backgroundColor: '#05070a', overflow: 'hidden' }}>
-      {/* Exact Kokoro TTS audio track(s) for this beat */}
+      {/* Exact Kokoro TTS audio track(s) for this beat (with sample-accurate lead-in / event-anchor offset) */}
       {Array.isArray(data.audioTracks) && data.audioTracks.length > 0 ? (
         data.audioTracks.map((tr, ti) => (
           <Sequence key={`aud-${ti}`} from={Math.max(0, tr.startFrame)}>
@@ -378,7 +380,15 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
           </Sequence>
         ))
       ) : (
-        data.audioUrl && <Audio src={data.audioUrl} volume={1.0} />
+        data.audioUrl && (
+          audioOffsetF > 0 ? (
+            <Sequence from={audioOffsetF}>
+              <Audio src={data.audioUrl} volume={1.0} />
+            </Sequence>
+          ) : (
+            <Audio src={data.audioUrl} volume={1.0} />
+          )
+        )
       )}
 
       {/* Camera-transformed 3-phase continuous video + strict 4-layer DK FALCON compositing */}

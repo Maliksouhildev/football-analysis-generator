@@ -705,7 +705,7 @@ _BANNED_PUBLIC_DEBUG_RE = re.compile(
 )
 
 
-OUTRO_TAIL_PAD_SEC = 0.55
+OUTRO_TAIL_PAD_SEC = 0.35  # V5 Audio-First: 0.15s lead-in + 0.20s breath tail after silence trimming
 
 
 def _append_kinetic_subtitle_words(
@@ -1571,7 +1571,7 @@ def _collect_viewer_facing_strings(payload: Dict[str, Any]) -> List[str]:
     for k in ("title", "score"):
         if payload.get(k):
             out.append(str(payload[k]))
-    for seg in (payload.get("segments") or []):
+    for raw_idx, seg in enumerate(payload.get("segments") or []):
         if seg.get("title"):
             out.append(str(seg["title"]))
         dd = seg.get("director_data") or {}
@@ -1593,6 +1593,164 @@ def _collect_viewer_facing_strings(payload: Dict[str, Any]) -> List[str]:
             if dp.get(k):
                 out.append(str(dp[k]))
     return out
+
+
+def compute_audio_first_beat_duration(
+    beat_type: str,
+    tts_dur_s: float,
+    fallback_dur_s: float,
+    max_dur_s: float = 7.0,
+) -> Tuple[float, float]:
+    """
+    V5 Audio-First Beat Sizing (No Clipping, No Dead Air):
+      - For freeze-frame beats, intro, and outro with measured `tts_dur_s > 0`:
+        sets `beat_duration = tts_dur_s + 0.35s` (0.15s lead-in + 0.20s breath tail).
+      - NEVER returns a beat container shorter than `tts_dur_s + 0.20s`.
+      - Returns `(beat_duration_s, audio_lead_in_s)`.
+    """
+    from vision_pipeline.audio_mastering import (
+        AUDIO_FIRST_PAD_SEC,
+        AUDIO_LEAD_IN_SEC,
+        MIN_BEAT_AUDIO_MARGIN_SEC,
+    )
+
+    tts_d = max(0.0, float(tts_dur_s or 0.0))
+    if tts_d <= 0.05:
+        return max(0.5, float(fallback_dur_s)), 0.0
+
+    lead_in = AUDIO_LEAD_IN_SEC
+    desired = tts_d + AUDIO_FIRST_PAD_SEC
+    min_allowed = tts_d + MIN_BEAT_AUDIO_MARGIN_SEC
+    dur = max(min_allowed, min(float(max_dur_s), desired))
+    # Never allow container to be shorter than tts_dur_s + 0.20s even if tts_d is long
+    if dur < min_allowed:
+        dur = min_allowed
+    # Ensure at least 0.15s trailing breath margin after speech ends
+    if dur - (lead_in + tts_d) < 0.15:
+        lead_in = max(0.05, dur - tts_d - 0.15)
+    return round(dur, 4), round(lead_in, 4)
+
+
+def align_live_beat_audio_to_event(
+    text: str,
+    tts_dur_s: float,
+    live_dur_s: float,
+    event_local_s: Optional[float] = None,
+    max_lead_silence_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Aligns a live-beat TTS start offset so its key action verb lands within `±0.25s`
+    of `event_local_s` (e.g. turnover recovery or goal finish) while guaranteeing zero
+    clipped tails (`audio_start + tts_dur_s <= live_dur_s - 0.20s`).
+    """
+    from vision_pipeline.audio_mastering import (
+        AUDIO_LEAD_IN_SEC,
+        MAX_INTER_BEAT_SILENCE_SEC,
+        MIN_BEAT_AUDIO_MARGIN_SEC,
+        compute_action_verb_offset_sec,
+    )
+
+    tts_d = max(0.0, float(tts_dur_s or 0.0))
+    live_d = max(0.5, float(live_dur_s))
+    verb_info = compute_action_verb_offset_sec(text, tts_d)
+    verb_off = float(verb_info.get("offset_sec") or 0.0)
+    max_start = max(0.0, live_d - tts_d - MIN_BEAT_AUDIO_MARGIN_SEC)
+    lead_cap = float(max_lead_silence_s) if max_lead_silence_s is not None else MAX_INTER_BEAT_SILENCE_SEC
+
+    if event_local_s is not None and tts_d > 0.05:
+        ideal_start = float(event_local_s) - verb_off
+        audio_start = max(0.0, min(max_start, ideal_start))
+        # Avoid dead-air leading void > lead_cap unless needed to hit the event within ±0.25s
+        if audio_start > lead_cap and abs((lead_cap + verb_off) - float(event_local_s)) <= 0.25:
+            audio_start = lead_cap
+    else:
+        audio_start = min(AUDIO_LEAD_IN_SEC, max_start)
+
+    verb_local = audio_start + verb_off
+    sync_err = abs(verb_local - float(event_local_s)) if event_local_s is not None else 0.0
+    return {
+        "audio_start_s": round(audio_start, 4),
+        "action_verb": verb_info.get("verb"),
+        "action_verb_offset_s": round(verb_off, 4),
+        "action_verb_local_s": round(verb_local, 4),
+        "event_sync_err_s": round(sync_err, 4),
+    }
+
+
+def audit_payload_audio_sync_and_silence(
+    payload: Dict[str, Any],
+    max_silence_gap_s: float = 0.60,
+    min_tail_margin_s: float = 0.10,
+    max_climax_crowd_gap_s: float = 0.80,
+) -> Dict[str, Any]:
+    """
+    V5 Automated Audio/Silence Audit Gate:
+      (a) Zero clipped TTS tails: `audio_end_s <= beat_end_s - 0.10s` on every narrated beat.
+      (b) Zero unintended silence gaps > `0.60s` between consecutive narrated beats
+          (allowing up to `0.80s` ONLY for an intentional crowd-roar moment right after a goal).
+    """
+    errors: List[str] = []
+    narrated: List[Dict[str, Any]] = []
+    min_margin_seen: Optional[float] = None
+    max_gap_seen = 0.0
+
+    for raw_idx, seg in enumerate(payload.get("segments") or []):
+        dd = seg.get("director_data") or {}
+        at = dd.get("audioTiming")
+        if not isinstance(at, dict) or float(at.get("tts_dur_s") or 0.0) <= 0.05:
+            continue
+        bid = str(dd.get("beatId") or seg.get("id") or "beat")
+        b_end = float(at.get("beat_end_s", float(seg.get("startTime", 0.0)) + float(seg.get("duration", 0.0))))
+        a_start = float(at.get("audio_start_s", float(seg.get("startTime", 0.0))))
+        a_end = float(at.get("audio_end_s", a_start + float(at.get("tts_dur_s", 0.0))))
+        tail_margin = b_end - a_end
+        if min_margin_seen is None or tail_margin < min_margin_seen:
+            min_margin_seen = tail_margin
+        if not at.get("spans_into_next_beat") and tail_margin < float(min_tail_margin_s) - 1e-3:
+            errors.append(
+                f"{bid}: clipped TTS tail (audio_end={a_end:.3f}s > beat_end - {min_tail_margin_s:.2f}s = {b_end - min_tail_margin_s:.3f}s)"
+            )
+        # Check internal sub-segment silence gaps when present
+        sub_list = at.get("sub_segments") or []
+        for si in range(len(sub_list) - 1):
+            igap = float(sub_list[si + 1].get("actual_start_s", 0.0)) - float(sub_list[si].get("actual_end_s", 0.0))
+            if igap > max_gap_seen:
+                max_gap_seen = igap
+            if igap > float(max_silence_gap_s) + 1e-3:
+                errors.append(
+                    f"{bid}: internal sub-segment silence gap={igap:.3f}s > {max_silence_gap_s:.2f}s"
+                )
+        narrated.append({
+            "seg_idx": len(narrated),
+            "raw_seg_idx": raw_idx,
+            "beat_id": bid,
+            "audio_start_s": a_start,
+            "audio_end_s": a_end,
+            "beat_end_s": b_end,
+            "is_climax_crowd_moment": bool(at.get("is_climax_crowd_moment")),
+        })
+
+    for idx in range(len(narrated) - 1):
+        prev = narrated[idx]
+        curr = narrated[idx + 1]
+        if curr["raw_seg_idx"] != prev["raw_seg_idx"] + 1:
+            continue
+        gap = curr["audio_start_s"] - prev["audio_end_s"]
+        if gap > max_gap_seen:
+            max_gap_seen = gap
+        allowed = float(max_climax_crowd_gap_s) if prev["is_climax_crowd_moment"] else float(max_silence_gap_s)
+        if gap > allowed + 1e-3:
+            errors.append(
+                f"silence gap {prev['beat_id']}->{curr['beat_id']}={gap:.3f}s > {allowed:.2f}s"
+            )
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "narrated_beats": len(narrated),
+        "min_tail_margin_s": round(min_margin_seen, 4) if min_margin_seen is not None else None,
+        "max_silence_gap_s": round(max_gap_seen, 4),
+    }
 
 
 def validate_golden_plate_render_gate(
@@ -1623,7 +1781,7 @@ def validate_golden_plate_render_gate(
 
     total_overlays = 0
     is_v2_broadcast = str(meta.get("engine") or "") == "broadcast_tactical_v2"
-    for seg in (payload.get("segments") or []):
+    for raw_idx, seg in enumerate(payload.get("segments") or []):
         dd = seg.get("director_data") or {}
         role = str(dd.get("beatRole") or "")
         if role in ("paradox_hook", "stats_proof_outro"):
@@ -1690,9 +1848,19 @@ def validate_golden_plate_render_gate(
     if pa["max_single_freeze_sec"] > 7.0:
         errors.append(f"max_single_freeze_sec={pa['max_single_freeze_sec']:.2f}s > 7.0s")
 
+    # V5 Audio-First Tail & Silence Audit Gate
+    audio_audit = audit_payload_audio_sync_and_silence(payload)
+    if not audio_audit["passed"]:
+        errors.extend([f"AudioSyncGate failed: {e}" for e in audio_audit["errors"]])
+
     if errors:
         raise RuntimeError("HARD PRE-RENDER SAFETY GATE FAILED: " + " | ".join(errors))
-    return {"passed": True, "total_overlay_count": int(total_overlays), "pacing_audit": pa}
+    return {
+        "passed": True,
+        "total_overlay_count": int(total_overlays),
+        "pacing_audit": pa,
+        "audio_sync_audit": audio_audit,
+    }
 
 
 def build_golden_plate_proof_payload(
@@ -1807,32 +1975,63 @@ def build_golden_plate_proof_payload(
         eff_outro_wav = None
     eff_outro_text = str(outro_narration_text or sc.get("outro_narration_text") or "").strip()
 
-    # 1) Tight Moving Hook Intro (2.4s–3.0s if intro VO needs breathing room, zero debug chrome!)
+    # 1) Audio-First Moving Hook Intro (V5: sized to trimmed TTS + 0.35s; NEVER clips mid-word or leaves dead air!)
+    prev_audio_end_global_s: Optional[float] = None
+    prev_was_climax = False
     if include_intro_sec > 0:
         seg_idx += 1
-        intro_aud_d = float(sc.get("intro_audio_duration_sec") or 0.0)
-        intro_dur = max(2.0, min(6.5, float(include_intro_sec)))
+        intro_aud_d = float(sc.get("intro_tts_dur_s") or sc.get("intro_audio_duration_sec") or 0.0)
+        if eff_intro_wav is not None and eff_intro_wav.is_file():
+            try:
+                from vision_pipeline.audio_mastering import measure_trimmed_wav_duration_sec, trim_wav_silence
+                if extract_media:
+                    tr_i = trim_wav_silence(eff_intro_wav)
+                    if float(tr_i.get("duration_sec") or 0.0) > 0.05:
+                        intro_aud_d = float(tr_i["duration_sec"])
+                else:
+                    md_i = measure_trimmed_wav_duration_sec(eff_intro_wav)
+                    if md_i > 0.05:
+                        intro_aud_d = md_i
+            except Exception:
+                pass
+        if intro_aud_d > 0.05:
+            intro_dur, intro_lead_s = compute_audio_first_beat_duration("intro", intro_aud_d, float(include_intro_sec), max_dur_s=6.5)
+        else:
+            intro_dur, intro_lead_s = max(2.0, min(6.5, float(include_intro_sec))), 0.0
         intro_f = int(round(intro_dur * fps))
+        intro_dur_exact = intro_f / float(fps)
+        intro_lead_f = int(round(intro_lead_s * fps))
         intro_clip = f"{asset_prefix}proof_intro.mp4"
         if extract_media and vid_p.is_file():
-            _extract_speed_ramped_subclip(vid_p, 0.0, min(src_dur, intro_dur), intro_dur + 0.15, 1.0, assets_clips / intro_clip, fps=int(fps))
+            _extract_speed_ramped_subclip(vid_p, 0.0, min(src_dur, intro_dur_exact), intro_dur_exact + 0.15, 1.0, assets_clips / intro_clip, fps=int(fps))
         intro_aud_url: Optional[str] = None
         if eff_intro_wav is not None:
             intro_aud_name = f"{asset_prefix}00_intro.wav"
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav
-                    master_audio_wav(str(eff_intro_wav), assets_audio / intro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.0, (intro_f / fps) - 0.04))
+                    # NEVER pass a clipping target_max_duration_sec — beat container is already Audio-First sized!
+                    master_audio_wav(str(eff_intro_wav), assets_audio / intro_aud_name, sfx_cues=[], target_max_duration_sec=None)
                 except Exception:
                     shutil.copy2(str(eff_intro_wav), assets_audio / intro_aud_name)
             intro_aud_url = f"{asset_base_url}/audio/director_v2/{intro_aud_name}"
+        intro_audio_timing = {
+            "beat_start_s": round(cursor_s, 4),
+            "beat_end_s": round(cursor_s + intro_dur_exact, 4),
+            "audio_start_s": round(cursor_s + intro_lead_s, 4),
+            "audio_end_s": round(cursor_s + intro_lead_s + intro_aud_d, 4),
+            "tts_dur_s": round(intro_aud_d, 4),
+            "lead_in_s": round(intro_lead_s, 4),
+            "tail_margin_s": round(intro_dur_exact - (intro_lead_s + intro_aud_d), 4),
+            "is_climax_crowd_moment": False,
+        }
         segments.append({
             "id": "gp_00_intro",
             "type": "clip",
             "url": f"{asset_base_url}/clips/{intro_clip}",
             "videoUrl": f"{asset_base_url}/clips/{intro_clip}",
             "startTime": 0.0,
-            "duration": round(intro_f / fps, 4),
+            "duration": round(intro_dur_exact, 4),
             "durationInFrames": intro_f,
             "duration_frames": intro_f,
             "freeze_frames": 0,
@@ -1852,6 +2051,8 @@ def build_golden_plate_proof_payload(
                 "playbackRate": 1.0,
                 "videoUrl": f"{asset_base_url}/clips/{intro_clip}",
                 "audioUrl": intro_aud_url,
+                "audioStartOffsetFrames": intro_lead_f,
+                "audioTiming": intro_audio_timing,
                 "freezeFrames": 0,
                 "resumeFrames": intro_f,
                 "durationInFrames": intro_f,
@@ -1875,18 +2076,21 @@ def build_golden_plate_proof_payload(
             },
         })
         if eff_intro_text:
-            eff_i_span = min((intro_f / fps) - 0.10, intro_aud_d if intro_aud_d > 0.2 else (intro_f / fps) - 0.10)
+            eff_i_span = intro_aud_d if intro_aud_d > 0.2 else max(0.5, intro_dur_exact - intro_lead_s - 0.15)
             _append_kinetic_subtitle_words(
                 subtitles,
                 eff_intro_text,
-                cursor_s,
+                cursor_s + intro_lead_s,
                 eff_i_span,
                 beat_id="gp_00_intro",
-                beat_end_ms=int(round((cursor_s + intro_f / fps) * 1000.0)),
+                beat_end_ms=int(round((cursor_s + intro_dur_exact) * 1000.0)),
             )
-        cursor_s += intro_f / fps
+        if intro_aud_d > 0.05:
+            prev_audio_end_global_s = cursor_s + intro_lead_s + intro_aud_d
+            prev_was_climax = False
+        cursor_s += intro_dur_exact
 
-    # 2) Chronological 1.0x Real-Time Beats with Layered Freeze Telestration & Dense Live Tracking
+    # 2) Chronological 1.0x Real-Time Beats with Audio-First Freeze Sizing, Event-Anchored Live TTS & Zero Dead Air
     for bi, beat in enumerate(raw_beats):
         seg_idx += 1
         bid = str(beat["beat_id"])
@@ -1895,19 +2099,44 @@ def build_golden_plate_proof_payload(
         p_start = float(beat.get("play_start_s", 0.0))
         p_end = float(beat.get("play_end_s", p_start))
         p_rate = float(beat.get("playbackRate", 1.0 if btype == "live" else 0.0))
-        aud_sec = float(beat.get("audio_duration_sec", 0.0) or 0.0)
+        aud_sec = float(beat.get("tts_dur_s") or beat.get("audio_duration_sec") or 0.0)
+        wav_path_raw = beat.get("audio_wav_path")
+        sub_segs = beat.get("sub_segments") if isinstance(beat.get("sub_segments"), list) else []
+        if wav_path_raw and Path(str(wav_path_raw)).is_file() and not sub_segs:
+            try:
+                from vision_pipeline.audio_mastering import measure_trimmed_wav_duration_sec, trim_wav_silence
+                if extract_media:
+                    tr_b = trim_wav_silence(str(wav_path_raw))
+                    if float(tr_b.get("duration_sec") or 0.0) > 0.05:
+                        aud_sec = float(tr_b["duration_sec"])
+                else:
+                    md_b = measure_trimmed_wav_duration_sec(str(wav_path_raw))
+                    if md_b > 0.05:
+                        aud_sec = md_b
+            except Exception:
+                pass
         causal_ctx = beat.get("causal_context") if isinstance(beat.get("causal_context"), dict) else None
         freeze_snap: Optional[List[Dict[str, Any]]] = None
         cap_lift_px: int = 0
+        audio_start_local_s = 0.0
+        verb_align_info: Dict[str, Any] = {}
+        effective_tts_dur_s = aud_sec
+        is_climax_beat_flag = bool(beat.get("is_climax_beat") and btype == "live" and p_start <= t_climax_s <= p_end)
 
         freeze_fg_cutout_url: Optional[str] = None
         freeze_bottom_mask = False
         freeze_ball_pct_val: Optional[List[float]] = None
         beat_zone_x_m: Optional[float] = None
         if btype == "freeze":
-            f_dur = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
-            if aud_sec > 0:
-                f_dur = min(6.5, max(f_dur, aud_sec + DEFAULT_TAIL_PAD_SEC))
+            fallback_fz = max(4.5, min(6.5, float(beat.get("freeze_duration_s", 5.3))))
+            f_dur, audio_start_local_s = compute_audio_first_beat_duration("freeze", aud_sec, fallback_fz, max_dur_s=7.0)
+            # Enforce hard inter-beat silence <= 0.45s from previous narrated beat
+            if aud_sec > 0.05 and prev_audio_end_global_s is not None:
+                allowed_gap = 0.80 if prev_was_climax else 0.45
+                cur_gap = (cursor_s + audio_start_local_s) - prev_audio_end_global_s
+                if cur_gap > allowed_gap and audio_start_local_s > 0.0:
+                    audio_start_local_s = max(0.0, audio_start_local_s - (cur_gap - allowed_gap))
+                    f_dur = max(aud_sec + 0.20, audio_start_local_s + aud_sec + 0.20)
             seg_f = int(round(f_dur * fps))
             freeze_f = seg_f
             resume_f = 0
@@ -1955,7 +2184,78 @@ def build_golden_plate_proof_payload(
             audio_name = f"{asset_prefix}{bid}.wav"
         else:
             raw_span = max(1.0, p_end - p_start)
-            dur_s = raw_span / max(0.90, min(1.05, p_rate))
+            eff_rate = max(0.90, min(1.05, p_rate))
+            dur_s = raw_span / eff_rate
+
+            if sub_segs:
+                # Sub-segmented live beat: use exact trimmed sub-segment speech bounds and eliminate trailing dead air
+                s_starts = [max(0.0, float(ss.get("actual_start_s", ss.get("start_s", 0.0)) or 0.0)) for ss in sub_segs]
+                s_ends = [float(ss.get("actual_end_s", ss.get("end_s", 0.0)) or 0.0) for ss in sub_segs]
+                sp_start = min(s_starts) if s_starts else 0.0
+                sp_end = max(s_ends) if s_ends else aud_sec
+                has_sub_audio = bool(aud_sec > 0.05 or (wav_path_raw and Path(str(wav_path_raw)).is_file()))
+                audio_start_local_s = sp_start
+                effective_tts_dur_s = max(0.0, sp_end - sp_start) if has_sub_audio else 0.0
+                if sp_end + 0.20 > dur_s:
+                    # Never hard-cut WAV mid-word: slow slightly within [0.90, 1.05] or extend cleanly
+                    needed = sp_end + 0.22
+                    if raw_span / 0.90 >= needed:
+                        eff_rate = max(0.90, raw_span / needed)
+                        dur_s = raw_span / eff_rate
+                    else:
+                        dur_s = needed
+                elif sp_end > 0.2 and (dur_s - sp_end) > 0.30:
+                    # Eliminate trailing dead air at end of live build-up (keep 0.22s breath so gap + next lead-in <= 0.45s)
+                    dur_s = max(1.0, sp_end + 0.22)
+                    raw_span = min(raw_span, dur_s * eff_rate)
+            elif aud_sec > 0.05:
+                # Single-track live beat: NEVER clip WAV mid-word, anchor key action verb within ±0.25s, eliminate dead air!
+                if aud_sec + 0.20 > dur_s:
+                    needed = aud_sec + 0.25
+                    if raw_span / 0.90 >= needed:
+                        eff_rate = max(0.90, raw_span / needed)
+                        dur_s = raw_span / eff_rate
+                    else:
+                        dur_s = needed
+                event_local: Optional[float] = None
+                if is_climax_beat_flag:
+                    event_local = (t_climax_s - p_start) / eff_rate
+                elif causal_ctx and causal_ctx.get("t_turnover_s") is not None:
+                    tv_s = float(causal_ctx["t_turnover_s"])
+                    if p_start <= tv_s <= p_end:
+                        event_local = (tv_s - p_start) / eff_rate
+                max_lead = 0.45
+                if prev_audio_end_global_s is not None:
+                    prev_trail = max(0.0, cursor_s - prev_audio_end_global_s)
+                    allowed_g = 0.80 if prev_was_climax else 0.45
+                    max_lead = max(0.0, allowed_g - prev_trail)
+                verb_align_info = align_live_beat_audio_to_event(
+                    text=narr,
+                    tts_dur_s=aud_sec,
+                    live_dur_s=dur_s,
+                    event_local_s=event_local,
+                    max_lead_silence_s=max_lead,
+                )
+                audio_start_local_s = float(verb_align_info["audio_start_s"])
+                # Enforce inter-beat silence <= 0.45s (or 0.80s after climax)
+                if prev_audio_end_global_s is not None:
+                    allowed_g = 0.80 if prev_was_climax else 0.45
+                    cur_gap = (cursor_s + audio_start_local_s) - prev_audio_end_global_s
+                    if cur_gap > allowed_g and audio_start_local_s > 0.0:
+                        audio_start_local_s = max(0.0, audio_start_local_s - (cur_gap - allowed_g))
+                aud_end_local = audio_start_local_s + aud_sec
+                # Eliminate trailing dead air at end of live beat (keeping <= 0.60s crowd-roar on climax so gap to outro <= 0.75s)
+                if is_climax_beat_flag:
+                    goal_loc = (t_climax_s - p_start) / eff_rate
+                    max_climax_dur = max(goal_loc + 0.55, aud_end_local + 0.55)
+                    if dur_s > max_climax_dur:
+                        dur_s = max_climax_dur
+                        raw_span = min(raw_span, dur_s * eff_rate)
+                elif (dur_s - aud_end_local) > 0.30:
+                    dur_s = max(aud_end_local + 0.22, 1.0)
+                    raw_span = min(raw_span, dur_s * eff_rate)
+
+            p_rate = round(eff_rate, 4)
             seg_f = int(round(dur_s * fps))
             freeze_f = 0
             resume_f = seg_f
@@ -1965,19 +2265,17 @@ def build_golden_plate_proof_payload(
             freeze_url = None
             video_url = f"{asset_base_url}/clips/{clip_name}"
             if extract_media and vid_p.is_file():
-                _extract_speed_ramped_subclip(vid_p, p_start, raw_span, dur_s + 0.15, p_rate, assets_clips / clip_name, fps=int(fps))
+                _extract_speed_ramped_subclip(vid_p, p_start, raw_span, (seg_f / float(fps)) + 0.15, p_rate, assets_clips / clip_name, fps=int(fps))
                 _clean_topleft_black_box_clip(assets_clips / clip_name)
                 cap_lift_px = detect_bottom_banner_lift_px(assets_clips / clip_name, lift_px=124)
             audio_name = f"{asset_prefix}{bid}.wav"
             if p_start <= t_climax_s <= p_end:
                 goal_video_ts_s = round(cursor_s + ((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))), 2)
 
-        # Compute exact word-level kinetic subtitle timings FIRST so live spokenTags trigger at exact word startMs!
-        # When time-anchored `sub_segments` exist, anchor each sub-segment's captions to its exact audio window!
+        # Lock word-level kinetic subtitles directly to trimmed WAV timestamps so highlight timing NEVER drifts!
         beat_sub_words: List[Dict[str, Any]] = []
         seg_dur_s = seg_f / float(fps)
         beat_end_ms_val = int(round((cursor_s + seg_dur_s) * 1000.0))
-        sub_segs = beat.get("sub_segments") if isinstance(beat.get("sub_segments"), list) else []
         if sub_segs:
             for si, ss in enumerate(sub_segs):
                 s_txt = str(ss.get("text") or ss.get("narration_text") or "").strip()
@@ -1987,7 +2285,7 @@ def build_golden_plate_proof_payload(
                 e_off = float(ss.get("actual_end_s", ss.get("end_s", s_off + 2.0)) or (s_off + 2.0))
                 e_off = min(seg_dur_s - 0.04, max(s_off + 0.45, e_off))
                 s_span = max(0.45, e_off - s_off)
-                sub_end_ms = min(beat_end_ms_val, int(round((cursor_s + e_off + 0.20) * 1000.0)))
+                sub_end_ms = min(beat_end_ms_val, int(round((cursor_s + e_off + 0.15) * 1000.0)))
                 _append_kinetic_subtitle_words(
                     beat_sub_words,
                     s_txt,
@@ -1998,12 +2296,12 @@ def build_golden_plate_proof_payload(
                 )
             subtitles.extend(beat_sub_words)
         elif narr:
-            max_seg_span = max(0.5, seg_dur_s - 0.12)
-            span = min(max_seg_span, aud_sec if aud_sec > 0.2 else max_seg_span * 0.92)
+            sub_start = cursor_s + audio_start_local_s
+            span = aud_sec if aud_sec > 0.2 else max(0.5, seg_dur_s - audio_start_local_s - 0.15)
             _append_kinetic_subtitle_words(
                 beat_sub_words,
                 narr,
-                cursor_s,
+                sub_start,
                 span,
                 beat_id=bid,
                 beat_end_ms=beat_end_ms_val,
@@ -2080,9 +2378,10 @@ def build_golden_plate_proof_payload(
                 )
         total_overlay_count += ov["overlayCount"]
 
-        # Master each beat WAV to -14 LUFS with synchronized broadcast SFX (freeze whoosh, draw ticks, goal riser + impact!)
+        # Master each beat WAV to -14 LUFS with synchronized broadcast SFX (NEVER hard-trim WAV mid-word!)
         if extract_media and beat.get("audio_wav_path") and Path(str(beat["audio_wav_path"])).is_file():
             beat_sfx: List[Dict[str, Any]] = []
+            sfx_offset_ms = int(round(audio_start_local_s * 1000.0))
             if btype == "freeze":
                 beat_sfx.append({"sfx_key": "freeze_whoosh", "time_ms": 0, "beat_id": bid})
                 beat_sfx.append({"sfx_key": "spotlight_swell", "time_ms": 140, "beat_id": bid})
@@ -2093,9 +2392,9 @@ def build_golden_plate_proof_payload(
                     for item in (dk_ov.get(key_g) or [])
                 })[:2]
                 for df in draw_fs:
-                    beat_sfx.append({"sfx_key": "draw_tick", "time_ms": int(round((df / max(1.0, fps)) * 1000.0)), "beat_id": bid})
-            elif beat.get("is_climax_beat") and p_start <= t_climax_s <= p_end:
-                g_off_ms = int(round(((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))) * 1000.0))
+                    beat_sfx.append({"sfx_key": "draw_tick", "time_ms": max(0, int(round((df / max(1.0, fps)) * 1000.0)) - sfx_offset_ms), "beat_id": bid})
+            elif is_climax_beat_flag:
+                g_off_ms = int(round(((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))) * 1000.0)) - sfx_offset_ms
                 if g_off_ms >= 920:
                     beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
                 beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
@@ -2106,7 +2405,7 @@ def build_golden_plate_proof_payload(
                     voice_wav=str(beat["audio_wav_path"]),
                     out_wav=assets_audio / audio_name,
                     sfx_cues=beat_sfx,
-                    target_max_duration_sec=max(1.0, (seg_f / fps) - 0.04),
+                    target_max_duration_sec=None,
                 )
             except Exception as exc:
                 logger.warning("[AudioMaster] Fallback raw copy for %s: %s", bid, exc)
@@ -2126,6 +2425,35 @@ def build_golden_plate_proof_payload(
             beat_title = "HIGH LINE & TURNOVER"
         else:
             beat_title = "ATTACKING TRANSITION"
+
+        beat_audio_offset_f = 0 if sub_segs else int(round(audio_start_local_s * fps))
+        beat_audio_timing: Dict[str, Any] = {
+            "beat_start_s": round(cursor_s, 4),
+            "beat_end_s": round(cursor_s + seg_dur_s, 4),
+            "audio_start_s": round(cursor_s + audio_start_local_s, 4),
+            "audio_end_s": round(cursor_s + audio_start_local_s + effective_tts_dur_s, 4),
+            "tts_dur_s": round(effective_tts_dur_s, 4),
+            "lead_in_s": round(audio_start_local_s, 4),
+            "tail_margin_s": round(seg_dur_s - (audio_start_local_s + effective_tts_dur_s), 4),
+            "is_climax_crowd_moment": bool(is_climax_beat_flag),
+            "action_verb": verb_align_info.get("action_verb"),
+            "action_verb_time_s": (
+                round(cursor_s + float(verb_align_info["action_verb_local_s"]), 4)
+                if verb_align_info.get("action_verb_local_s") is not None
+                else None
+            ),
+            "event_sync_err_s": verb_align_info.get("event_sync_err_s"),
+        }
+        if sub_segs:
+            beat_audio_timing["sub_segments"] = [
+                {
+                    "sub_id": ss.get("sub_id"),
+                    "actual_start_s": float(ss.get("actual_start_s", ss.get("start_s", 0.0)) or 0.0),
+                    "actual_end_s": float(ss.get("actual_end_s", ss.get("end_s", 0.0)) or 0.0),
+                    "event_sync_err_s": ss.get("event_sync_err_s"),
+                }
+                for ss in sub_segs
+            ]
 
         dd = {
             "beatId": bid,
@@ -2150,7 +2478,7 @@ def build_golden_plate_proof_payload(
                     "xPct": 72.0,
                     "yPct": 44.0,
                 }
-                if (beat.get("is_climax_beat") and btype == "live" and p_start <= t_climax_s <= p_end)
+                if is_climax_beat_flag
                 else None
             ),
             "preRollFrames": 0,
@@ -2158,6 +2486,8 @@ def build_golden_plate_proof_payload(
             "resumeFrames": resume_f,
             "durationInFrames": seg_f,
             "audioUrl": f"{asset_base_url}/audio/director_v2/{audio_name}" if beat.get("audio_wav_path") else None,
+            "audioStartOffsetFrames": beat_audio_offset_f,
+            "audioTiming": beat_audio_timing,
             "visualLayers": ov["visualLayers"],
             "overlayCount": ov["overlayCount"],
             "spokenTags": ov["spokenTags"],
@@ -2177,7 +2507,7 @@ def build_golden_plate_proof_payload(
             "url": video_url or freeze_url,
             "videoUrl": video_url or freeze_url,
             "startTime": round(cursor_s, 4),
-            "duration": round(seg_f / fps, 4),
+            "duration": round(seg_dur_s, 4),
             "durationInFrames": seg_f,
             "duration_frames": seg_f,
             "freeze_frames": freeze_f,
@@ -2186,31 +2516,49 @@ def build_golden_plate_proof_payload(
             "director_mode": True,
             "director_data": dd,
         })
-        cursor_s += seg_f / fps
+        if effective_tts_dur_s > 0.05:
+            prev_audio_end_global_s = cursor_s + audio_start_local_s + effective_tts_dur_s
+            prev_was_climax = bool(is_climax_beat_flag)
+        cursor_s += seg_dur_s
 
-    # 3) Tight ~3.0s Broadcast Verdict Outro over dimmed 0.5x slow-motion goal/celebration footage (ZERO 5s black screen!)
+    # 3) Audio-First Broadcast Verdict Outro over dimmed 0.5x slow-motion goal footage (`tts_dur_s + 0.35s`)
     if include_outro_sec > 0:
         seg_idx += 1
-        outro_aud_d = float(sc.get("outro_audio_duration_sec") or 0.0)
-        if outro_aud_d <= 0.0 and eff_outro_wav is not None and eff_outro_wav.is_file():
+        outro_aud_d = float(sc.get("outro_tts_dur_s") or sc.get("outro_audio_duration_sec") or 0.0)
+        if eff_outro_wav is not None and eff_outro_wav.is_file():
             try:
-                from vision_pipeline.audio_mastering import probe_audio_stream
-                outro_aud_d = float(probe_audio_stream(eff_outro_wav).get("duration_sec") or 0.0)
+                from vision_pipeline.audio_mastering import measure_trimmed_wav_duration_sec, trim_wav_silence
+                if extract_media:
+                    tr_o = trim_wav_silence(eff_outro_wav)
+                    if float(tr_o.get("duration_sec") or 0.0) > 0.05:
+                        outro_aud_d = float(tr_o["duration_sec"])
+                else:
+                    md_o = measure_trimmed_wav_duration_sec(eff_outro_wav)
+                    if md_o > 0.05:
+                        outro_aud_d = md_o
             except Exception:
-                outro_aud_d = 0.0
-        if outro_aud_d > 0.2:
-            outro_dur = max(2.8, min(6.5, max(float(include_outro_sec), outro_aud_d + OUTRO_TAIL_PAD_SEC)))
+                pass
+        if outro_aud_d > 0.05:
+            outro_dur, outro_lead_s = compute_audio_first_beat_duration("outro", outro_aud_d, float(include_outro_sec), max_dur_s=6.8)
+            if prev_audio_end_global_s is not None:
+                allowed_g = 0.80 if prev_was_climax else 0.45
+                cur_gap = (cursor_s + outro_lead_s) - prev_audio_end_global_s
+                if cur_gap > allowed_g and outro_lead_s > 0.0:
+                    outro_lead_s = max(0.0, outro_lead_s - (cur_gap - allowed_g))
+                    outro_dur = max(outro_aud_d + 0.20, outro_lead_s + outro_aud_d + 0.20)
         else:
-            outro_dur = max(2.5, min(4.0, float(include_outro_sec)))
+            outro_dur, outro_lead_s = max(2.5, min(4.0, float(include_outro_sec))), 0.0
         out_f = int(round(outro_dur * fps))
+        outro_dur_exact = out_f / float(fps)
+        outro_lead_f = int(round(outro_lead_s * fps))
         outro_clip = f"{asset_prefix}proof_outro.mp4"
         if extract_media:
             dst_outro = assets_clips / outro_clip
             if vid_p.is_file():
                 # Extract 0.5x slow-motion goal/celebration footage right around t_climax_s!
                 slow_start = max(0.0, min(src_dur - 1.8, t_climax_s - 0.30))
-                slow_span = min(src_dur - slow_start, max(1.2, outro_dur * 0.52))
-                _extract_speed_ramped_subclip(vid_p, slow_start, slow_span, outro_dur + 0.15, 0.50, dst_outro, fps=int(fps))
+                slow_span = min(src_dur - slow_start, max(1.2, outro_dur_exact * 0.52))
+                _extract_speed_ramped_subclip(vid_p, slow_start, slow_span, outro_dur_exact + 0.15, 0.50, dst_outro, fps=int(fps))
             elif (assets_clips / f"{asset_prefix}proof_intro.mp4").is_file():
                 shutil.copy2(assets_clips / f"{asset_prefix}proof_intro.mp4", dst_outro)
         outro_aud_url: Optional[str] = None
@@ -2219,12 +2567,22 @@ def build_golden_plate_proof_payload(
             if extract_media:
                 try:
                     from vision_pipeline.audio_mastering import master_audio_wav
-                    master_audio_wav(str(eff_outro_wav), assets_audio / outro_aud_name, sfx_cues=[], target_max_duration_sec=max(1.5, (out_f / fps) - 0.04))
+                    master_audio_wav(str(eff_outro_wav), assets_audio / outro_aud_name, sfx_cues=[], target_max_duration_sec=None)
                 except Exception:
                     shutil.copy2(str(eff_outro_wav), assets_audio / outro_aud_name)
             outro_aud_url = f"{asset_base_url}/audio/director_v2/{outro_aud_name}"
         elif extract_media:
             outro_aud_url = f"{asset_base_url}/audio/impact.mp3"
+        outro_audio_timing = {
+            "beat_start_s": round(cursor_s, 4),
+            "beat_end_s": round(cursor_s + outro_dur_exact, 4),
+            "audio_start_s": round(cursor_s + outro_lead_s, 4),
+            "audio_end_s": round(cursor_s + outro_lead_s + outro_aud_d, 4),
+            "tts_dur_s": round(outro_aud_d, 4),
+            "lead_in_s": round(outro_lead_s, 4),
+            "tail_margin_s": round(outro_dur_exact - (outro_lead_s + outro_aud_d), 4),
+            "is_climax_crowd_moment": False,
+        }
         verdict_chain = f"{passer_nm.split()[-1].upper()} {tb_dist_m}M PASS  →  {assister_nm.split()[-1].upper()} 1v1  →  {scorer_nm.split()[-1].upper()} FINISH"
         segments.append({
             "id": "gp_99_outro",
@@ -2232,7 +2590,7 @@ def build_golden_plate_proof_payload(
             "url": f"{asset_base_url}/clips/{outro_clip}",
             "videoUrl": f"{asset_base_url}/clips/{outro_clip}",
             "startTime": round(cursor_s, 4),
-            "duration": round(out_f / fps, 4),
+            "duration": round(outro_dur_exact, 4),
             "durationInFrames": out_f,
             "duration_frames": out_f,
             "freeze_frames": 0,
@@ -2252,6 +2610,8 @@ def build_golden_plate_proof_payload(
                 "playbackRate": 1.0,
                 "videoUrl": f"{asset_base_url}/clips/{outro_clip}",
                 "audioUrl": outro_aud_url,
+                "audioStartOffsetFrames": outro_lead_f,
+                "audioTiming": outro_audio_timing,
                 "freezeFrames": 0,
                 "resumeFrames": out_f,
                 "durationInFrames": out_f,
@@ -2277,16 +2637,16 @@ def build_golden_plate_proof_payload(
             },
         })
         if eff_outro_text:
-            eff_o_span = min((out_f / fps) - 0.10, outro_aud_d if outro_aud_d > 0.2 else (out_f / fps) - 0.10)
+            eff_o_span = outro_aud_d if outro_aud_d > 0.2 else max(0.5, outro_dur_exact - outro_lead_s - 0.15)
             _append_kinetic_subtitle_words(
                 subtitles,
                 eff_outro_text,
-                cursor_s,
+                cursor_s + outro_lead_s,
                 eff_o_span,
                 beat_id="gp_99_outro",
-                beat_end_ms=int(round((cursor_s + out_f / fps) * 1000.0)),
+                beat_end_ms=int(round((cursor_s + outro_dur_exact) * 1000.0)),
             )
-        cursor_s += out_f / fps
+        cursor_s += outro_dur_exact
 
     payload: Dict[str, Any] = {
         "title": f"{'EL CLÁSICO' if is_el_clasico else f'{def_name} vs {att_name}'} · TACTICAL BREAKDOWN",

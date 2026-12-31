@@ -130,9 +130,9 @@ class TestSyncCadenceAndLogicV3(unittest.TestCase):
             pr = probe_audio_stream(out_wav)
             self.assertLessEqual(float(pr["duration_sec"]), 4.55)
 
-    # 3) Outro +0.55s safety tail padding & beatId/beatEndMs subtitle boundary stamps
+    # 3) Outro safety tail padding (`OUTRO_TAIL_PAD_SEC >= 0.35s`: 0.15s lead-in + 0.20s breath tail) & beatId/beatEndMs subtitle boundary stamps
     def test_3_outro_tail_safety_and_subtitle_beat_boundaries(self) -> None:
-        self.assertGreaterEqual(OUTRO_TAIL_PAD_SEC, 0.55)
+        self.assertGreaterEqual(OUTRO_TAIL_PAD_SEC, 0.35)
         subs: list = []
         _append_kinetic_subtitle_words(
             subs,

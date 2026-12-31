@@ -268,14 +268,13 @@ class AudioEngine:
                 f.write(audio_bytes)
 
             # If target is WAV, ensure standard broadcast 48kHz stereo WAV encoding
-            # and prepend 150ms of clean silence to prevent clipping soft starting consonants
+            # and trim leading/trailing silence > 80ms for sample-accurate beat sizing
             if is_wav:
                 temp_src = out_p.with_name(f"_tmp_{out_p.name}")
                 if out_p.exists():
                     out_p.rename(temp_src)
                     cmd = [
                         "ffmpeg", "-y", "-i", str(temp_src),
-                        "-af", "adelay=150|150,apad=pad_dur=0.10",
                         "-ar", "48000", "-ac", "2",
                         str(out_p),
                     ]
@@ -288,25 +287,22 @@ class AudioEngine:
                             timeout=10.0,
                         )
                     except Exception as fe:
-                        logger.warning(f"Audio filter failed ({fe}), falling back to direct resample.")
-                        try:
-                            subprocess.run(
-                                ["ffmpeg", "-y", "-i", str(temp_src), "-ar", "48000", "-ac", "2", str(out_p)],
-                                check=True,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=10.0,
-                            )
-                        except Exception as fe2:
-                            logger.warning(f"Direct resample failed ({fe2}), keeping original audio bytes.")
-                            if temp_src.exists() and not out_p.exists():
-                                temp_src.rename(out_p)
+                        logger.warning(f"Direct resample failed ({fe}), keeping original audio bytes.")
+                        if temp_src.exists() and not out_p.exists():
+                            temp_src.rename(out_p)
                     finally:
                         if temp_src.exists():
                             if not out_p.exists():
                                 temp_src.rename(out_p)
                             else:
                                 temp_src.unlink()
+                try:
+                    from vision_pipeline.audio_mastering import trim_wav_silence
+                    trim_res = trim_wav_silence(out_p)
+                    if float(trim_res.get("duration_sec") or 0.0) > 0.0:
+                        return float(trim_res["duration_sec"])
+                except Exception as te:
+                    logger.warning(f"WAV silence trim notice ({te}); using raw duration.")
         except Exception as e:
             logger.warning(f"Synthesis failed ({e}). Generating broadcast fallback audio for: '{text[:40]}...'")
             self._generate_fallback_wav(text, out_p)
@@ -320,20 +316,25 @@ class AudioEngine:
         beat_duration_s: float,
         voice: Optional[str] = None,
         speed: Optional[float] = None,
-        max_silence_s: float = 1.2,
+        max_silence_s: float = 0.45,
         synth_fn: Optional[Any] = None,
+        anchor_on_verb: bool = False,
     ) -> Dict[str, Any]:
         """
         Synthesizes time-anchored sub-segments of a live build-up beat and stitches them
         into ONE sample-accurate 48kHz stereo WAV:
-          - Pre-event sub-segment (`0.0s .. t_turnover - 0.5s`) plays during visible circulation.
-          - Event sub-segment (`t_turnover - 0.3s .. t_end`) lands strictly within `±0.8s` of
-            `event_anchor_s` (NEVER dumping the turnover sentence at `t=0.0s`!).
-          - Zero overlap between adjacent sub-segments, `atempo <= 1.15x`, and minimizes
-            internal dead silence (`<= max_silence_s` when text fills the budget).
+          - Trims leading/trailing silence > 80ms from every sub-segment WAV.
+          - When `anchor_on_verb=True`, aligns each event-anchored sub-segment so its key
+            action verb lands within `±0.25s` of `event_anchor_s`.
+          - NEVER hard-cuts a sub-segment WAV mid-word; shifts adjacent starts cleanly and
+            enforces `<= max_silence_s` internal silence gaps.
         """
         import numpy as np
         import wave
+        from vision_pipeline.audio_mastering import (
+            compute_action_verb_offset_sec,
+            trim_wav_silence,
+        )
 
         sr = 48000
         out_p = Path(output_path)
@@ -341,9 +342,10 @@ class AudioEngine:
         eff_speed = max(1.05, min(1.12, float(speed if speed is not None else self.speed)))
         eff_beat_dur = max(0.5, float(beat_duration_s))
 
-        raw_clips: List[Tuple[Dict[str, Any], np.ndarray, float]] = []
+        raw_clips: List[Tuple[Dict[str, Any], np.ndarray, float, Dict[str, Any]]] = []
         for idx, sub in enumerate(sub_segments or []):
             sub_txt = str(sub.get("tts_text") or sub.get("text") or sub.get("narration_text") or "").strip()
+            disp_txt = str(sub.get("text") or sub.get("narration_text") or sub_txt).strip()
             if not sub_txt:
                 continue
             sub_wav = out_p.with_name(f"_sub_{idx}_{out_p.name}")
@@ -351,75 +353,97 @@ class AudioEngine:
                 dur = float(synth_fn(sub_txt, sub_wav))
             else:
                 dur = float(self.synthesize_commentary_clip(sub_txt, sub_wav, voice=voice, speed=eff_speed, response_format="wav"))
+            try:
+                trim_wav_silence(sub_wav)
+            except Exception:
+                pass
             # Read 48kHz stereo int16 PCM samples
             arr = self._read_pcm48k_stereo(sub_wav, sr=sr)
             sub_wav.unlink(missing_ok=True)
             actual_dur = len(arr) / float(sr) if len(arr) > 0 else max(0.2, dur)
-            raw_clips.append((dict(sub), arr, actual_dur))
+            verb_info = compute_action_verb_offset_sec(disp_txt, actual_dur)
+            raw_clips.append((dict(sub), arr, actual_dur, verb_info))
 
         if not raw_clips:
             self._generate_fallback_wav(" ", out_p)
             return {"wav_path": str(out_p), "duration_sec": 0.0, "max_internal_silence_s": 0.0, "sub_segments": []}
 
-        # Compute non-overlapping, event-anchored start times:
-        # Place event-anchored segments first (anchored to target start_s within ±0.8s of event_anchor_s),
-        # then position preceding segments to end cleanly right before the next segment (<= 1.2s gap!).
+        # Compute non-overlapping, event-anchored start times without EVER truncating a WAV mid-word
         placements: List[List[float]] = []
-        for sub, _arr, dur in raw_clips:
-            s0 = max(0.0, float(sub.get("start_s", 0.0)))
-            e0 = min(eff_beat_dur, s0 + dur)
+        for sub, _arr, dur, verb_info in raw_clips:
+            ev_anchor = sub.get("event_anchor_s")
+            if anchor_on_verb and ev_anchor is not None:
+                s0 = max(0.0, float(ev_anchor) - float(verb_info.get("offset_sec", 0.0)))
+            else:
+                s0 = max(0.0, float(sub.get("start_s", 0.0)))
+            e0 = s0 + dur
             placements.append([s0, e0, dur])
 
-        # Adjust gaps between consecutive sub-segments so:
-        # 1) Never overlap (`prev_end <= next_start - 0.10`)
-        # 2) Never leave > max_silence_s dead gap before an event-anchored segment if shifting
-        #    the earlier segment's start forward by <= 1.0s closes it cleanly
+        # Close excessive internal gaps (> max_silence_s) and prevent overlap WITHOUT chopping WAV tails
         for i in range(len(placements) - 1):
             cur_s, cur_e, cur_d = placements[i]
             nxt_s, nxt_e, nxt_d = placements[i + 1]
-            # Close excessive internal gap (> max_silence_s) by nudging cur forward if room exists
             gap = nxt_s - cur_e
             if gap > max_silence_s:
-                target_cur_s = max(cur_s, nxt_s - cur_d - min(0.6, max_silence_s * 0.5))
-                # Don't push pre-event start past 1.2s from beat start so intro doesn't feel silent
-                cur_s = min(target_cur_s, cur_s + 1.15)
-                cur_e = min(nxt_s - 0.10, cur_s + cur_d)
+                # Pull cur forward so gap <= max_silence_s * 0.75 while keeping cur_s >= 0.0
+                target_cur_s = max(cur_s, nxt_s - cur_d - min(0.35, max_silence_s * 0.75))
+                if not anchor_on_verb:
+                    target_cur_s = min(target_cur_s, cur_s + 1.15)
+                cur_s = max(0.0, target_cur_s)
+                cur_e = cur_s + cur_d
                 placements[i] = [cur_s, cur_e, cur_d]
-            # Enforce strict zero overlap before next sub-segment starts
+            # Prevent overlap by shifting earlier segment left or later segment right (NEVER clipping!)
             if placements[i][1] > nxt_s - 0.08:
-                placements[i][1] = max(placements[i][0] + 0.25, nxt_s - 0.08)
+                overlap = placements[i][1] - (nxt_s - 0.08)
+                shift_left = min(placements[i][0], overlap)
+                placements[i][0] -= shift_left
+                placements[i][1] = placements[i][0] + cur_d
+                rem_ov = placements[i][1] - (nxt_s - 0.08)
+                if rem_ov > 0.0:
+                    placements[i + 1][0] += rem_ov
+                    placements[i + 1][1] = placements[i + 1][0] + nxt_d
 
-        # Ensure final sub-segment ends inside beat_duration_s
-        if placements[-1][1] > eff_beat_dur - 0.04:
-            placements[-1][1] = max(placements[-1][0] + 0.25, eff_beat_dur - 0.04)
+        # If final sub-segment extends past eff_beat_dur - 0.15, shift the whole chain left if headroom exists
+        tail_overflow = (placements[-1][1] + 0.15) - eff_beat_dur
+        if tail_overflow > 0.0 and placements[0][0] > 0.0:
+            shift_all = min(placements[0][0], tail_overflow)
+            for p in placements:
+                p[0] = max(0.0, p[0] - shift_all)
+                p[1] = p[0] + p[2]
 
-        total_samples = max(int(round(eff_beat_dur * sr)), int(round(placements[-1][1] * sr)))
+        # Canvas expands cleanly if needed so NO sub-segment WAV is ever hard-cut mid-word
+        last_audio_end = max(p[1] for p in placements)
+        total_dur_s = max(eff_beat_dur, last_audio_end + 0.15)
+        total_samples = int(round(total_dur_s * sr))
         canvas = np.zeros((total_samples, 2), dtype=np.float32)
 
         timed_subs: List[Dict[str, Any]] = []
-        for idx, ((sub, arr, raw_dur), (s0, e0, _d)) in enumerate(zip(raw_clips, placements)):
+        for idx, ((sub, arr, raw_dur, verb_info), (s0, _e0, _d)) in enumerate(zip(raw_clips, placements)):
             start_i = max(0, int(round(s0 * sr)))
-            max_len = max(1, int(round((e0 - s0) * sr)))
-            seg_arr = arr[:max_len].astype(np.float32)
-            # Apply smooth 30ms fade-out at segment boundary so zero clicks occur on trims
-            fade_n = min(int(0.03 * sr), len(seg_arr) // 3)
-            if fade_n > 1:
-                ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
-                seg_arr[-fade_n:] *= ramp
+            seg_arr = arr.astype(np.float32)
             end_i = min(total_samples, start_i + len(seg_arr))
             if end_i > start_i:
                 canvas[start_i:end_i] += seg_arr[: end_i - start_i]
             act_end = end_i / float(sr)
             ev_anchor = sub.get("event_anchor_s")
+            verb_off = float(verb_info.get("offset_sec", 0.0))
+            verb_t = s0 + verb_off
+            if ev_anchor is not None:
+                sync_err = abs(verb_t - float(ev_anchor)) if anchor_on_verb else abs(s0 - float(ev_anchor))
+            else:
+                sync_err = 0.0
             timed_subs.append({
                 **sub,
                 "actual_start_s": round(s0, 3),
                 "actual_end_s": round(act_end, 3),
                 "wav_duration_sec": round(raw_dur, 3),
-                "event_sync_err_s": round(abs(s0 - float(ev_anchor)), 3) if ev_anchor is not None else 0.0,
+                "action_verb": verb_info.get("verb"),
+                "action_verb_offset_s": round(verb_off, 3),
+                "action_verb_time_s": round(verb_t, 3),
+                "event_sync_err_s": round(sync_err, 3),
             })
 
-        # Compute max internal silence gap across the live beat
+        # Compute max internal silence gap between consecutive sub-segments + leading/trailing
         gaps: List[float] = []
         if timed_subs:
             gaps.append(max(0.0, timed_subs[0]["actual_start_s"]))
@@ -438,6 +462,8 @@ class AudioEngine:
         return {
             "wav_path": str(out_p),
             "duration_sec": round(total_samples / float(sr), 3),
+            "speech_start_s": round(timed_subs[0]["actual_start_s"], 3) if timed_subs else 0.0,
+            "speech_end_s": round(timed_subs[-1]["actual_end_s"], 3) if timed_subs else 0.0,
             "max_internal_silence_s": round(max_sil, 3),
             "sub_segments": timed_subs,
         }

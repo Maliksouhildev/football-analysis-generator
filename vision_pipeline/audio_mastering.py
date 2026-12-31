@@ -37,6 +37,197 @@ DEFAULT_SFX_DIR = REPO_ROOT / "output" / "sfx"
 BROADCAST_SAMPLE_RATE = 48000
 MAX_VOICE_ATEMPO = 1.15
 
+# V5 Audio-First Beat Sizing & Silence Guard Constants
+AUDIO_LEAD_IN_SEC = 0.15
+AUDIO_BREATH_TAIL_SEC = 0.20
+AUDIO_FIRST_PAD_SEC = AUDIO_LEAD_IN_SEC + AUDIO_BREATH_TAIL_SEC  # 0.35s
+MIN_BEAT_AUDIO_MARGIN_SEC = 0.20
+MAX_EDGE_SILENCE_MS = 80.0
+MAX_INTER_BEAT_SILENCE_SEC = 0.45
+MAX_CLIMAX_CROWD_GAP_SEC = 0.80
+AUDIT_MIN_AUDIO_TAIL_MARGIN_SEC = 0.10
+AUDIT_MAX_SILENCE_GAP_SEC = 0.60
+
+_ACTION_VERB_RE = re.compile(
+    r"^(?:wins?|steals?|recovers?|intercepts?|steps?|jumps?|snaps?|pounces?|"
+    r"threads?|splits?|releases?|squares?|cuts?|taps?|finishes?|converts?|"
+    r"buries?|slots?|strikes?|scores?|drives?|surges?|breaks?|beats?|clips?|"
+    r"slips?|tucks?|pokes?|fires?|sweeps?|lays?|finds?|triggers?|forces?|"
+    r"traps?|opens?|punishes?|exposes?|undoes?|undid|dismantles?)$",
+    re.IGNORECASE,
+)
+
+
+def _read_pcm16_wav(wav_path: Path) -> Tuple[np.ndarray, int, int]:
+    """Reads a 16-bit PCM WAV into float64 [-1, 1] array of shape (N, ch)."""
+    with wave.open(str(wav_path), "rb") as wf:
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        n = wf.getnframes()
+        raw = wf.readframes(n)
+    if sw != 2 or n == 0 or sr <= 0:
+        return np.zeros((0, max(1, ch)), dtype=np.float64), max(1, sr), max(1, ch)
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    if ch > 1:
+        pcm = pcm.reshape(-1, ch)
+    else:
+        pcm = pcm.reshape(-1, 1)
+    return pcm, int(sr), int(ch)
+
+
+def _compute_trimmed_sample_bounds(
+    pcm: np.ndarray,
+    sr: int,
+    silence_thresh_db: float = -42.0,
+    max_edge_silence_ms: float = MAX_EDGE_SILENCE_MS,
+    keep_lead_ms: float = 15.0,
+    keep_tail_ms: float = 20.0,
+) -> Tuple[int, int]:
+    """Finds sample-accurate `[start_i, end_i)` bounds trimming leading/trailing silence > `max_edge_silence_ms`."""
+    n = int(pcm.shape[0])
+    if n == 0 or sr <= 0:
+        return 0, 0
+    mono = np.mean(pcm, axis=1) if pcm.ndim == 2 else pcm
+    thresh = 10.0 ** (float(silence_thresh_db) / 20.0)
+    win = max(1, int(round(0.010 * sr)))  # 10ms RMS window
+    n_blocks = max(1, (n + win - 1) // win)
+    pad_len = n_blocks * win - n
+    if pad_len > 0:
+        mono_p = np.pad(mono, (0, pad_len), mode="constant")
+    else:
+        mono_p = mono
+    blocks = mono_p.reshape(n_blocks, win)
+    rms = np.sqrt(np.mean(blocks ** 2, axis=1))
+    active = np.flatnonzero(rms > thresh)
+    if active.size == 0:
+        return 0, n
+
+    first_active_sample = int(active[0]) * win
+    last_active_sample = min(n, (int(active[-1]) + 1) * win)
+
+    start_i = 0
+    if (first_active_sample / float(sr)) * 1000.0 > float(max_edge_silence_ms):
+        keep_l = int(round((float(keep_lead_ms) / 1000.0) * sr))
+        start_i = max(0, first_active_sample - keep_l)
+
+    end_i = n
+    if ((n - last_active_sample) / float(sr)) * 1000.0 > float(max_edge_silence_ms):
+        keep_t = int(round((float(keep_tail_ms) / 1000.0) * sr))
+        end_i = min(n, last_active_sample + keep_t)
+
+    if end_i <= start_i:
+        return 0, n
+    return start_i, end_i
+
+
+def measure_trimmed_wav_duration_sec(
+    wav_path: Path | str,
+    silence_thresh_db: float = -42.0,
+    max_edge_silence_ms: float = MAX_EDGE_SILENCE_MS,
+) -> float:
+    """Returns exact sample-accurate speech duration (sec) after trimming leading/trailing silence > 80ms."""
+    p = Path(wav_path)
+    if not p.is_file():
+        return 0.0
+    try:
+        pcm, sr, _ch = _read_pcm16_wav(p)
+        if pcm.shape[0] == 0:
+            return 0.0
+        s_i, e_i = _compute_trimmed_sample_bounds(
+            pcm, sr, silence_thresh_db=silence_thresh_db, max_edge_silence_ms=max_edge_silence_ms
+        )
+        return round((e_i - s_i) / float(sr), 6)
+    except Exception:
+        try:
+            return float(probe_audio_stream(p).get("duration_sec") or 0.0)
+        except Exception:
+            return 0.0
+
+
+def trim_wav_silence(
+    in_wav: Path | str,
+    out_wav: Optional[Path | str] = None,
+    silence_thresh_db: float = -42.0,
+    max_edge_silence_ms: float = MAX_EDGE_SILENCE_MS,
+    keep_lead_ms: float = 15.0,
+    keep_tail_ms: float = 20.0,
+) -> Dict[str, Any]:
+    """
+    Trims leading and trailing silence > `max_edge_silence_ms` (default 80ms) from a PCM16 WAV
+    with smooth 8ms edge micro-fades and returns exact sample-accurate duration metadata.
+    """
+    in_p = Path(in_wav)
+    target_p = Path(out_wav) if out_wav is not None else in_p
+    pcm, sr, ch = _read_pcm16_wav(in_p)
+    n = int(pcm.shape[0])
+    if n == 0:
+        return {
+            "wav_path": str(target_p),
+            "sample_rate": sr,
+            "raw_duration_sec": 0.0,
+            "duration_sec": 0.0,
+            "trimmed_leading_s": 0.0,
+            "trimmed_trailing_s": 0.0,
+            "was_trimmed": False,
+        }
+
+    s_i, e_i = _compute_trimmed_sample_bounds(
+        pcm,
+        sr,
+        silence_thresh_db=silence_thresh_db,
+        max_edge_silence_ms=max_edge_silence_ms,
+        keep_lead_ms=keep_lead_ms,
+        keep_tail_ms=keep_tail_ms,
+    )
+    was_trimmed = bool(s_i > 0 or e_i < n)
+    if was_trimmed or target_p.resolve() != in_p.resolve():
+        trimmed = pcm[s_i:e_i].copy()
+        fade_n = min(int(round(0.008 * sr)), max(1, trimmed.shape[0] // 8))
+        if s_i > 0 and fade_n > 1:
+            trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float64)[:, None]
+        if e_i < n and fade_n > 1:
+            trimmed[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float64)[:, None]
+        target_p.parent.mkdir(parents=True, exist_ok=True)
+        pcm16 = (np.clip(trimmed, -0.99, 0.99) * 32767.0).astype(np.int16)
+        with wave.open(str(target_p), "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
+
+    return {
+        "wav_path": str(target_p),
+        "sample_rate": sr,
+        "raw_duration_sec": round(n / float(sr), 6),
+        "duration_sec": round((e_i - s_i) / float(sr), 6),
+        "trimmed_leading_s": round(s_i / float(sr), 6),
+        "trimmed_trailing_s": round((n - e_i) / float(sr), 6),
+        "was_trimmed": was_trimmed,
+    }
+
+
+def compute_action_verb_offset_sec(text: str, tts_dur_s: float) -> Dict[str, Any]:
+    """
+    Locates the key football action verb in `text` and returns its estimated onset time
+    (in seconds from start of the trimmed WAV) using character-weighted word durations
+    identical to `_append_kinetic_subtitle_words`.
+    """
+    raw_toks = [t for t in re.split(r"\s+", str(text or "").strip()) if t]
+    if not raw_toks or float(tts_dur_s) <= 0.0:
+        return {"verb": None, "offset_sec": 0.0, "word_index": 0}
+    weights = [max(2.0, float(len(re.sub(r"[^A-Za-z0-9]", "", t)))) for t in raw_toks]
+    total_w = sum(weights) or float(len(raw_toks))
+    cum_w = 0.0
+    for idx, (tok, w) in enumerate(zip(raw_toks, weights)):
+        clean = re.sub(r"[^A-Za-z]", "", tok)
+        if clean and _ACTION_VERB_RE.match(clean):
+            offset_s = float(tts_dur_s) * ((cum_w + 0.25 * w) / total_w)
+            return {"verb": clean.lower(), "offset_sec": round(offset_s, 4), "word_index": idx}
+        cum_w += w
+    # Fallback: anchor around the midpoint of the first clause (~35% into utterance)
+    return {"verb": None, "offset_sec": round(float(tts_dur_s) * 0.35, 4), "word_index": 0}
+
 
 def compute_safe_voice_atempo(
     in_dur_sec: float,
