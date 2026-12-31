@@ -825,13 +825,17 @@ export const FloatingTag: React.FC<{
     easing: easeOutCubic,
   });
 
-  // Optional smooth exit fade before endFrame
+  // Optional smooth exit fade before endFrame (guarded against inverted inputRange on short tags!)
   let endFade = 1;
   if (spec.endFrame !== undefined) {
-    endFade = interpolate(absFrame, [Math.max(appear + 6, spec.endFrame - 8), spec.endFrame], [1, 0], {
-      extrapolateLeft: 'clamp',
-      extrapolateRight: 'clamp',
-    });
+    const fadeStart = Math.min(spec.endFrame - 1, Math.max(appear, spec.endFrame - 8));
+    endFade =
+      spec.endFrame > fadeStart
+        ? interpolate(absFrame, [fadeStart, spec.endFrame], [1, 0], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+          })
+        : 1;
   }
 
   const alpha = enterP * endFade * vis * globalOpacity;
@@ -1015,11 +1019,51 @@ export interface RepelledTagPosition {
   y: number;
 }
 
+export interface ZoneTitleObstacle {
+  cx: number;
+  cy: number;
+  halfW: number;
+  halfH: number;
+}
+
+/**
+ * Computes the exact screen-space bounding box of a NeonZone floating caption
+ * so `computeRepelledTagPositions()` can treat it as a FIXED obstacle (zero overlap!).
+ */
+export const computeZoneTitleLayout = (
+  z: DkNeonZoneSpec,
+  canvasW: number,
+  canvasH: number
+): { cx: number; labelY: number; obstacle: ZoneTitleObstacle } | null => {
+  if (!z.label || !z.quadPct || z.quadPct.length < 3) return null;
+  const cx = (z.quadPct.reduce((s, p) => s + p[0], 0) / z.quadPct.length / 100) * canvasW;
+  const cy = (z.quadPct.reduce((s, p) => s + p[1], 0) / z.quadPct.length / 100) * canvasH;
+  const minY = (Math.min(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
+  const maxY = (Math.max(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
+  const boxH = maxY - minY;
+  const placeCenter = z.labelPlacement === 'center' || (minY < 82 && boxH >= 72);
+  const labelY = placeCenter
+    ? Math.max(54, Math.min(canvasH * 0.72, cy - 9))
+    : Math.max(48, Math.min(canvasH * 0.72, minY - 28));
+  const estWidth = Math.max(96, z.label.length * 12.2 + 24);
+  return {
+    cx,
+    labelY,
+    obstacle: {
+      cx,
+      cy: labelY + 10,
+      halfW: estWidth * 0.5,
+      halfH: 18,
+    },
+  };
+};
+
 /**
  * Deterministic 2D Screen-Space Label Collision Repeller.
  * Enforces minimum `minDyPx` (52px) vertical AND `minDxPx` (90px) horizontal clearance
- * between any two FloatingTag labels / callouts (`+1`, `1V1`), AND nudges labels away
- * from other players' ground discs so a defender's name never sits on another player's legs.
+ * between any two FloatingTag labels / callouts (`+1`, `1V1`), nudges labels away
+ * from other players' ground discs, AND treats every zone caption bounding box in
+ * `zoneObstacles` as a FIXED obstacle so player tags NEVER overlap zone titles.
  */
 export const computeRepelledTagPositions = (
   items: { x: number; y: number; trackId?: number; isCallout?: boolean }[],
@@ -1027,12 +1071,40 @@ export const computeRepelledTagPositions = (
   canvasW: number,
   canvasH: number,
   minDxPx: number = 90,
-  minDyPx: number = 52
+  minDyPx: number = 52,
+  zoneObstacles: ZoneTitleObstacle[] = []
 ): RepelledTagPosition[] => {
   const pos = items.map((it) => ({
     x: Math.max(96, Math.min(canvasW - 96, it.x)),
     y: Math.max(52, Math.min(canvasH * 0.76, it.y)),
   }));
+
+  const pushClearOfZoneObstacles = () => {
+    for (let i = 0; i < pos.length; i++) {
+      for (const obs of zoneObstacles) {
+        const reqDx = obs.halfW + 52;
+        const reqDy = obs.halfH + 26;
+        const dx = pos[i].x - obs.cx;
+        const dy = pos[i].y - obs.cy;
+        if (Math.abs(dx) < reqDx && Math.abs(dy) < reqDy) {
+          const penX = reqDx - Math.abs(dx);
+          const penY = reqDy - Math.abs(dy);
+          if (penY <= penX * 0.85) {
+            const dirY = dy >= 0 ? 1 : -1;
+            const targetY = obs.cy + dirY * (reqDy + 4);
+            if (targetY >= 50 && targetY <= canvasH * 0.76) {
+              pos[i].y = targetY;
+            } else {
+              pos[i].y = Math.max(50, Math.min(canvasH * 0.76, obs.cy - dirY * (reqDy + 4)));
+            }
+          } else {
+            const dirX = dx >= 0 ? 1 : -1;
+            pos[i].x = Math.max(96, Math.min(canvasW - 96, obs.cx + dirX * (reqDx + 6)));
+          }
+        }
+      }
+    }
+  };
 
   // 1) Push tags clear of OTHER players' feet/discs (prevents CUBARSÍ sitting over CAMAVINGA's boots)
   for (let i = 0; i < pos.length; i++) {
@@ -1049,7 +1121,10 @@ export const computeRepelledTagPositions = (
     }
   }
 
-  // 2) Iterative pairwise 2D repulsion (minDxPx=90, minDyPx=52)
+  // 1b) Push tags clear of FIXED zone title bounding boxes before pairwise repulsion
+  pushClearOfZoneObstacles();
+
+  // 2) Iterative pairwise 2D repulsion (minDxPx=90, minDyPx=52) + fixed zone obstacle enforcement
   for (let iter = 0; iter < 12; iter++) {
     let moved = false;
     for (let i = 0; i < pos.length; i++) {
@@ -1086,6 +1161,9 @@ export const computeRepelledTagPositions = (
           }
         }
       }
+    }
+    if (zoneObstacles.length > 0) {
+      pushClearOfZoneObstacles();
     }
     if (!moved) break;
   }
@@ -1136,13 +1214,18 @@ export const DkFalconForegroundTagsLayer: React.FC<{
     const [dxp, dyp] = resolveTrajPct(d.xPct, d.yPct, d.trajectory, absFrame);
     return { x: (dxp / 100) * canvasW, y: (dyp / 100) * canvasH, trackId: d.trackId };
   });
-  const repelled = computeRepelledTagPositions(rawItems, discPts, canvasW, canvasH, 90, 52);
+  const zoneLayouts = zones.map((z) => computeZoneTitleLayout(z, canvasW, canvasH));
+  const zoneObstacles: ZoneTitleObstacle[] = zoneLayouts
+    .filter((zl): zl is NonNullable<typeof zl> => zl !== null)
+    .map((zl) => zl.obstacle);
+  const repelled = computeRepelledTagPositions(rawItems, discPts, canvasW, canvasH, 90, 52, zoneObstacles);
 
   return (
     <AbsoluteFill style={{ pointerEvents: 'none', zIndex: 64 }}>
-      {/* Borderless floating zone captions — cleanly ABOVE or CENTERED inside polygon with clear padding, NEVER intersecting border stroke! */}
+      {/* Borderless floating zone captions — cleanly ABOVE or CENTERED inside polygon with clear padding, NEVER intersecting border stroke or player tags! */}
       {zones.map((z, zi) => {
-        if (!z.label || !z.quadPct || z.quadPct.length < 3) return null;
+        const zl = zoneLayouts[zi];
+        if (!zl) return null;
         const localF = relFrame - (z.appearAtFrame ?? 0);
         if (localF < 4) return null;
         const zP = interpolate(localF, [4, 16], [0, 1], {
@@ -1150,22 +1233,13 @@ export const DkFalconForegroundTagsLayer: React.FC<{
           extrapolateRight: 'clamp',
           easing: easeOutCubic,
         });
-        const cx = (z.quadPct.reduce((s, p) => s + p[0], 0) / z.quadPct.length / 100) * canvasW;
-        const cy = (z.quadPct.reduce((s, p) => s + p[1], 0) / z.quadPct.length / 100) * canvasH;
-        const minY = (Math.min(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
-        const maxY = (Math.max(...z.quadPct.map((p) => p[1])) / 100) * canvasH;
-        const boxH = maxY - minY;
-        const placeCenter = z.labelPlacement === 'center' || (minY < 82 && boxH >= 72);
-        const labelY = placeCenter
-          ? Math.max(54, Math.min(canvasH * 0.72, cy - 9))
-          : Math.max(48, Math.min(canvasH * 0.72, minY - 28));
         return (
           <div
             key={`dk-z-lbl-${zi}`}
             style={{
               position: 'absolute',
-              left: cx,
-              top: labelY,
+              left: zl.cx,
+              top: zl.labelY,
               transform: `translate(-50%, ${((1 - zP) * 8).toFixed(1)}px)`,
               opacity: zP * exitAlpha * 0.96,
               fontFamily: 'Inter, Montserrat, system-ui, sans-serif',

@@ -1135,6 +1135,45 @@ def _deduplicate_and_route_arrows(
     return kept
 
 
+def _enforce_grounded_arrow_origins(
+    arrows: List[Dict[str, Any]],
+    discs: Sequence[Dict[str, Any]],
+    snap: Sequence[Dict[str, Any]],
+    max_snap_dist_pct: float = 4.5,
+) -> List[Dict[str, Any]]:
+    """
+    Guarantees every movement/pass arrow starts at an actual tracked player's foot
+    position (never empty grass) and terminates at a distinct verified target space or teammate.
+    """
+    anchors: List[Tuple[float, float]] = []
+    for d in (discs or []):
+        if d.get("xPct") is not None and d.get("yPct") is not None:
+            anchors.append((float(d["xPct"]), float(d["yPct"])))
+    for sp in (snap or []):
+        pct = sp.get("pct")
+        if isinstance(pct, (list, tuple)) and len(pct) >= 2:
+            anchors.append((float(pct[0]), float(pct[1])))
+    if not anchors:
+        return list(arrows)
+
+    grounded: List[Dict[str, Any]] = []
+    for arr in arrows:
+        fx, fy = float(arr["fromXPct"]), float(arr["fromYPct"])
+        tx, ty = float(arr["toXPct"]), float(arr["toYPct"])
+        best_a = min(anchors, key=lambda a: math.hypot(a[0] - fx, a[1] - fy))
+        dist = math.hypot(best_a[0] - fx, best_a[1] - fy)
+        if dist > float(max_snap_dist_pct):
+            # Origin sits on empty grass far from any tracked player -> drop!
+            continue
+        arr_c = dict(arr)
+        arr_c["fromXPct"] = round(best_a[0], 2)
+        arr_c["fromYPct"] = round(best_a[1], 2)
+        if math.hypot(tx - arr_c["fromXPct"], ty - arr_c["fromYPct"]) < 2.5:
+            continue
+        grounded.append(arr_c)
+    return grounded
+
+
 def map_golden_plate_overlays_to_beat(
     beat_type: str,
     player_tags: Sequence[Dict[str, Any]],
@@ -1159,6 +1198,8 @@ def map_golden_plate_overlays_to_beat(
     frame_bgr: Optional[np.ndarray] = None,
     roster_allowlist: Optional[Dict[str, Any]] = None,
     team_kit_map: Optional[Dict[str, str]] = None,
+    freeze_homography_valid: bool = True,
+    freeze_homography_err_deg: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Maps tactical overlays + dense per-frame `playerTags` into Remotion `DirectorBeatView.tsx` props:
@@ -1557,9 +1598,8 @@ def map_golden_plate_overlays_to_beat(
                     tags.append({"id": "dilemma_callout", "xPct": round(min(90.0, cub_sp["pct"][0] + 6.5), 2), "yPct": cub_sp["pct"][1], "label": "+1", "variant": "callout", "appearAtFrame": f_t2 + 10, "headOffsetPx": 86})
                     overlay_count += 2
 
-                # Grounded Arrow Origins (NEVER start an arrow in empty grass slicing across Cubarsí's radar!):
-                # Only draw the through-ball arrow from the passer if the passer is visibly on screen,
-                # OR from the visible ball position ahead of the back line into the exposed channel.
+                # Grounded Arrow Origins: EVERY arrow MUST start on an actual tracked player's foot!
+                # Draw through-ball arrow strictly when passer is visibly on screen (never empty grass!).
                 if gul_sp is not None:
                     p_from = gul_sp["pct"]
                     p_to = [round(min(90.0, cx_p + 11.0), 2), round(cy_p, 2)]
@@ -1570,16 +1610,6 @@ def map_golden_plate_overlays_to_beat(
                         "toXPct": p_to[0],
                         "toYPct": p_to[1],
                         "curveLiftPx": 34,
-                        "appearAtFrame": f_t3,
-                    })
-                elif freeze_ball_pct is not None and len(freeze_ball_pct) >= 2:
-                    arrows.append({
-                        "id": "ball_path_arrow",
-                        "fromXPct": round(float(freeze_ball_pct[0]), 2),
-                        "fromYPct": round(float(freeze_ball_pct[1]), 2),
-                        "toXPct": round(min(92.0, float(freeze_ball_pct[0]) + 10.0), 2),
-                        "toYPct": round(max(24.0, float(freeze_ball_pct[1]) - 3.0), 2),
-                        "curveLiftPx": 10,
                         "appearAtFrame": f_t3,
                     })
                 # Runner sprint arrow strictly grounded on Camavinga's own feet/disc!
@@ -1596,12 +1626,25 @@ def map_golden_plate_overlays_to_beat(
                 zoom_target = {"xPct": round(min(78.0, max(38.0, cx_p - 4.0)), 1), "yPct": round(min(68.0, max(34.0, cy_p - 4.0)), 1), "maxScale": 1.32}
 
         elif phase == "box_1v1_cutback_lane" and snap:
+            mbp_sp = _find_snap_by_name((causal_context or {}).get("unmarked_runner")) or _find_snap_by_name("Kylian Mbappé")
             cam_sp = _find_snap_by_name((causal_context or {}).get("carrier")) or next(
-                (p for p in sorted(snap, key=lambda q: -float(q["pct"][0])) if p.get("team") == attack_team and not p.get("is_gk")),
+                (
+                    p for p in sorted(snap, key=lambda q: -float(q["pct"][0]))
+                    if p.get("team") == attack_team and not p.get("is_gk") and (mbp_sp is None or p["track_id"] != mbp_sp["track_id"])
+                ),
                 None,
             )
+            if cam_sp is not None and mbp_sp is not None and cam_sp["track_id"] == mbp_sp["track_id"]:
+                alt_cam = next(
+                    (
+                        p for p in sorted(snap, key=lambda q: -float(q["pct"][0]))
+                        if p.get("team") == attack_team and not p.get("is_gk") and p["track_id"] != mbp_sp["track_id"]
+                    ),
+                    None,
+                )
+                if alt_cam is not None:
+                    cam_sp = alt_cam
             cub_sp = _find_snap_by_name((causal_context or {}).get("beaten_defender")) or (def_outfield[0] if def_outfield else None)
-            mbp_sp = _find_snap_by_name((causal_context or {}).get("unmarked_runner")) or _find_snap_by_name("Kylian Mbappé")
             gk_sp = next((p for p in snap if p.get("is_gk")), None)
 
             if cam_sp is not None and mbp_sp is not None:
@@ -1691,6 +1734,37 @@ def map_golden_plate_overlays_to_beat(
                 zx = round(min(76.0, max(46.0, (mx_p + cx_c) * 0.5)), 1)
                 zy = round(min(64.0, max(38.0, (my_p + cy_c) * 0.5)), 1)
                 zoom_target = {"xPct": zx, "yPct": zy, "maxScale": 1.32}
+
+            elif mbp_sp is not None or cam_sp is not None:
+                # Single visible attacking focal player in box -> grounded spotlight + defender radar + zoomTarget
+                pri_sp = cam_sp or mbp_sp
+                assert pri_sp is not None
+                px_c, py_c = pri_sp["pct"]
+                discs.append({"id": "box_focus_disc", "trackId": pri_sp["track_id"], "team": pri_sp.get("team"), "isReferee": False, "xPct": px_c, "yPct": py_c, "variant": "focus", "appearAtFrame": f_t1, "radiusScale": 1.15})
+                pri_lbl = _safe_tag_label(pri_sp.get("name"), attack_team)
+                if pri_lbl:
+                    tags.append({"id": "box_pri_tag", "trackId": pri_sp["track_id"], "playerName": pri_sp.get("name"), "team": pri_sp.get("team"), "isReferee": False, "xPct": px_c, "yPct": py_c, "label": pri_lbl, "variant": "player", "appearAtFrame": f_t1 + 3})
+                dilemma_sp = cub_sp or gk_sp
+                if dilemma_sp is not None:
+                    d_lbl = _safe_tag_label(dilemma_sp.get("name"), defend_team)
+                    face_deg = _bearing_deg(dilemma_sp["pct"], [px_c, py_c])
+                    radars.append({
+                        "id": "box_dilemma_radar",
+                        "trackId": dilemma_sp["track_id"],
+                        "team": dilemma_sp.get("team"),
+                        "isReferee": False,
+                        "xPct": dilemma_sp["pct"][0],
+                        "yPct": dilemma_sp["pct"][1],
+                        "facingDeg": face_deg,
+                        "fovDeg": 80,
+                        "blindDeg": 122,
+                        "radiusPx": 134,
+                        "appearAtFrame": f_t2,
+                    })
+                    if d_lbl:
+                        tags.append({"id": "def_dilemma_tag", "trackId": dilemma_sp["track_id"], "playerName": dilemma_sp.get("name"), "team": dilemma_sp.get("team"), "isReferee": False, "xPct": dilemma_sp["pct"][0], "yPct": dilemma_sp["pct"][1], "label": d_lbl, "variant": "player", "appearAtFrame": f_t2 + 2})
+                overlay_count += 3
+                zoom_target = {"xPct": round(min(78.0, max(38.0, px_c)), 1), "yPct": round(min(66.0, max(34.0, py_c)), 1), "maxScale": 1.32}
 
         else:
             # Generic DK FALCON archetype freeze (zero hardcoding, 100% perspective-projected neon editorial!)
@@ -1800,8 +1874,40 @@ def map_golden_plate_overlays_to_beat(
                 zy = round(sum(p[1] for p in pts) / float(len(pts)), 1)
                 zoom_target = {"xPct": max(24.0, min(76.0, zx)), "yPct": max(24.0, min(72.0, zy)), "maxScale": 1.32}
 
+        # Pitch-line alignment gate (<= 3.0 deg): if H failed calibration on this freeze frame,
+        # REFUSE to draw a crooked 3D grid box and switch cleanly to grounded player-to-player spotlight/corridor!
+        if not freeze_homography_valid and zones:
+            logger.warning(
+                "[HomographyGate] Suppressing %d 3D metric zone(s) on freeze (max_angle_err_deg=%s > 3.0 deg); "
+                "using grounded player-to-player corridor/spotlight instead.",
+                len(zones),
+                freeze_homography_err_deg,
+            )
+            zones = []
+            if not webs and len(discs) >= 2:
+                webs.append({
+                    "id": "grounded_corridor_web",
+                    "pointsPct": [[d["xPct"], d["yPct"]] for d in discs[:3]],
+                    "variant": "focus_web",
+                    "dashed": False,
+                    "appearAtFrame": f_t2,
+                })
+
+        # Ensure EVERY movement arrow starts on an actual tracked player's foot (never empty grass)
+        arrows = _enforce_grounded_arrow_origins(arrows, discs, snap)
         # Deduplicate overlapping parallel arrows so pockets stay crisp and uncluttered
         arrows = _deduplicate_and_route_arrows(arrows, zones)
+
+        # Deduplicate player tags by (trackId, label) so the same player NEVER gets two pills!
+        dedup_tags: List[Dict[str, Any]] = []
+        seen_tag_keys: set[Tuple[Any, str]] = set()
+        for tg in tags:
+            tk = (tg.get("trackId"), str(tg.get("label") or "").upper())
+            if tk in seen_tag_keys:
+                continue
+            seen_tag_keys.add(tk)
+            dedup_tags.append(tg)
+        tags = dedup_tags
 
         if discs or zones or webs or arrows or radars or tags:
             dk_falcon = {
@@ -2336,7 +2442,7 @@ def build_golden_plate_proof_payload(
         away_short=att_team,
     )
 
-    # Build verified track_id -> player metadata map from script playerTags (strictly roster-filtered!)
+    # Build verified track_id -> player metadata map from script playerTags + timeline keyframes (strictly roster-filtered!)
     verified_by_tid: Dict[int, Dict[str, Any]] = {}
     for b_tmp in (sc.get("beats") or []):
         for pt in (b_tmp.get("playerTags") or []):
@@ -2345,8 +2451,17 @@ def build_golden_plate_proof_payload(
                 ok_r, _ = is_player_in_roster_allowlist(pt.get("name"), pt.get("team"), roster_allowlist)
                 if ok_r:
                     verified_by_tid[tid_i] = {"name": pt["name"], "team": pt.get("team")}
+    if isinstance(timeline_data, dict):
+        for kf_v in (timeline_data.get("keyframes_1hz") or []):
+            for pl_v in (kf_v.get("players") or []):
+                tid_i = int(pl_v.get("track_id", -1))
+                if tid_i >= 0 and tid_i not in verified_by_tid and pl_v.get("name") and _normalize_ascii(pl_v.get("name")) not in excluded_norm:
+                    ok_r, _ = is_player_in_roster_allowlist(pl_v.get("name"), pl_v.get("team"), roster_allowlist)
+                    if ok_r:
+                        verified_by_tid[tid_i] = {"name": pl_v["name"], "team": pl_v.get("team")}
 
     freeze_homography_sources: Dict[str, str] = {}
+    freeze_homography_audit: Dict[str, Dict[str, Any]] = {}
     kit_audit_events: List[Dict[str, Any]] = []
 
     ws_sum = sc.get("whoscored_chain_summary") or {}
@@ -2545,6 +2660,8 @@ def build_golden_plate_proof_payload(
         freeze_ball_pct_val: Optional[List[float]] = None
         beat_zone_x_m: Optional[float] = None
         freeze_homog_H: Optional[np.ndarray] = None
+        freeze_homog_valid: bool = True
+        freeze_homog_err_deg: Optional[float] = None
         fz_bgr: Optional[np.ndarray] = None
         team_kit_map_fz: Dict[str, str] = {}
         if btype == "freeze":
@@ -2576,11 +2693,21 @@ def build_golden_plate_proof_payload(
                 if fz_bgr is not None:
                     from vision_pipeline.pitch_homography import (
                         detect_pitch_geometry_from_frame,
-                        estimate_freeze_homography,
                     )
-                    geom_fz = detect_pitch_geometry_from_frame(fz_bgr)
+                    geom_fz = detect_pitch_geometry_from_frame(fz_bgr, max_angle_err_deg=3.0)
+                    freeze_homog_H = np.asarray(geom_fz["H"], dtype=np.float64)
+                    freeze_homog_valid = bool(geom_fz.get("alignment_passed", False))
+                    freeze_homog_err_deg = geom_fz.get("max_angle_err_deg")
                     freeze_homography_sources[bid] = str(geom_fz.get("homography_source") or "fallback_prior")
-                    freeze_homog_H = estimate_freeze_homography(fz_bgr, src_w=src_w, src_h=src_h)
+                    freeze_homography_audit[bid] = {
+                        "homography_source": freeze_homography_sources[bid],
+                        "landmark": geom_fz.get("landmark"),
+                        "alignment_passed": freeze_homog_valid,
+                        "max_angle_err_deg": freeze_homog_err_deg,
+                        "vert_angle_err_deg": geom_fz.get("vert_angle_err_deg"),
+                        "horiz_angle_err_deg": geom_fz.get("horiz_angle_err_deg"),
+                        "line_counts": geom_fz.get("line_counts"),
+                    }
             raw_snap_for_kit = _snapshot_players_at_time(timeline_data, clean_fz_s, verified_by_tid, src_w=src_w, src_h=src_h)
             if fz_bgr is not None and raw_snap_for_kit:
                 team_kit_map_fz = infer_team_kit_lightness_map(fz_bgr, raw_snap_for_kit)
@@ -2779,6 +2906,8 @@ def build_golden_plate_proof_payload(
             frame_bgr=fz_bgr,
             roster_allowlist=roster_allowlist,
             team_kit_map=team_kit_map_fz,
+            freeze_homography_valid=freeze_homog_valid,
+            freeze_homography_err_deg=freeze_homog_err_deg,
         )
         # Universal fallback: if a live beat's spoken name left frame (e.g., off-screen passer),
         # track the primary visible attacking carrier/runner in this window so no live beat is naked!
@@ -2807,6 +2936,38 @@ def build_golden_plate_proof_payload(
                         "anchor_px": [float(mid_pt[1]), float(mid_pt[2])],
                         "trajectory": [{"t_s": float(pt[0]), "px": [float(pt[1]), float(pt[2])]} for pt in in_win],
                     }
+            if best_fb_tag is None:
+                # Fall back to the longest visible unnamed attacking-team track (pulsing ground ring ONLY, zero fabricated label!)
+                att_tids_in_win: set[int] = set()
+                for kf_fb in (timeline_data.get("keyframes_1hz") or []):
+                    kf_s = float(kf_fb.get("sec", -1.0))
+                    if (p_start - 1.0) <= kf_s <= (p_end + 1.0):
+                        for pl_fb in (kf_fb.get("players") or []):
+                            if str(pl_fb.get("team") or "") == att_team and not pl_fb.get("is_gk"):
+                                att_tids_in_win.add(int(pl_fb.get("track_id", -1)))
+                best_un_score = -1e9
+                for tid_k in att_tids_in_win:
+                    if tid_k < 0:
+                        continue
+                    pts_d = dense_tracks_fb.get(str(int(tid_k))) or []
+                    in_win = [pt for pt in pts_d if (p_start - 0.3) <= float(pt[0]) <= (p_end + 0.3)]
+                    if len(in_win) < 3:
+                        continue
+                    mean_x = sum(float(pt[1]) for pt in in_win) / float(len(in_win))
+                    sc_un = mean_x + len(in_win) * 40.0
+                    if sc_un > best_un_score:
+                        best_un_score = sc_un
+                        mid_pt = in_win[len(in_win) // 2]
+                        best_fb_tag = {
+                            "track_id": int(tid_k),
+                            "name": "",
+                            "label": "",
+                            "team": att_team,
+                            "start_sec": float(in_win[0][0]),
+                            "end_sec": float(in_win[-1][0]),
+                            "anchor_px": [float(mid_pt[1]), float(mid_pt[2])],
+                            "trajectory": [{"t_s": float(pt[0]), "px": [float(pt[1]), float(pt[2])]} for pt in in_win],
+                        }
             if best_fb_tag is not None:
                 ov = map_golden_plate_overlays_to_beat(
                     beat_type=btype,
@@ -2923,6 +3084,7 @@ def build_golden_plate_proof_payload(
             "narrationText": narr,
             "ttsEngine": beat.get("tts_engine") or sc.get("tts_engine"),
             "homographySource": freeze_homography_sources.get(bid),
+            "homographyAudit": freeze_homography_audit.get(bid),
             "playbackMode": "freeze" if btype == "freeze" else "normal_1.0x",
             "playbackRate": p_rate,
             "videoUrl": video_url,
@@ -3128,6 +3290,7 @@ def build_golden_plate_proof_payload(
                 "team_rosters": roster_allowlist.get("team_rosters") or {},
             },
             "freeze_homography_sources": freeze_homography_sources,
+            "freeze_homography_audit": freeze_homography_audit,
             "kit_and_referee_audit_drops": kit_audit_events,
             "t_climax_s": round(t_climax_s, 2),
             "climax_scorer": sc.get("climax_scorer"),

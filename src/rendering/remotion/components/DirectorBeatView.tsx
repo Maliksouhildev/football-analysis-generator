@@ -233,11 +233,15 @@ export const DirectorBeatView: React.FC<{ data: DirectorBeatSegmentData }> = ({ 
       extrapolateRight: 'clamp',
       easing: Easing.out(Easing.cubic),
     });
-    const punchOut = interpolate(frame, [pk + 24, dur], [1, 0.35], {
-      extrapolateLeft: 'clamp',
-      extrapolateRight: 'clamp',
-      easing: Easing.inOut(Easing.quad),
-    });
+    const punchOutStart = Math.min(dur - 1, pk + 24);
+    const punchOut =
+      dur > punchOutStart
+        ? interpolate(frame, [punchOutStart, dur], [1, 0.35], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+            easing: Easing.inOut(Easing.quad),
+          })
+        : 1;
     zoomScale = 1.0 + (maxS - 1.0) * punchIn * punchOut;
     const txMax = width * (zoomScale - 1.0) * 0.5;
     const tyMax = height * (zoomScale - 1.0) * 0.5;

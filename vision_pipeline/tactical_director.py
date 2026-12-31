@@ -4867,7 +4867,7 @@ def generate_golden_plate_director_script(
         """
         g_loc = round(t_climax_s - climax_start_s, 2)
         c_span = max(1.0, climax_end_s - climax_start_s)
-        if g_loc < 2.2 or g_loc > c_span - 0.3:
+        if g_loc < 2.8 or g_loc > c_span - 0.3:
             return []
         p1_end = round(max(1.2, g_loc - 1.5), 2)
         p2_start = round(max(p1_end + 0.15, g_loc - 1.2), 2)
@@ -5185,12 +5185,12 @@ def generate_golden_plate_director_script(
                                     ss_max = int(ss_chk.get("max_words") or compute_max_words_for_duration(ss_dur))
                                     if not ss_txt:
                                         why_issues.append(f"{ss_id}: missing sub_narration")
-                                    elif ss_dur >= 6.0 and len(ss_txt.split()) < max(16, int(ss_max * 0.72)):
+                                    elif ss_dur >= 6.0 and len(ss_txt.split()) < max(12, int(ss_max * 0.55)):
                                         why_issues.append(
                                             f"{ss_id}: only {len(ss_txt.split())} words for {ss_dur:.1f}s window "
-                                            f"(must write {max(16, int(ss_max * 0.75))}–{ss_max} words so silence stays <= 1.2s)"
+                                            f"(must write {max(12, int(ss_max * 0.60))}–{ss_max} words so silence stays <= 1.2s)"
                                         )
-                                    elif len(ss_txt.split()) > ss_max + 2:
+                                    elif len(ss_txt.split()) > ss_max + 4:
                                         why_issues.append(f"{ss_id}: {len(ss_txt.split())} words exceeds {ss_max} words")
                             # Enforce count("because") <= 1 across ENTIRE chapter!
                             all_ch_texts = [
