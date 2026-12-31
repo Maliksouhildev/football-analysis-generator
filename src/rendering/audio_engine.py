@@ -352,6 +352,7 @@ class AudioEngine:
         voice: Optional[str] = None,
         speed: Optional[float] = None,
         max_silence_s: float = 0.45,
+        max_lead_silence_s: Optional[float] = None,
         synth_fn: Optional[Any] = None,
         anchor_on_verb: bool = False,
     ) -> Dict[str, Any]:
@@ -415,25 +416,43 @@ class AudioEngine:
             placements.append([s0, e0, dur])
 
         # Close excessive internal gaps (> max_silence_s) and prevent overlap WITHOUT chopping WAV tails
+        eff_max_lead = (
+            max(0.0, float(max_lead_silence_s))
+            if max_lead_silence_s is not None
+            else (min(0.25, max_silence_s) if anchor_on_verb else min(1.15, max_silence_s))
+        )
         for i in range(len(placements) - 1):
             cur_s, cur_e, cur_d = placements[i]
             nxt_s, nxt_e, nxt_d = placements[i + 1]
             gap = nxt_s - cur_e
             if gap > max_silence_s:
                 # Pull cur forward so gap <= max_silence_s * 0.75 while keeping cur_s >= 0.0
+                # CRITICAL: for the first sub-segment (i == 0), NEVER create > max_lead_silence_s (0.25s)
+                # of leading dead air at the beat boundary (otherwise prev_tail + lead > 0.60s!).
                 target_cur_s = max(cur_s, nxt_s - cur_d - min(0.35, max_silence_s * 0.75))
                 if not anchor_on_verb:
                     target_cur_s = min(target_cur_s, cur_s + 1.15)
+                if i == 0:
+                    target_cur_s = min(target_cur_s, max(cur_s, eff_max_lead))
                 cur_s = max(0.0, target_cur_s)
                 cur_e = cur_s + cur_d
                 placements[i] = [cur_s, cur_e, cur_d]
+                # If capping i == 0 left an internal gap > max_silence_s, gently pull nxt earlier
+                # (bounded within <= 0.42s of its event anchor when anchor_on_verb=True so ±0.50s gate holds)
+                rem_gap = nxt_s - cur_e
+                if rem_gap > max_silence_s:
+                    max_pull_nxt = min(rem_gap - min(0.35, max_silence_s * 0.85), 0.42 if anchor_on_verb else rem_gap)
+                    if max_pull_nxt > 0.0:
+                        nxt_s = max(cur_e + 0.12, nxt_s - max_pull_nxt)
+                        nxt_e = nxt_s + nxt_d
+                        placements[i + 1] = [nxt_s, nxt_e, nxt_d]
             # Prevent overlap by shifting earlier segment left or later segment right (NEVER clipping!)
-            if placements[i][1] > nxt_s - 0.08:
-                overlap = placements[i][1] - (nxt_s - 0.08)
+            if placements[i][1] > placements[i + 1][0] - 0.08:
+                overlap = placements[i][1] - (placements[i + 1][0] - 0.08)
                 shift_left = min(placements[i][0], overlap)
                 placements[i][0] -= shift_left
                 placements[i][1] = placements[i][0] + cur_d
-                rem_ov = placements[i][1] - (nxt_s - 0.08)
+                rem_ov = placements[i][1] - (placements[i + 1][0] - 0.08)
                 if rem_ov > 0.0:
                     placements[i + 1][0] += rem_ov
                     placements[i + 1][1] = placements[i + 1][0] + nxt_d

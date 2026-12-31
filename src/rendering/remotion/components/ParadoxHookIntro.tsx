@@ -17,10 +17,27 @@ export interface ParadoxStatChip {
   accentColor?: string;
 }
 
+export type TacticalActionType =
+  | 'goal'
+  | 'build_up_break'
+  | 'pressing_trap'
+  | 'defensive_recovery'
+  | 'chance_created';
+
+const ACTION_BADGE_MAP: Record<TacticalActionType, string> = {
+  goal: 'KEY GOAL',
+  build_up_break: 'BUILD-UP PROGRESSION',
+  pressing_trap: 'PRESSING TRAP',
+  defensive_recovery: 'DEFENSIVE STOP',
+  chance_created: 'BIG CHANCE CREATED',
+};
+
 export interface ParadoxHookIntroProps {
   homeTeam: string;
   awayTeam: string;
   scoreline?: string;
+  actionType?: TacticalActionType;
+  isGoal?: boolean;
   paradoxHeadline: string;
   subtitle?: string;
   statChips?: ParadoxStatChip[];
@@ -33,13 +50,15 @@ export interface ParadoxHookIntroProps {
  * ParadoxHookIntro — Clean Upper-Third DK FALCON Editorial Hook
  *
  * Plays full-bleed moving football footage with a phone-readable upper-third editorial title
- * (`87' WINNER · EL CLÁSICO` + `HOW THE HIGH LINE BROKE`) completely clear of bottom subtitles.
- * ZERO cluttered 8px micro-stat boxes behind subtitles!
+ * supporting BOTH goals (`87' WINNER`) and non-goal tactical sequences (`BUILD-UP PROGRESSION`,
+ * `PRESSING TRAP`, `DEFENSIVE STOP`, `BIG CHANCE CREATED`), completely clear of bottom subtitles.
  */
 export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
   scoreline = '',
+  actionType = 'goal',
+  isGoal,
   paradoxHeadline,
-  subtitle = 'EL CLÁSICO · TACTICAL BREAKDOWN',
+  subtitle = 'TACTICAL BREAKDOWN',
   backgroundFrameUrl,
   backgroundVideoUrl,
   durationFrames = 75,
@@ -62,9 +81,16 @@ export const ParadoxHookIntro: React.FC<ParadoxHookIntroProps> = ({
   const enterP = Math.min(1, enterSpring);
   const opacity = enterP * hudFadeOut;
 
-  // Compact eyebrow: e.g. "87' WINNER · EL CLÁSICO"
+  const resolvedIsGoal = isGoal ?? actionType === 'goal';
+  const defaultBadge = ACTION_BADGE_MAP[actionType] || (resolvedIsGoal ? 'KEY GOAL' : 'TACTICAL SEQUENCE');
+  const safeBadge =
+    !resolvedIsGoal && /\bWINNER\b/i.test(scoreline || '')
+      ? defaultBadge
+      : scoreline || defaultBadge;
+
+  // Compact eyebrow: e.g. "28' · BUILD-UP PROGRESSION · EL CLÁSICO" or "87' WINNER · EL CLÁSICO"
   const cleanSub = (subtitle || 'TACTICAL BREAKDOWN').replace(/\s*·\s*TACTICAL BREAKDOWN/i, '').trim();
-  const eyebrow = scoreline ? `${scoreline} · ${cleanSub}` : cleanSub;
+  const eyebrow = safeBadge && cleanSub ? `${safeBadge} · ${cleanSub}` : safeBadge || cleanSub;
 
   return (
     <AbsoluteFill style={{ overflow: 'hidden', zIndex: 60, pointerEvents: 'none' }}>

@@ -500,20 +500,24 @@ def anchor_clip_tactical_events_vlm(
     llm_fn: Optional[Any] = None,
     force_refresh: bool = False,
     max_retries: int = 3,
+    action_type: str = "goal",
+    is_goal: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    V5 Visual VLM Event & Freeze-Timestamp Anchoring:
-      Feeds a numbered 1fps contact sheet of the clipped play (e.g. 24s) into live
+    Universal Visual VLM Event & Freeze-Timestamp Anchoring (supports BOTH goals and non-goal sequences):
+      Feeds a numbered 1fps contact sheet of the clipped play (e.g. 20–25s) into live
       `gemini-2.5-flash` (or injected `llm_fn`) to return visually verified JSON timestamps:
         - `possession_team_at_start`: team holding the ball at t=0s
-        - `turnover_sec`: exact second the attacking team wins the ball
-        - `freeze_1_sec`: exact moment the high line is exposed / through-ball is about to be
-          played (NOT while the defending team still has the ball, and NEVER during a
-          broadcast score-wipe graphic!)
-        - `freeze_2_sec`: exact moment of decisive box entry / 1v1 / cut-back
-        - `goal_impact_sec`: exact second the ball crosses the line / hits the net
+        - `turnover_sec`: exact second the attacking/acting team wins possession (or 0.0 if already holding)
+        - `freeze_1_sec`: exact setup/trigger freeze moment
+        - `freeze_2_sec`: exact decisive dilemma/progression/recovery freeze moment
+        - `climax_event_sec` (aliased as `goal_impact_sec` for compatibility): exact second of the
+          decisive action climax (goal impact when `is_goal=True`, OR decisive pass / recovery /
+          turnover / save / chance when `is_goal=False`).
     Caches result to `<out_dir>/vlm_event_anchors.json`.
     """
+    eff_action_type = str(action_type or "goal").strip().lower()
+    eff_is_goal = bool(eff_action_type == "goal") if is_goal is None else bool(is_goal)
     vid_p = Path(video_path)
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -521,7 +525,14 @@ def anchor_clip_tactical_events_vlm(
     if cache_p.is_file() and not force_refresh and llm_fn is None:
         try:
             cached = json.loads(cache_p.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and cached.get("goal_impact_sec") is not None and cached.get("freeze_1_sec") is not None:
+            if (
+                isinstance(cached, dict)
+                and (cached.get("climax_event_sec") is not None or cached.get("goal_impact_sec") is not None)
+                and cached.get("freeze_1_sec") is not None
+                and str(cached.get("action_type") or "goal") == eff_action_type
+            ):
+                if cached.get("climax_event_sec") is None:
+                    cached["climax_event_sec"] = cached["goal_impact_sec"]
                 return cached
         except Exception:
             pass
@@ -547,44 +558,68 @@ def anchor_clip_tactical_events_vlm(
     if not sheets:
         raise RuntimeError(f"No 1fps frames extracted for VLM event anchoring from {vid_p}")
 
-    prompt = (
-        f"You are analyzing a {clip_dur:.1f}-second football broadcast clip "
-        f"(Home: {home_team or 'Home'}, Away: {away_team or 'Away'}, Attacking/Scoring team: {attack_team or away_team or 'Attacking team'}).\n"
-        "Every tile in the attached 1fps contact sheet is stamped with its exact timestamp `t=Xs` in the top-left corner.\n"
-        "Look CAREFULLY at the TWO teams' jersey colors and the ball position in every tile (and ignore the cyan/bright-colored referee!):\n"
-        "1. `possession_team_at_start`: which team (by kit color) actually controls the ball in tiles t=0s..3s.\n"
-        "2. `turnover_sec`: exact second the attacking/scoring team wins or recovers possession from the opponent "
-        "(look for when the ball switches from the defending team's kit color to the attacking team's kit color!).\n"
-        "3. `freeze_1_sec`: exact moment AFTER `turnover_sec` when the attacking team plays the decisive forward "
-        "through-ball behind the defending high line into open space (typically 3-6 seconds BEFORE `goal_impact_sec`). "
-        "NEVER pick an early sideways midfield tile while the defending team still has the ball, and NEVER pick a tile "
-        "that has a broadcast score banner graphic across the bottom center of the screen!\n"
-        "4. `freeze_2_sec`: exact moment of the decisive penalty-box entry / 1v1 isolation / cut-back 1.0-2.5 seconds "
-        "BEFORE the shot (strictly `freeze_1_sec + 1.5 <= freeze_2_sec <= goal_impact_sec - 1.0`).\n"
-        "5. `goal_impact_sec`: exact second the ball crosses the goal line / hits the net (NOT the celebration tiles afterwards!).\n\n"
-        'Return ONLY valid JSON: {"possession_team_at_start": "...", "turnover_sec": 0.0, '
-        '"freeze_1_sec": 0.0, "freeze_2_sec": 0.0, "goal_impact_sec": 0.0, "reasoning": "..."}'
-    )
+    if eff_is_goal:
+        prompt = (
+            f"You are analyzing a {clip_dur:.1f}-second football broadcast clip "
+            f"(Home: {home_team or 'Home'}, Away: {away_team or 'Away'}, Attacking/Scoring team: {attack_team or away_team or 'Attacking team'}).\n"
+            "Every tile in the attached 1fps contact sheet is stamped with its exact timestamp `t=Xs` in the top-left corner.\n"
+            "Look CAREFULLY at the TWO teams' jersey colors and the ball position in every tile (and ignore the cyan/bright-colored referee!):\n"
+            "1. `possession_team_at_start`: which team (by kit color) actually controls the ball in tiles t=0s..3s.\n"
+            "2. `turnover_sec`: exact second the attacking/scoring team wins or recovers possession from the opponent "
+            "(look for when the ball switches from the defending team's kit color to the attacking team's kit color!).\n"
+            "3. `freeze_1_sec`: exact moment AFTER `turnover_sec` when the attacking team plays the decisive forward "
+            "through-ball behind the defending high line into open space (typically 3-6 seconds BEFORE `climax_event_sec`). "
+            "NEVER pick an early sideways midfield tile while the defending team still has the ball, and NEVER pick a tile "
+            "that has a broadcast score banner graphic across the bottom center of the screen!\n"
+            "4. `freeze_2_sec`: exact moment of the decisive penalty-box entry / 1v1 isolation / cut-back 1.0-2.5 seconds "
+            "BEFORE the shot (strictly `freeze_1_sec + 1.5 <= freeze_2_sec <= climax_event_sec - 1.0`).\n"
+            "5. `climax_event_sec` (also set `goal_impact_sec` to the same value): exact second the ball crosses the goal line / hits the net (NOT the celebration tiles afterwards!).\n\n"
+            'Return ONLY valid JSON: {"possession_team_at_start": "...", "turnover_sec": 0.0, '
+            '"freeze_1_sec": 0.0, "freeze_2_sec": 0.0, "climax_event_sec": 0.0, "goal_impact_sec": 0.0, "reasoning": "..."}'
+        )
+    else:
+        prompt = (
+            f"You are analyzing a {clip_dur:.1f}-second NON-GOAL football tactical clip (`action_type={eff_action_type}`, "
+            f"Home: {home_team or 'Home'}, Away: {away_team or 'Away'}, Featured team: {attack_team or home_team or 'Featured team'}).\n"
+            "Every tile in the attached 1fps contact sheet is stamped with its exact timestamp `t=Xs` in the top-left corner.\n"
+            "Look CAREFULLY at the TWO teams' jersey colors, wide broadcast camera framing (avoid any zoom/replay cuts!), and ball movement:\n"
+            "1. `possession_team_at_start`: which team (by kit color) controls the ball at t=0s..2s.\n"
+            "2. `turnover_sec`: exact second possession changes (or 0.0 if the featured team already controls the ball).\n"
+            "3. `freeze_1_sec`: exact wide-camera tactical setup moment where the structural cause is clearest "
+            "(e.g., pressing shape triggered, midfield line stretched, or build-up bait drawn — strictly wide camera, NO bottom score banner!).\n"
+            "4. `freeze_2_sec`: exact second tactical turning point 2.0-5.0 seconds after `freeze_1_sec` and >= 1.5s before `climax_event_sec` "
+            "(the decisive pass lane, 1v1 dilemma, trap closure, or recovery sprint).\n"
+            "5. `climax_event_sec`: exact second of the decisive NON-GOAL climax (the line-breaking pass received, pressing turnover won, "
+            "defensive interception/stop, or big chance/save — strictly inside wide live play, NOT a goal!).\n\n"
+            'Return ONLY valid JSON: {"possession_team_at_start": "...", "turnover_sec": 0.0, '
+            '"freeze_1_sec": 0.0, "freeze_2_sec": 0.0, "climax_event_sec": 0.0, "reasoning": "..."}'
+        )
 
     def _validate_and_normalize(parsed: Dict[str, Any], source: str, tokens: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
         if not isinstance(parsed, dict):
             raise ValueError(f"Invalid VLM event anchor JSON: {parsed}")
-        g_s = float(parsed.get("goal_impact_sec", min(clip_dur - 1.5, 20.0)))
+        raw_climax = parsed.get("climax_event_sec")
+        if raw_climax is None:
+            raw_climax = parsed.get("goal_impact_sec", min(clip_dur - 1.5, 20.0))
+        g_s = float(raw_climax)
         g_s = max(5.0, min(clip_dur - 0.5, g_s))
         tv_s = float(parsed.get("turnover_sec", 0.0))
         tv_s = max(0.0, min(g_s - 3.0, tv_s))
-        f1_s = float(parsed.get("freeze_1_sec", max(tv_s + 1.5, g_s - 4.5)))
+        f1_s = float(parsed.get("freeze_1_sec", max(tv_s + 1.5, g_s - 6.0)))
         f1_s = max(max(2.0, tv_s), min(g_s - 2.5, f1_s))
-        f2_s = float(parsed.get("freeze_2_sec", max(f1_s + 2.0, g_s - 1.5)))
+        f2_s = float(parsed.get("freeze_2_sec", max(f1_s + 2.0, g_s - 1.8)))
         f2_s = max(f1_s + 1.5, min(g_s - 0.6, f2_s))
         out = {
-            "schema_version": "1.0_vlm_event_anchors",
+            "schema_version": "1.1_vlm_event_anchors",
+            "action_type": eff_action_type,
+            "is_goal": eff_is_goal,
             "video_path": str(vid_p),
             "clip_duration_sec": round(clip_dur, 2),
             "possession_team_at_start": str(parsed.get("possession_team_at_start") or "").strip(),
             "turnover_sec": round(tv_s, 2),
             "freeze_1_sec": round(f1_s, 2),
             "freeze_2_sec": round(f2_s, 2),
+            "climax_event_sec": round(g_s, 2),
             "goal_impact_sec": round(g_s, 2),
             "reasoning": str(parsed.get("reasoning") or "").strip(),
             "source": source,
@@ -636,8 +671,8 @@ def anchor_clip_tactical_events_vlm(
                 res = _validate_and_normalize(parsed, source="gemini_2.5_flash", tokens=tokens)
                 cache_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
                 logger.info(
-                    "[VLM Anchor] turnover=%.1fs | freeze1=%.1fs | freeze2=%.1fs | goal=%.1fs | tokens=%d",
-                    res["turnover_sec"], res["freeze_1_sec"], res["freeze_2_sec"], res["goal_impact_sec"], tokens["total_tokens"],
+                    "[VLM Anchor] action_type=%s is_goal=%s | turnover=%.1fs | freeze1=%.1fs | freeze2=%.1fs | climax=%.1fs | tokens=%d",
+                    eff_action_type, eff_is_goal, res["turnover_sec"], res["freeze_1_sec"], res["freeze_2_sec"], res["climax_event_sec"], tokens["total_tokens"],
                 )
                 return res
             last_err = f"HTTP {resp.status_code}: {str(resp.text)[:300]}"
@@ -653,6 +688,132 @@ def anchor_clip_tactical_events_vlm(
             break
 
     raise RuntimeError(f"gemini-2.5-flash VLM event anchoring failed: {last_err}")
+
+
+def mine_nongoal_tactical_sequence_vlm(
+    video_path: Path | str,
+    scan_start_sec: float,
+    scan_end_sec: float,
+    out_dir: Path | str,
+    home_team: str = "Home",
+    away_team: str = "Away",
+    api_key: Optional[str] = None,
+    dotenv_path: Optional[Path] = None,
+    llm_fn: Optional[Any] = None,
+    max_retries: int = 3,
+) -> Dict[str, Any]:
+    """
+    Universal Non-Goal Sequence Miner:
+      Extracts a 1fps contact sheet across `[scan_start_sec, scan_end_sec]` of a raw broadcast match
+      video and asks `gemini-2.5-flash` (or injected `llm_fn`) to select one clean, uncut 20–25s
+      wide-camera NON-GOAL tactical sequence (`build_up_break`, `pressing_trap`, `defensive_recovery`,
+      or `chance_created`) with zero replays or crowd close-ups.
+    """
+    vid_p = Path(video_path)
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    sheets = build_1fps_contact_strips(
+        video_path=vid_p,
+        buf_start_sec=float(scan_start_sec),
+        buf_end_sec=float(scan_end_sec),
+        out_dir=out_p / "nongoal_scan_strips",
+        cols=6,
+        rows_per_sheet=5,
+        tile_w=320,
+        tile_h=180,
+    )
+    if not sheets:
+        raise RuntimeError(f"No scan frames extracted from {vid_p} in [{scan_start_sec}, {scan_end_sec}]")
+
+    prompt = (
+        f"You are scanning live broadcast footage from {home_team} vs {away_team} "
+        f"(raw video timestamps {int(scan_start_sec)}s to {int(scan_end_sec)}s, 1fps tiles stamped `t=Xs`).\n"
+        "Find ONE continuous, uninterrupted 21–24 second WIDE-CAMERA tactical sequence that does NOT end in a goal!\n"
+        "Strict selection criteria:\n"
+        "  - MUST be continuous wide tactical broadcast camera from start_sec to end_sec (NO replays, NO close-ups, NO dead-ball stoppages!).\n"
+        "  - MUST NOT end in a goal.\n"
+        "  - Choose the most interesting tactical moment among: `build_up_break` (press-resistant midfield progression), "
+        "`pressing_trap` (coordinated press winning the ball), `defensive_recovery` (high-line offside trap or recovery tackle/interception), "
+        "or `chance_created` (line-breaking move leading to a shot/save/cross).\n"
+        "  - Read the exact match clock minute visible in the top-left broadcast scoreboard (integer `match_minute`).\n\n"
+        'Return ONLY valid JSON: {"start_sec": 0.0, "end_sec": 0.0, "match_minute": 30, '
+        '"action_type": "build_up_break|pressing_trap|defensive_recovery|chance_created", '
+        '"attack_team": "HOM|AWY", "defend_team": "AWY|HOM", "headline": "...", "summary": "..."}'
+    )
+
+    def _norm(parsed: Dict[str, Any], source: str) -> Dict[str, Any]:
+        st = max(float(scan_start_sec), min(float(scan_end_sec) - 20.0, float(parsed.get("start_sec", scan_start_sec))))
+        en = float(parsed.get("end_sec", st + 23.0))
+        if en - st < 19.0:
+            en = min(float(scan_end_sec), st + 22.0)
+        if en - st > 25.0:
+            en = st + 23.0
+        at = str(parsed.get("action_type") or "build_up_break").strip().lower()
+        if at not in ("build_up_break", "pressing_trap", "defensive_recovery", "chance_created"):
+            at = "build_up_break"
+        h_sh = (home_team[:3] or "HOM").upper()
+        a_sh = (away_team[:3] or "AWY").upper()
+        return {
+            "start_sec": round(st, 2),
+            "end_sec": round(en, 2),
+            "duration_sec": round(en - st, 2),
+            "match_minute": int(parsed.get("match_minute") or 30),
+            "action_type": at,
+            "is_goal": False,
+            "attack_team": str(parsed.get("attack_team") or h_sh).strip().upper()[:3],
+            "defend_team": str(parsed.get("defend_team") or a_sh).strip().upper()[:3],
+            "headline": str(parsed.get("headline") or "").strip(),
+            "summary": str(parsed.get("summary") or "").strip(),
+            "source": source,
+            "scan_sheets": [s["path"] for s in sheets],
+        }
+
+    if llm_fn is not None:
+        raw_p = llm_fn(prompt, [Path(s["path"]) for s in sheets])
+        if isinstance(raw_p, str):
+            raw_p = json.loads(raw_p)
+        return _norm(raw_p, "injected_vlm")
+
+    key = (api_key or "").strip() or load_pass3_api_key(dotenv_path=dotenv_path)
+    if not key:
+        diag = diagnose_pass3_api_key(dotenv_path=dotenv_path)
+        raise RuntimeError(f"PASS3_GEMINI_API_KEY required for non-goal sequence mining (dotenv={diag['dotenv_path']})")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    parts_m: List[Dict[str, Any]] = [{"text": prompt}]
+    for s in sheets[:2]:
+        parts_m.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64.b64encode(Path(s["path"]).read_bytes()).decode("ascii"),
+            }
+        })
+    body_m = {
+        "contents": [{"parts": parts_m}],
+        "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
+    }
+    last_err_m = ""
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            r = requests.post(url, json=body_m, timeout=90)
+            if r.status_code == 200:
+                rj = r.json()
+                parsed = json.loads(rj["candidates"][0]["content"]["parts"][0]["text"])
+                res = _norm(parsed, "gemini_2.5_flash")
+                (out_p / "mined_nongoal_sequence.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+                return res
+            last_err_m = f"HTTP {r.status_code}: {str(r.text)[:300]}"
+            if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            break
+        except Exception as exc:
+            last_err_m = f"{type(exc).__name__}: {exc}"
+            if attempt + 1 < max_retries:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            break
+    raise RuntimeError(f"Non-goal sequence mining failed: {last_err_m}")
 
 
 def main() -> int:

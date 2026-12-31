@@ -1936,7 +1936,7 @@ def map_golden_plate_overlays_to_beat(
                 tgt_xm, tgt_ym = _pct_to_metric_m([target_x, target_y])
                 # NEVER draw a tactical zone unless at least 2 real non-referee players of the relevant team are anchored to it!
                 if len(att_outfield) >= 2:
-                    eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else 94.5)
+                    eff_zone_lbl = derive_pitch_zone_label(zone_x_m if zone_x_m is not None else tgt_xm)
                     z2_obj = build_metric_pitch_grid_zone(
                         origin_x_m=max(48.0, min(94.0, tgt_xm - 4.5)),
                         origin_y_m=max(10.0, min(50.0, tgt_ym - 6.0)),
@@ -2473,10 +2473,14 @@ def validate_golden_plate_render_gate(
     if str(meta.get("director_mode") or "") != "gemini_2.5_flash":
         errors.append(f"director_mode must be 'gemini_2.5_flash', got '{meta.get('director_mode')}'")
 
-    t_climax = meta.get("t_climax_s")
+    t_climax = meta.get("climax_event_sec")
+    if t_climax is None:
+        t_climax = meta.get("t_climax_s")
     slice_dur = meta.get("slice_duration_s")
     if t_climax is None or slice_dur is None or not (0.0 <= float(t_climax) <= float(slice_dur)):
-        errors.append(f"t_climax_s={t_climax} is outside sliced clip window [0, {slice_dur}]")
+        errors.append(f"climax_event_sec/t_climax_s={t_climax} is outside sliced clip window [0, {slice_dur}]")
+
+    is_goal_payload = bool(meta.get("is_goal", str(meta.get("action_type") or "goal").lower() == "goal"))
 
     # V5 Gate (a): Ban silent SAPI fallback
     meta_tts = str(meta.get("tts_engine") or "").strip().lower()
@@ -2578,24 +2582,39 @@ def validate_golden_plate_render_gate(
                         if not ok_r:
                             errors.append(f"RosterGate failed: {bid_cur} dkFalcon.tag '{t_nm}' rejected ({r_rsn})")
 
-        # Gate (d): Climax goal-finish phrase sync check (must land within ±0.50s of goal_impact_sec)
+        # Gate (d): Climax phrase sync check (must land within ±0.50s of climax_event_sec)
         at_cur = dd.get("audioTiming") if isinstance(dd.get("audioTiming"), dict) else {}
+        climax_ref_ts = meta.get("climax_rendered_video_ts_s")
+        if climax_ref_ts is None:
+            climax_ref_ts = meta.get("goal_rendered_video_ts_s")
         if at_cur.get("is_climax_crowd_moment") or dd.get("climaxPunchIn"):
             g_err = at_cur.get("goal_finish_sync_err_s")
             if g_err is not None and abs(float(g_err)) > 0.50 + 1e-6:
                 errors.append(
-                    f"ClimaxSyncGate failed: {bid_cur} goal-finish phrase error {abs(float(g_err)):.2f}s > 0.50s"
+                    f"ClimaxSyncGate failed: {bid_cur} climax phrase error {abs(float(g_err)):.2f}s > 0.50s"
                 )
             elif (
                 at_cur.get("goal_finish_call_s") is not None
-                and meta.get("goal_rendered_video_ts_s") is not None
-                and abs(float(at_cur["goal_finish_call_s"]) - float(meta["goal_rendered_video_ts_s"])) > 0.50 + 1e-6
+                and climax_ref_ts is not None
+                and abs(float(at_cur["goal_finish_call_s"]) - float(climax_ref_ts)) > 0.50 + 1e-6
             ):
-                diff_g = abs(float(at_cur["goal_finish_call_s"]) - float(meta["goal_rendered_video_ts_s"]))
+                diff_g = abs(float(at_cur["goal_finish_call_s"]) - float(climax_ref_ts))
                 errors.append(
-                    f"ClimaxSyncGate failed: {bid_cur} goal-finish call={float(at_cur['goal_finish_call_s']):.2f}s "
-                    f"vs goal_impact={float(meta['goal_rendered_video_ts_s']):.2f}s (err={diff_g:.2f}s > 0.50s)"
+                    f"ClimaxSyncGate failed: {bid_cur} climax call={float(at_cur['goal_finish_call_s']):.2f}s "
+                    f"vs climax_event={float(climax_ref_ts):.2f}s (err={diff_g:.2f}s > 0.50s)"
                 )
+
+        # Non-goal honesty check: never leak hardcoded "WINNER" / "87' WINNER" badges onto non-goal Intro/Outro cards!
+        if not is_goal_payload:
+            phi_chk = dd.get("paradoxHookIntro") if isinstance(dd.get("paradoxHookIntro"), dict) else {}
+            spc_chk = dd.get("statsProofCard") if isinstance(dd.get("statsProofCard"), dict) else {}
+            for ui_k, ui_v in (
+                ("paradoxHookIntro.scoreline", phi_chk.get("scoreline")),
+                ("statsProofCard.scoreline", spc_chk.get("scoreline")),
+                ("statsProofCard.debatePhase.question", (spc_chk.get("debatePhase") or {}).get("question")),
+            ):
+                if ui_v and re.search(r"\bWINNER\b|\bCLINICAL FINISH\b", str(ui_v), re.I):
+                    errors.append(f"NonGoalCardGate failed: {bid_cur} {ui_k} leaked goal label '{ui_v}'")
 
         role = str(dd.get("beatRole") or "")
         if role in ("paradox_hook", "stats_proof_outro"):
@@ -2759,8 +2778,19 @@ def build_golden_plate_proof_payload(
     att_team = str(gp.get("attack_team") or "REA")
     def_team = str(gp.get("defend_team") or "BAR")
     tl_meta = (timeline_data or {}).get("metadata") or {}
-    att_name = str((tl_meta.get("away_team") or {}).get("name") or ("Real Madrid" if att_team == "REA" else att_team))
-    def_name = str((tl_meta.get("home_team") or {}).get("name") or ("Barcelona" if def_team == "BAR" else def_team))
+    home_tm_meta = tl_meta.get("home_team") or {}
+    away_tm_meta = tl_meta.get("away_team") or {}
+    _tl_name_map: Dict[str, str] = {}
+    if home_tm_meta.get("short") and home_tm_meta.get("name"):
+        _tl_name_map[str(home_tm_meta["short"]).upper()] = str(home_tm_meta["name"])
+    if away_tm_meta.get("short") and away_tm_meta.get("name"):
+        _tl_name_map[str(away_tm_meta["short"]).upper()] = str(away_tm_meta["name"])
+    att_name = _tl_name_map.get(att_team.upper()) or str(away_tm_meta.get("name") or att_team)
+    def_name = _tl_name_map.get(def_team.upper()) or str(home_tm_meta.get("name") or def_team)
+    home_nm_roster = str(home_tm_meta.get("name") or def_name)
+    away_nm_roster = str(away_tm_meta.get("name") or att_name)
+    home_sh_roster = str(home_tm_meta.get("short") or def_team)
+    away_sh_roster = str(away_tm_meta.get("short") or att_team)
     excluded_norm = {_normalize_ascii(x) for x in (sc.get("out_of_roster_excluded") or []) if x}
 
     # Build strict match-roster allowlist (rejects non-squad names like RODRI in BAR vs REA!)
@@ -2770,10 +2800,10 @@ def build_golden_plate_proof_payload(
         is_player_in_roster_allowlist,
     )
     roster_allowlist = build_match_roster_allowlist(
-        home_team=def_name,
-        away_team=att_name,
-        home_short=def_team,
-        away_short=att_team,
+        home_team=home_nm_roster,
+        away_team=away_nm_roster,
+        home_short=home_sh_roster,
+        away_short=away_sh_roster,
     )
 
     # Build verified track_id -> player metadata map from script playerTags + timeline keyframes (strictly roster-filtered!)
@@ -2800,11 +2830,26 @@ def build_golden_plate_proof_payload(
 
     ws_sum = sc.get("whoscored_chain_summary") or {}
     raw_beats = list(sc.get("beats") or [])
-    from vision_pipeline.tactical_director import build_verified_outro_chain
-    verified_outro_chain = sc.get("outro_chain") if isinstance(sc.get("outro_chain"), dict) and sc["outro_chain"].get("steps") else build_verified_outro_chain(
-        beats=raw_beats,
-        ws_chain_summary=ws_sum,
-        climax_scorer=sc.get("climax_scorer"),
+    from vision_pipeline.tactical_director import build_verified_outro_chain, get_action_type_spec
+    action_type_val = str(sc.get("action_type") or "goal").strip().lower()
+    is_goal_val = bool(sc.get("is_goal", action_type_val == "goal"))
+    action_spec = get_action_type_spec(action_type=action_type_val, is_goal=is_goal_val)
+    action_type_val = str(action_spec["action_type"])
+    is_goal_val = bool(action_spec["is_goal"])
+    match_min_val = sc.get("match_minute") or (sc.get("match_context") or {}).get("minute")
+    match_min_int = int(match_min_val) if match_min_val is not None else (87 if (is_goal_val and {att_team.upper(), def_team.upper()} == {"BAR", "REA"}) else 30)
+
+    t_climax_s = float(sc.get("climax_event_sec", sc.get("t_climax_s", 20.0)))
+    verified_outro_chain = (
+        sc.get("outro_chain")
+        if isinstance(sc.get("outro_chain"), dict) and sc["outro_chain"].get("steps")
+        else build_verified_outro_chain(
+            beats=raw_beats,
+            ws_chain_summary=ws_sum,
+            climax_scorer=sc.get("climax_scorer") if is_goal_val else None,
+            action_type=action_type_val,
+            is_goal=is_goal_val,
+        )
     )
     passer_nm = str((ws_sum.get("throughball") or {}).get("player") or "Arda Güler")
     assister_nm = str((ws_sum.get("assist") or ws_sum.get("takeon") or {}).get("player") or "Eduardo Camavinga")
@@ -2812,6 +2857,19 @@ def build_golden_plate_proof_payload(
     tb_dist_m = int(round(float((ws_sum.get("throughball") or {}).get("dist_m") or 30.0)))
     is_el_clasico = ({att_team.upper(), def_team.upper()} == {"BAR", "REA"})
     match_eyebrow = "EL CLÁSICO · TACTICAL BREAKDOWN" if is_el_clasico else f"{def_name.upper()} VS {att_name.upper()} · TACTICAL BREAKDOWN"
+
+    if is_goal_val:
+        action_badge = f"{match_min_int}' WINNER" if (is_el_clasico and match_min_int >= 85) else f"{match_min_int}' GOAL"
+        intro_headline = str(sc.get("headline") or "").strip().upper() or action_spec["headline_template"].format(att=att_name.upper(), def_=def_name.upper())
+        outro_phase_title = action_spec["outro_title"]
+        intro_beat_title = f"EL CLÁSICO · {action_badge}" if is_el_clasico else f"{action_badge} · BREAKDOWN"
+        chip_labels = ("KEY PLAY", "ASSIST", "FINISH")
+    else:
+        action_badge = f"{match_min_int}' · {action_spec['badge_default']}"
+        intro_headline = str(sc.get("headline") or "").strip().upper() or action_spec["headline_template"].format(att=att_name.upper(), def_=def_name.upper())
+        outro_phase_title = action_spec["outro_title"]
+        intro_beat_title = action_badge
+        chip_labels = ("SETUP", "TURNING POINT", "OUTCOME")
 
     segments: List[Dict[str, Any]] = []
     subtitles: List[Dict[str, Any]] = []
@@ -2899,7 +2957,7 @@ def build_golden_plate_proof_payload(
             "duration_frames": intro_f,
             "freeze_frames": 0,
             "freezeFrames": 0,
-            "title": "EL CLÁSICO · 87' WINNER" if is_el_clasico else "TACTICAL BREAKDOWN",
+            "title": intro_beat_title,
             "director_mode": True,
             "director_data": {
                 "beatId": "gp_00_intro",
@@ -2907,8 +2965,8 @@ def build_golden_plate_proof_payload(
                 "beatType": "live",
                 "beatIndex": seg_idx,
                 "totalBeats": total_segs,
-                "title": "EL CLÁSICO · 87' WINNER" if is_el_clasico else "TACTICAL BREAKDOWN",
-                "clock": "87'",
+                "title": intro_beat_title,
+                "clock": f"{match_min_int}'",
                 "narrationText": eff_intro_text,
                 "playbackMode": "normal_1.0x",
                 "playbackRate": 1.0,
@@ -2926,12 +2984,14 @@ def build_golden_plate_proof_payload(
                 "paradoxHookIntro": {
                     "homeTeam": def_name.upper(),
                     "awayTeam": att_name.upper(),
-                    "scoreline": "87' WINNER" if is_el_clasico else "KEY PLAY",
-                    "paradoxHeadline": f"HOW {att_name.upper()} DISMANTLED {def_name.upper()}'S HIGH LINE",
+                    "scoreline": action_badge,
+                    "actionType": action_type_val,
+                    "isGoal": is_goal_val,
+                    "paradoxHeadline": intro_headline,
                     "subtitle": match_eyebrow,
                     "statChips": [
                         {
-                            "label": ("KEY PLAY" if idx_c == 0 else ("ASSIST" if idx_c == 1 else "FINISH")),
+                            "label": chip_labels[min(idx_c, 2)],
                             "value": str(st_c.get("label") or ""),
                             "accentColor": ("#FACC15" if idx_c == 0 else ("#38BDF8" if idx_c == 1 else "#10B981")),
                         }
@@ -3178,8 +3238,8 @@ def build_golden_plate_proof_payload(
                     if cur_gap > allowed_g and audio_start_local_s > 0.0:
                         audio_start_local_s = max(0.0, audio_start_local_s - (cur_gap - allowed_g))
                 aud_end_local = audio_start_local_s + aud_sec
-                # Eliminate trailing dead air at end of live beat (keeping <= 0.60s crowd-roar on climax so gap to outro <= 0.75s)
-                if is_climax_beat_flag:
+                # Eliminate trailing dead air at end of live beat (allow <= 0.55s crowd-roar ONLY on goal climaxes; crisp 0.22s on non-goal climaxes!)
+                if is_climax_beat_flag and is_goal_val:
                     goal_loc = (t_climax_s - p_start) / eff_rate
                     max_climax_dur = max(goal_loc + 0.55, aud_end_local + 0.55)
                     if dur_s > max_climax_dur:
@@ -3370,13 +3430,17 @@ def build_golden_plate_proof_payload(
                     beat_sfx.append({"sfx_key": "draw_tick", "time_ms": max(0, int(round((df / max(1.0, fps)) * 1000.0)) - sfx_offset_ms), "beat_id": bid})
             elif is_climax_beat_flag:
                 g_off_ms = int(round(((t_climax_s - p_start) / max(0.90, min(1.05, p_rate))) * 1000.0)) - sfx_offset_ms
-                if g_off_ms >= 920:
-                    beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
-                beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
-                # Delay climax crowd-roar swell by >= 120ms after the final spoken syllable so it NEVER crowds the final word!
-                spoken_end_ms = int(round(effective_tts_dur_s * 1000.0))
-                crowd_ms = max(0, g_off_ms + 40, spoken_end_ms + 120)
-                beat_sfx.append({"sfx_key": "crowd_swell", "time_ms": crowd_ms, "beat_id": bid})
+                if is_goal_val:
+                    if g_off_ms >= 920:
+                        beat_sfx.append({"sfx_key": "tension_riser", "time_ms": g_off_ms - 900, "beat_id": bid})
+                    beat_sfx.append({"sfx_key": "goal_impact", "time_ms": max(0, g_off_ms), "beat_id": bid})
+                    # Delay climax crowd-roar swell by >= 120ms after the final spoken syllable so it NEVER crowds the final word!
+                    spoken_end_ms = int(round(effective_tts_dur_s * 1000.0))
+                    crowd_ms = max(0, g_off_ms + 40, spoken_end_ms + 120)
+                    beat_sfx.append({"sfx_key": "crowd_swell", "time_ms": crowd_ms, "beat_id": bid})
+                else:
+                    # Non-goal tactical climax: clean analytical accent cue (zero artificial goal impact or crowd roar!)
+                    beat_sfx.append({"sfx_key": "draw_tick", "time_ms": max(0, g_off_ms), "beat_id": bid})
             try:
                 from vision_pipeline.audio_mastering import master_audio_wav
                 master_audio_wav(
@@ -3389,20 +3453,20 @@ def build_golden_plate_proof_payload(
                 logger.warning("[AudioMaster] Fallback raw copy for %s: %s", bid, exc)
                 shutil.copy2(str(beat["audio_wav_path"]), assets_audio / audio_name)
 
-        # Clean broadcast chapter titles
+        # Clean broadcast chapter titles (100% universal across goal & non-goal sequences!)
         phase_key = str((causal_ctx or {}).get("phase") or "")
         if phase_key == "throughball_splits_high_line":
-            beat_title = f"{tb_dist_m}M THROUGH-BALL"
+            beat_title = f"{tb_dist_m}M THROUGH-BALL" if is_goal_val else "STRUCTURAL SETUP"
         elif phase_key == "box_1v1_cutback_lane":
-            beat_title = "CUT-BACK CORRIDOR"
+            beat_title = "CUT-BACK CORRIDOR" if is_goal_val else "DECISIVE DILEMMA"
         elif beat.get("is_climax_beat"):
-            beat_title = "88' DECISIVE FINISH" if is_el_clasico else "DECISIVE FINISH"
+            beat_title = (f"{match_min_int}' DECISIVE FINISH" if is_el_clasico else "DECISIVE FINISH") if is_goal_val else action_spec["climax_title"]
         elif btype == "freeze":
             beat_title = str((arch_obj or {}).get("archetype_id") or "TACTICAL KEY").replace("_", " ")
         elif bi == 0:
-            beat_title = "HIGH LINE & TURNOVER"
+            beat_title = "HIGH LINE & TURNOVER" if is_goal_val else "TACTICAL BUILD-UP"
         else:
-            beat_title = "ATTACKING TRANSITION"
+            beat_title = "ATTACKING TRANSITION" if is_goal_val else "PROGRESSION PHASE"
 
         beat_audio_offset_f = 0 if sub_segs else int(round(audio_start_local_s * fps))
         beat_audio_timing: Dict[str, Any] = {
@@ -3413,7 +3477,7 @@ def build_golden_plate_proof_payload(
             "tts_dur_s": round(effective_tts_dur_s, 4),
             "lead_in_s": round(audio_start_local_s, 4),
             "tail_margin_s": round(seg_dur_s - (audio_start_local_s + effective_tts_dur_s), 4),
-            "is_climax_crowd_moment": bool(is_climax_beat_flag),
+            "is_climax_crowd_moment": bool(is_climax_beat_flag and is_goal_val),
             "action_verb": verb_align_info.get("action_verb"),
             "action_verb_time_s": (
                 round(cursor_s + float(verb_align_info["action_verb_local_s"]), 4)
@@ -3450,7 +3514,7 @@ def build_golden_plate_proof_payload(
             "beatIndex": seg_idx,
             "totalBeats": total_segs,
             "title": beat_title,
-            "clock": f"87'" if is_el_clasico else f"{p_start:.0f}s",
+            "clock": f"{match_min_int}'" if is_el_clasico else f"{p_start:.0f}s",
             "narrationText": narr,
             "ttsEngine": beat.get("tts_engine") or sc.get("tts_engine"),
             "homographySource": freeze_homography_sources.get(bid),
@@ -3619,13 +3683,15 @@ def build_golden_plate_proof_payload(
                     "title": "TACTICAL VERDICT",
                     "homeTeam": def_name.upper(),
                     "awayTeam": att_name.upper(),
-                    "scoreline": "87' WINNER" if is_el_clasico else "KEY PLAY",
+                    "scoreline": action_badge,
+                    "actionType": action_type_val,
+                    "isGoal": is_goal_val,
                     "seamlessEdge": True,
                     "backgroundVideoUrl": f"{asset_base_url}/clips/{outro_clip}",
                     "comparisonRows": [],
                     "debatePhase": {
                         "startFrame": 0,
-                        "title": "HOW THE HIGH LINE BROKE",
+                        "title": outro_phase_title,
                         "question": verdict_chain,
                         "subtitle": match_eyebrow,
                     },
@@ -3648,13 +3714,16 @@ def build_golden_plate_proof_payload(
         "title": f"{'EL CLÁSICO' if is_el_clasico else f'{def_name} vs {att_name}'} · TACTICAL BREAKDOWN",
         "homeTeam": def_name,
         "awayTeam": att_name,
-        "score": "87'" if is_el_clasico else "LIVE",
+        "score": f"{match_min_int}'" if is_el_clasico else "LIVE",
         "segments": segments,
         "subtitles": subtitles,
         "durationInSeconds": round(cursor_s, 2),
         "compositionId": "TacticalMasterclass",
         "metadata": {
             "engine": "broadcast_tactical_v2",
+            "action_type": action_type_val,
+            "is_goal": is_goal_val,
+            "match_minute": match_min_int,
             "public_mode": bool(public_mode),
             "director_mode": str(sc.get("director_mode") or "unknown"),
             "tts_engine": sc.get("tts_engine"),
@@ -3666,9 +3735,11 @@ def build_golden_plate_proof_payload(
             "freeze_homography_sources": freeze_homography_sources,
             "freeze_homography_audit": freeze_homography_audit,
             "kit_and_referee_audit_drops": kit_audit_events,
+            "climax_event_sec": round(t_climax_s, 2),
             "t_climax_s": round(t_climax_s, 2),
-            "climax_scorer": sc.get("climax_scorer"),
+            "climax_scorer": sc.get("climax_scorer") if is_goal_val else None,
             "slice_duration_s": round(src_dur, 2),
+            "climax_rendered_video_ts_s": goal_video_ts_s,
             "goal_rendered_video_ts_s": goal_video_ts_s,
             "total_overlay_count": int(total_overlay_count),
             "archetypes_detected": [str(a.get("archetype_id")) for a in (gp.get("archetypes") or [])],

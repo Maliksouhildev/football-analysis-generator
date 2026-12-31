@@ -37,11 +37,28 @@ export interface DebatePhaseSpec {
   subtitle?: string;
 }
 
+export type StatsActionType =
+  | 'goal'
+  | 'build_up_break'
+  | 'pressing_trap'
+  | 'defensive_recovery'
+  | 'chance_created';
+
+const STATS_ACTION_BADGE_MAP: Record<StatsActionType, string> = {
+  goal: 'KEY GOAL',
+  build_up_break: 'BUILD-UP PROGRESSION',
+  pressing_trap: 'PRESSING TRAP',
+  defensive_recovery: 'DEFENSIVE STOP',
+  chance_created: 'BIG CHANCE CREATED',
+};
+
 export interface StatsProofCardProps {
   title?: string;
   homeTeam: string;
   awayTeam: string;
   scoreline?: string;
+  actionType?: StatsActionType;
+  isGoal?: boolean;
   homeColor?: string;
   awayColor?: string;
   comparisonRows: TeamComparisonRow[];
@@ -54,16 +71,17 @@ export interface StatsProofCardProps {
 }
 
 /**
- * StatsProofCard (Full-Screen Sofascore-Style Broadcast Proof Card + Seamless Debate Outro)
+ * StatsProofCard (Full-Screen Sofascore-Style Broadcast Proof Card + Seamless Verdict Outro)
  *
- * Always renders over a solid dark frosted backdrop so statistical evidence and the
- * binary debate CTA NEVER flash raw match footage between them.
+ * Supports both goal and non-goal tactical sequences dynamically without hardcoding WINNER/FINISH.
  */
 export const StatsProofCard: React.FC<StatsProofCardProps> = ({
   title = 'MATCH TELEMETRY PROOF',
   homeTeam,
   awayTeam,
   scoreline = '',
+  actionType = 'goal',
+  isGoal,
   homeColor = '#A855F7',
   awayColor = '#38BDF8',
   comparisonRows = [],
@@ -101,6 +119,12 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
         easing: Easing.out(Easing.cubic),
       })
     : 0;
+  const resolvedIsGoal = isGoal ?? actionType === 'goal';
+  const defaultActionBadge = STATS_ACTION_BADGE_MAP[actionType] || (resolvedIsGoal ? 'KEY GOAL' : 'TACTICAL SEQUENCE');
+  const displayBadge =
+    !resolvedIsGoal && /\bWINNER\b/i.test(scoreline || '')
+      ? defaultActionBadge
+      : scoreline || defaultActionBadge;
   const activeTitle = inDebate && debatePhase?.title ? debatePhase.title : title;
 
   const pitchW = 460;
@@ -173,9 +197,9 @@ export const StatsProofCard: React.FC<StatsProofCardProps> = ({
 
         <div style={{ textAlign: 'center' }}>
           <div style={{ color: inDebate ? '#FACC15' : '#94A3B8', fontSize: 12, fontWeight: 900, letterSpacing: '0.18em' }}>{activeTitle}</div>
-          {scoreline && (
-            <div style={{ color: '#F8FAFC', fontSize: 32, fontWeight: 900, letterSpacing: '0.08em', marginTop: 2 }}>
-              {scoreline}
+          {displayBadge && (
+            <div style={{ color: '#F8FAFC', fontSize: 30, fontWeight: 900, letterSpacing: '0.08em', marginTop: 2 }}>
+              {displayBadge}
             </div>
           )}
         </div>

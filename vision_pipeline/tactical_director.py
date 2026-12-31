@@ -213,6 +213,12 @@ _CAUSAL_WHY_CONNECTOR_RE = re.compile(
     r"allowing|"
     r"allows?|"
     r"opening|"
+    r"pulling|"
+    r"dragging|"
+    r"stretching|"
+    r"carving|"
+    r"splitting|"
+    r"unlocking|"
     r"opens?|"
     r"since|"
     r"meaning|"
@@ -786,17 +792,95 @@ def _player_mentioned_in_text(player_name: str, narrated_text: str) -> bool:
     return False
 
 
+ACTION_TYPE_SPECS: Dict[str, Dict[str, Any]] = {
+    "goal": {
+        "is_goal": True,
+        "badge_default": "KEY GOAL",
+        "headline_template": "HOW {att} DISMANTLED {def_}'S HIGH LINE",
+        "outro_title": "HOW THE HIGH LINE BROKE",
+        "climax_title": "DECISIVE FINISH",
+        "step_verbs": ("WIN", "1v1", "FINISH"),
+        "default_chain_steps": ("HIGH LINE BROKEN", "BOX 1v1 CUT-BACK", "CLINICAL FINISH"),
+        "intro_template": "Minute {min}, {score}: how the high line broke.",
+        "outro_template": "Fresh legs, precision, {actor}'s finish.",
+    },
+    "build_up_break": {
+        "is_goal": False,
+        "badge_default": "BUILD-UP PROGRESSION",
+        "headline_template": "HOW {att} BROKE {def_}'S MIDFIELD PRESS",
+        "outro_title": "HOW THE PRESS WAS BROKEN",
+        "climax_title": "LINE-BREAKING PROGRESSION",
+        "step_verbs": ("BAIT PRESS", "LINK PLAY", "LINE SPLIT"),
+        "default_chain_steps": ("PRESS BAITED", "MIDFIELD SPLIT", "FINAL-THIRD ENTRY"),
+        "intro_template": "Minute {min}: how {att} broke the midfield press.",
+        "outro_template": "Calm angles, sharp timing, press broken.",
+    },
+    "pressing_trap": {
+        "is_goal": False,
+        "badge_default": "PRESSING TRAP",
+        "headline_template": "HOW {att} SPRUNG THE PRESSING TRAP",
+        "outro_title": "HOW THE TRAP CLOSED",
+        "climax_title": "HIGH TURNOVER WON",
+        "step_verbs": ("TRIGGER", "CLOSE LANE", "RECOVERY"),
+        "default_chain_steps": ("TOUCHLINE STEER", "PASSING LANES SHUT", "TURNOVER FORCED"),
+        "intro_template": "Minute {min}: how the pressing trap snapped shut.",
+        "outro_template": "Zero exit lanes, clean turnover won.",
+    },
+    "defensive_recovery": {
+        "is_goal": False,
+        "badge_default": "DEFENSIVE STOP",
+        "headline_template": "HOW {def_} SHUT DOWN {att}'S BREAK",
+        "outro_title": "HOW THE DANGER WAS STOPPED",
+        "climax_title": "DECISIVE RECOVERY",
+        "step_verbs": ("TRACK RUN", "SEAL LANE", "STOP"),
+        "default_chain_steps": ("BREAK TRIGGERED", "RECOVERY SPRINT", "DANGER CLEARED"),
+        "intro_template": "Minute {min}: how {def_} shut down the break.",
+        "outro_template": "Disciplined angles, decisive defensive stop.",
+    },
+    "chance_created": {
+        "is_goal": False,
+        "badge_default": "BIG CHANCE CREATED",
+        "headline_template": "HOW {att} CARVED OPEN A BIG CHANCE",
+        "outro_title": "HOW THE CHANCE OPENED",
+        "climax_title": "DECISIVE CHANCE",
+        "step_verbs": ("STRETCH LINE", "KEY PASS", "BIG CHANCE"),
+        "default_chain_steps": ("LINE STRETCHED", "DECISIVE PASS", "BIG CHANCE CREATED"),
+        "intro_template": "Minute {min}: how {att} carved open a big chance.",
+        "outro_template": "Sharp movement, clean opening carved.",
+    },
+}
+
+
+def get_action_type_spec(action_type: Optional[str] = None, is_goal: Optional[bool] = None) -> Dict[str, Any]:
+    """Resolves canonical action-type UI & prompt spec (100% universal: goal or non-goal)."""
+    at = str(action_type or "").strip().lower()
+    if at not in ACTION_TYPE_SPECS:
+        at = "goal" if (is_goal is None or bool(is_goal)) else "build_up_break"
+    spec = dict(ACTION_TYPE_SPECS[at])
+    spec["action_type"] = at
+    if is_goal is not None:
+        spec["is_goal"] = bool(is_goal)
+    return spec
+
+
 def build_verified_outro_chain(
     beats: Sequence[Dict[str, Any]],
     ws_chain_summary: Optional[Dict[str, Any]] = None,
     climax_scorer: Optional[Dict[str, Any]] = None,
+    action_type: str = "goal",
+    is_goal: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    V5 Strict Script-to-Outro Continuity Builder:
+    Universal Script-to-Outro Continuity Builder (works for BOTH goals & non-goal sequences):
     Builds the Outro summary chain (`StatsProofCard.debatePhase.question`) strictly from
-    players/events that actually appear in the narrated beats. Any off-screen player
-    (e.g., Arda Güler if never mentioned or shown in narration) is excluded cleanly.
+    players/events that actually appear in the narrated beats. Never hardcodes `FINISH` or
+    `WINNER` on non-goal sequences (`is_goal=False`).
     """
+    spec = get_action_type_spec(action_type=action_type, is_goal=is_goal)
+    eff_is_goal = bool(spec["is_goal"])
+    def_steps = spec["default_chain_steps"]
+    step_verbs = spec["step_verbs"]
+
     narr_all = _all_narrated_text_from_beats(beats)
     ws = ws_chain_summary or {}
     tb = ws.get("throughball") or ws.get("decisive_throughball") or {}
@@ -806,17 +890,46 @@ def build_verified_outro_chain(
     passer_nm = str(tb.get("player") or "").strip()
     tb_dist_m = int(round(float(tb.get("dist_m") or 30.0)))
     assister_nm = str(ass.get("player") or "").strip()
-    scorer_nm = str((climax_scorer or {}).get("name") or goal.get("player") or goal.get("name") or "").strip()
+    scorer_nm = str((climax_scorer or {}).get("name") or goal.get("player") or goal.get("name") or "").strip() if eff_is_goal else ""
 
     steps: List[Dict[str, Any]] = []
     players: List[str] = []
 
-    # 1) Include through-ball passer ONLY if narrated in the beats!
+    if not eff_is_goal:
+        # Collect narrated players directly from beat playerTags in chronological order
+        narrated_actors: List[str] = []
+        seen_a: Set[str] = set()
+        for b in (beats or []):
+            for pt in (b.get("playerTags") or []):
+                cn = str(pt.get("name") or "").strip()
+                nk = _normalize_ascii(cn)
+                if cn and nk and nk not in seen_a and _player_mentioned_in_text(cn, narr_all):
+                    seen_a.add(nk)
+                    narrated_actors.append(cn)
+        for idx_s in range(3):
+            if idx_s < len(narrated_actors):
+                p_nm = narrated_actors[idx_s]
+                steps.append({
+                    "player": p_nm,
+                    "label": f"{p_nm.split()[-1].upper()} {step_verbs[idx_s]}",
+                    "role": f"step_{idx_s + 1}",
+                })
+                players.append(p_nm)
+            else:
+                steps.append({"player": None, "label": def_steps[idx_s], "role": f"step_{idx_s + 1}"})
+        return {
+            "action_type": spec["action_type"],
+            "is_goal": False,
+            "steps": steps,
+            "players": players,
+            "display_text": "  →  ".join(s["label"] for s in steps),
+        }
+
+    # Goal sequence chain (strictly narrated actors only!)
     if passer_nm and _player_mentioned_in_text(passer_nm, narr_all):
         steps.append({"player": passer_nm, "label": f"{passer_nm.split()[-1].upper()} {tb_dist_m}M PASS", "role": "pass"})
         players.append(passer_nm)
     else:
-        # Check if another recovery/trigger player is narrated in Beat 1 (e.g., Bellingham recovery)
         trigger_found: Optional[str] = None
         for b in (beats or [])[:2]:
             for pt in (b.get("playerTags") or []):
@@ -834,25 +947,25 @@ def build_verified_outro_chain(
             steps.append({"player": trigger_found, "label": f"{trigger_found.split()[-1].upper()} WIN", "role": "trigger"})
             players.append(trigger_found)
         else:
-            steps.append({"player": None, "label": "HIGH LINE BROKEN", "role": "trigger"})
+            steps.append({"player": None, "label": def_steps[0], "role": "trigger"})
 
-    # 2) Assister / 1v1 driver (only credited by name if narrated)
     if assister_nm and _player_mentioned_in_text(assister_nm, narr_all):
         steps.append({"player": assister_nm, "label": f"{assister_nm.split()[-1].upper()} 1v1", "role": "assist"})
         if assister_nm not in players:
             players.append(assister_nm)
     else:
-        steps.append({"player": None, "label": "BOX 1v1 CUT-BACK", "role": "assist"})
+        steps.append({"player": None, "label": def_steps[1], "role": "assist"})
 
-    # 3) Finisher / scorer (only credited by name if narrated)
     if scorer_nm and _player_mentioned_in_text(scorer_nm, narr_all):
         steps.append({"player": scorer_nm, "label": f"{scorer_nm.split()[-1].upper()} FINISH", "role": "finish"})
         if scorer_nm not in players:
             players.append(scorer_nm)
     else:
-        steps.append({"player": None, "label": "CLINICAL FINISH", "role": "finish"})
+        steps.append({"player": None, "label": def_steps[2], "role": "finish"})
 
     return {
+        "action_type": spec["action_type"],
+        "is_goal": True,
         "steps": steps,
         "players": players,
         "display_text": "  →  ".join(s["label"] for s in steps),
@@ -907,9 +1020,10 @@ def validate_golden_plate_director_script(
       8. Zero banned jargon, meta-narration, or bolted textbook definitions.
     """
     errs: List[str] = []
-    t_climax = float(script.get("t_climax_s", 20.0))
+    t_climax = float(script.get("climax_event_sec", script.get("t_climax_s", 20.0)))
     schema_ver = str(script.get("schema_version") or "")
-    enforce_why = bool(strict_why_gate) if strict_why_gate is not None else schema_ver.startswith("4.2")
+    enforce_why = bool(strict_why_gate) if strict_why_gate is not None else (schema_ver.startswith("4.2") or schema_ver.startswith("4.3"))
+    is_goal_script = bool(script.get("is_goal", str(script.get("action_type") or "goal").lower() == "goal"))
     beats = list(script.get("beats") or [])
     if not beats:
         return ["No beats in Golden Plate director script"]
@@ -986,9 +1100,13 @@ def validate_golden_plate_director_script(
                                 f"{bid}/{sub.get('sub_id')}: event sync error {abs(s_start - float(ev_a)):.2f}s > 0.80s "
                                 f"(start={s_start:.2f}s vs anchor={float(ev_a):.2f}s)"
                             )
-        spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax)
+        spoiler_hits = find_climax_spoiler_violations(nt, play_end_s=p_end, t_climax_s=t_climax) if is_goal_script else []
         if spoiler_hits:
             errs.append(f"{bid}: premature_climax_spoiler={spoiler_hits} (play_end_s={p_end:.2f} < t_climax_s={t_climax:.2f})")
+        if not is_goal_script:
+            ng_bad = re.search(r"\b(scores? a goal|taps? (?:it )?home|hits? the net|87'\s*winner|buries? the winner)\b", nt, re.I)
+            if ng_bad:
+                errs.append(f"{bid}: non-goal sequence falsely claims goal '{ng_bad.group(0)}'")
         jv = find_jargon_violations(nt)
         if jv:
             errs.append(f"{bid}: jargon={jv}")
@@ -4412,18 +4530,24 @@ def generate_golden_plate_director_script(
     climax_scorer: Optional[Dict[str, Any]] = None,
     vlm_event_anchors: Optional[Dict[str, Any]] = None,
     vlm_anchor_llm_fn: Optional[Any] = None,
+    action_type: str = "goal",
+    is_goal: Optional[bool] = None,
+    match_minute: Optional[int] = None,
+    headline_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Golden-Plate `1.0x` Real-Time Tactical Director:
+    Universal Golden-Plate `1.0x` Real-Time Tactical Director (supports BOTH goals and non-goal sequences):
+      - `action_type` in `("goal", "build_up_break", "pressing_trap", "defensive_recovery", "chance_created")`.
       - Strict `1.0x` real-time live beats (`0.90x–1.05x` micro-fit ONLY; ZERO `0.4x` slow-mo).
-      - Surgical `4.0s–6.5s` freeze beats anchored to top-ranked `golden_plate.json` `peak_t_s`,
+      - Surgical `4.0s–6.5s` freeze beats anchored to VLM / WhoScored / Golden-Plate `peak_t_s`,
         immediately followed by continuous `F -> F+1` live `1.0x` resume.
-      - Hard Non-Spoiler Sync Gate: zero shot/save/goal descriptions when `play_end_s < t_climax_s`.
-      - Passes `golden_plate.json` + timestamped `t=XX.Xs` 1fps visual contact strip into live
-        `gemini-2.5-flash` (`.env` `PASS3_GEMINI_API_KEY`, `allow_offline_fallback=False` default).
-      - Objective Analyst Tone Lock (forbids "undeserved lead", "stolen", "lucky", "smash-and-grab", "robbery").
-      - Emits synchronized `playerTag` events whenever a player is named in narration.
+      - Generic `climax_event_sec` (decisive pass, pressing turnover, defensive stop, chance, or goal).
+      - Objective Analyst Tone Lock + Plain-English Storyteller Voice + synchronized `playerTag` emission.
     """
+    action_spec = get_action_type_spec(action_type=action_type, is_goal=is_goal)
+    eff_action_type = str(action_spec["action_type"])
+    eff_is_goal = bool(action_spec["is_goal"])
+
     gp = json.loads(Path(golden_plate_path).read_text(encoding="utf-8"))
     tl = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
     vid_p = Path(video_path)
@@ -4440,7 +4564,7 @@ def generate_golden_plate_director_script(
 
     slice_dur_s = float(slice_obj.get("slice_duration_sec") or (meta.get("match_clock_range") or {}).get("duration_sec") or 24.0)
     t_climax_s = float(slice_obj.get("climax_local_sec") if slice_obj.get("climax_local_sec") is not None else min(slice_dur_s - 2.0, 20.0))
-    finish_type = str(climax_obj.get("finish_type") or "clinical finish")
+    finish_type = str(climax_obj.get("finish_type") or ("clinical finish" if eff_is_goal else action_spec["climax_title"].lower()))
 
     # Auto-discover sibling tracking_report.json & match lineup for climax scorer fallback + roster audit
     tl_p = Path(timeline_path)
@@ -4708,13 +4832,16 @@ def generate_golden_plate_director_script(
                     api_key=api_key,
                     dotenv_path=dotenv_path,
                     llm_fn=vlm_anchor_llm_fn,
+                    action_type=eff_action_type,
+                    is_goal=eff_is_goal,
                 )
             except Exception as vlm_exc:
                 logger.warning("[GoldenPlate Director] VLM event anchoring unavailable (%s); using archetype peaks.", vlm_exc)
 
         if eff_vlm_anchors and eff_vlm_anchors.get("freeze_1_sec") is not None and eff_vlm_anchors.get("freeze_2_sec") is not None:
-            if eff_vlm_anchors.get("goal_impact_sec") is not None:
-                t_climax_s = float(eff_vlm_anchors["goal_impact_sec"])
+            vlm_climax_val = eff_vlm_anchors.get("climax_event_sec", eff_vlm_anchors.get("goal_impact_sec"))
+            if vlm_climax_val is not None:
+                t_climax_s = float(vlm_climax_val)
             f1_vlm = float(eff_vlm_anchors["freeze_1_sec"])
             f2_vlm = float(eff_vlm_anchors["freeze_2_sec"])
             chosen_freezes = [
@@ -5056,12 +5183,18 @@ def generate_golden_plate_director_script(
     }
 
     scorer_rule = ""
-    if resolved_climax_scorer and resolved_climax_scorer.get("name"):
+    if eff_is_goal and resolved_climax_scorer and resolved_climax_scorer.get("name"):
         scorer_rule = (
             f"9. CLIMAX SCORER GROUND TRUTH (CRITICAL): The {resolved_climax_scorer.get('event_type', 'Goal')} at `t={t_climax_s:.1f}s` "
             f"is scored by **{resolved_climax_scorer['name']}** ({resolved_climax_scorer.get('team') or gp.get('attack_team')}). "
             "Inside the climax beat (`is_climax_beat == true`), credit the finish STRICTLY to this ground-truth scorer — "
             "NEVER substitute a nearby tracked teammate as the scorer! Never name any subbed-off player.\n"
+        )
+    elif not eff_is_goal:
+        scorer_rule = (
+            f"9. NON-GOAL SEQUENCE RULE (CRITICAL): `action_type='{eff_action_type}'`, `is_goal=false`. "
+            "NO GOAL IS SCORED in this clip! NEVER say 'scores', 'goal', 'hits the net', 'taps home', 'winner', or 'equalizer' in ANY beat! "
+            f"At `t={t_climax_s:.1f}s`, narrate the real tactical climax ({action_spec['climax_title']}) truthfully.\n"
         )
 
     prompt = (
@@ -5260,8 +5393,17 @@ def generate_golden_plate_director_script(
 
     # Assemble final synchronized beats + time-anchored sub_segments + zero-lag spoken playerTag events
     beats_out: List[Dict[str, Any]] = []
-    att_full = str((meta.get("away_team") or {}).get("name") or gp.get("attack_team") or "Real Madrid")
-    def_full = str((meta.get("home_team") or {}).get("name") or gp.get("defend_team") or "Barcelona")
+    home_m = meta.get("home_team") or {}
+    away_m = meta.get("away_team") or {}
+    _team_name_by_short: Dict[str, str] = {}
+    if home_m.get("short") and home_m.get("name"):
+        _team_name_by_short[str(home_m["short"]).upper()] = str(home_m["name"])
+    if away_m.get("short") and away_m.get("name"):
+        _team_name_by_short[str(away_m["short"]).upper()] = str(away_m["name"])
+    att_code_u = str(gp.get("attack_team") or away_m.get("short") or "REA").upper()
+    def_code_u = str(gp.get("defend_team") or home_m.get("short") or "BAR").upper()
+    att_full = _team_name_by_short.get(att_code_u) or str(away_m.get("name") or att_code_u)
+    def_full = _team_name_by_short.get(def_code_u) or str(home_m.get("name") or def_code_u)
     min_disp = match_ctx.get("minute") or 87
     sc_disp = match_ctx.get("scoreline") or "1-1"
 
@@ -5296,6 +5438,8 @@ def generate_golden_plate_director_script(
                     pre_txt = f"Level at {sc_disp} late on, {def_full} push high up the pitch—leaving open grass behind them."
                 if find_climax_spoiler_violations(ev_txt, play_end_s=ev_spec["end_s"], t_climax_s=t_climax_s):
                     ev_txt = "That quick steal flips the pitch instantly, leaving wide-open grass ahead."
+            if pre_txt and ev_txt and pre_txt.rstrip().endswith(".") and ev_txt[:1].islower():
+                ev_txt = ev_txt[:1].upper() + ev_txt[1:]
             sub_segs_out = [
                 {**pre_spec, "text": pre_txt},
                 {**ev_spec, "text": ev_txt},
@@ -5378,10 +5522,15 @@ def generate_golden_plate_director_script(
         }
         beats_out.append(beat_entry)
 
-    # Clean broadcast intro & outro copy (strict natural word budgets: <= 7w intro fits 2.5s; <= 5w outro fits ~3.0s slow-mo with +0.55s tail!)
+    # Clean broadcast intro & outro copy (100% universal: action-specific for goals AND non-goal sequences!)
+    eff_min_disp = int(match_minute) if match_minute is not None else int(min_disp)
     scorer_last = str((resolved_climax_scorer or {}).get("name") or "Mbappé").split()[-1]
-    intro_hook_txt = f"Minute {min_disp}, {sc_disp}: how the high line broke."
-    outro_close_txt = f"Fresh legs, precision, {scorer_last}'s winner."
+    if eff_is_goal:
+        intro_hook_txt = f"Minute {eff_min_disp}, {sc_disp}: how the high line broke."
+        outro_close_txt = f"Fresh legs, precision, {scorer_last}'s winner."
+    else:
+        intro_hook_txt = action_spec["intro_template"].format(min=eff_min_disp, score=sc_disp, att=att_full, def_=def_full)
+        outro_close_txt = action_spec["outro_template"].format(min=eff_min_disp, score=sc_disp, att=att_full, def_=def_full, actor=att_full)
 
     ws_chain_summary = {
         "t_pass_release_s": t_pass_release_s,
@@ -5389,24 +5538,31 @@ def generate_golden_plate_director_script(
         "takeon": ws_chain.get("decisive_takeon"),
         "assist": ws_chain.get("decisive_assist"),
         "beaten_defender": beaten_ev,
-        "goal": ws_chain.get("decisive_goal"),
+        "goal": ws_chain.get("decisive_goal") if eff_is_goal else None,
     }
     verified_outro_chain = build_verified_outro_chain(
         beats=beats_out,
         ws_chain_summary=ws_chain_summary,
-        climax_scorer=resolved_climax_scorer,
+        climax_scorer=resolved_climax_scorer if eff_is_goal else None,
+        action_type=eff_action_type,
+        is_goal=eff_is_goal,
     )
 
     script_out = {
-        "schema_version": "4.2_causal_why_realtime",
+        "schema_version": "4.3_universal_tactical_realtime",
+        "action_type": eff_action_type,
+        "is_goal": eff_is_goal,
+        "match_minute": eff_min_disp,
+        "headline": str(headline_override or "").strip() or None,
         "source": director_source,
         "director_mode": director_mode,
         "token_usage": token_usage,
         "tone_policy": "objective_why_tactical_analyst",
         "playback_policy": "strict_1.0x_realtime",
+        "climax_event_sec": round(t_climax_s, 2),
         "t_climax_s": round(t_climax_s, 2),
         "finish_type": finish_type,
-        "climax_scorer": resolved_climax_scorer,
+        "climax_scorer": resolved_climax_scorer if eff_is_goal else None,
         "match_context": match_ctx,
         "whoscored_chain_summary": ws_chain_summary,
         "outro_chain": verified_outro_chain,
