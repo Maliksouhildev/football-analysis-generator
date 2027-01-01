@@ -263,6 +263,7 @@ def main():
     parser.add_argument("--continuous", "-c", action="store_true", help="Run full continuous video tracking across all frames using BoT-SORT + SmartCollageBatcher.")
     parser.add_argument("--max-frames", type=int, default=None, help="Maximum number of frames to process in continuous mode.")
     parser.add_argument("--stride", type=int, default=2, help="Frame stride for detection in continuous mode (default: 2).")
+    parser.add_argument("--roster", type=str, default=None, help="Path to current-match roster/lineup JSON (never falls back to legacy 2024 roster).")
     parser.add_argument("--render-video", action="store_true", default=True, help="Render tracked output MP4 video with tactical HUD badges.")
 
     args = parser.parse_args()
@@ -285,7 +286,12 @@ def main():
     if args.continuous or (input_path.suffix.lower() in (".mp4", ".mkv", ".avi", ".mov", ".ts") and not args.force_frame and args.frame_idx == 66 and not args.overrides):
         logger.info("Executing Continuous Video Tracking Pipeline...")
         yolo_path = "yolov8x.pt" if Path("yolov8x.pt").is_file() else "yolov8n.pt"
-        roster_path = str(PROJECT_ROOT / "test_data" / "canonical_el_clasico_roster.json")
+        roster_path = args.roster
+        if roster_path and not Path(roster_path).is_file():
+            logger.error("Specified --roster file not found: %s", roster_path)
+            return 1
+        if not roster_path:
+            logger.warning("No --roster provided; skipping legacy 2024 canonical_el_clasico_roster.json fallback.")
 
         pipeline = VideoTrackingPipeline(
             yolo_model_path=yolo_path,
@@ -294,7 +300,7 @@ def main():
             device="cpu",
             home_team_name=args.home,
             away_team_name=args.away,
-            canonical_roster_path=roster_path if Path(roster_path).is_file() else None,
+            canonical_roster_path=roster_path if (roster_path and Path(roster_path).is_file()) else None,
             period=period,
             match_minute=args.minute,
         )

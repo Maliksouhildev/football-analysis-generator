@@ -55,6 +55,12 @@ Because `.gitignore` excludes heavy binaries, models, and `.mp4`/`.pkl` artifact
 
 ## 4. Verification & Proof Commands
 
+Run the **Preflight Environment Doctor** first on any newly cloned machine (verifies `models/`, `.env`, WhoScored JSON, FFmpeg, and Docker — prevents silent degraded tracking or 2024 roster fallbacks):
+```powershell
+python scripts/check_environment.py
+```
+*(Never use `test_data/canonical_el_clasico_roster.json` for live 2026/27 runs — it is an October 2024 unit-test fixture only.)*
+
 Run all **10 active pytest suites** (`56` tests + `7` subtests):
 ```powershell
 python -m pytest tests/test_dk_falcon_design_system.py tests/test_sync_cadence_and_logic_v3.py tests/test_causal_why_and_sync_v2.py tests/test_audit_gates_g1_g7.py tests/test_golden_plate_director.py tests/test_golden_plate_overlays_gate.py tests/test_tactical_archetypes.py tests/test_fullmatch_documentary_builder.py tests/test_pacing_overhaul.py tests/test_audio_mastering.py -q
